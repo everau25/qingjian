@@ -35,7 +35,7 @@ ROOT_FILES = {
     'gradlew',
     'gradlew.bat',
 }
-OPTIONAL_ROOT_FILES = {'README.md', 'CONTRIBUTING.md', 'SECURITY.md'}
+OPTIONAL_ROOT_FILES = {'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'HANDOFF.md'}
 PRIVATE_PARTS = {'build', 'dist', 'output', 'node_modules', '__pycache__', '.gradle', '.kotlin', '.tools', '.git'}
 PRIVATE_SUFFIXES = {
     '.log', '.pyc', '.apk', '.aab', '.jks', '.keystore', '.db', '.sqlite',
