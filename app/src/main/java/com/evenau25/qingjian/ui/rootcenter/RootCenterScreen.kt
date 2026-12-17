@@ -1,0 +1,451 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.ui.rootcenter
+
+import android.app.StatusBarManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.provider.Settings
+import androidx.core.net.toUri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.evenau25.qingjian.QingJianApp
+import com.evenau25.qingjian.R
+import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.data.prefs.FeedbackStyle
+import com.evenau25.qingjian.data.prefs.ShakeSensitivity
+import com.evenau25.qingjian.diag.DiagnosticBundle
+import com.evenau25.qingjian.diag.DiagnosticBundleExporter
+import com.evenau25.qingjian.diag.DiagnosticDeviceInfo
+import com.evenau25.qingjian.diag.DiagnosticRootStatus
+import com.evenau25.qingjian.domain.model.CrashRecord
+import com.evenau25.qingjian.root.RootActionReport
+import com.evenau25.qingjian.root.RootCaptureService
+import com.evenau25.qingjian.root.RootPrivilegeManager
+import com.evenau25.qingjian.root.RootQuickTileService
+import com.evenau25.qingjian.root.RootStatusSnapshot
+import com.evenau25.qingjian.ui.add.LedgerPickerDialog
+import com.evenau25.qingjian.ui.components.CleanTopBar
+import com.evenau25.qingjian.ui.components.PaperCard
+import com.evenau25.qingjian.ui.components.SettingsRow
+import com.evenau25.qingjian.ui.state.MainUiState
+import com.evenau25.qingjian.ui.theme.JadeSpacing
+import com.evenau25.qingjian.ui.theme.LocalJadeColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import java.time.LocalDate
+import java.time.ZoneId
+
+/**
+ * Pure-Root Automatic Bookkeeping Dashboard: live telemetry, 1-tap repair, 11-app toggle matrix,
+ * trigger/countdown/feedback controls, QS tile request, dry-run preview, recent 5 tasks,
+ * Crash Blackbox viewer, and Zero-PII diagnostic JSON export/share.
+ */
+@Composable
+fun RootCenterScreen(
+    app: QingJianApp,
+    state: MainUiState,
+    zoneId: ZoneId,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    val jade = LocalJadeColors.current
+    val prefs = state.prefs
+    val prefsRepo = app.preferencesRepository
+    val rootManager = remember(context) { RootPrivilegeManager(context) }
+
+    var statusSnapshot by remember { mutableStateOf<RootStatusSnapshot?>(null) }
+    var actionReport by remember { mutableStateOf<RootActionReport?>(null) }
+    var runningSetup by remember { mutableStateOf(false) }
+    var crashes by remember { mutableStateOf<List<CrashRecord>>(emptyList()) }
+    var showCrashDialog by remember { mutableStateOf(false) }
+    var showLedgerPicker by remember { mutableStateOf(false) }
+
+    val captureRev by app.captureRevision.collectAsState()
+    val recentTasks by remember(app.dataLayer) {
+        app.dataLayer?.recognitionTaskPort?.observeRecent(5)
+    }?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) }
+
+    suspend fun reloadStatus(checkLive: Boolean) {
+        statusSnapshot = withContext(Dispatchers.IO) { rootManager.readStatus(checkRootLive = checkLive) }
+        crashes = withContext(Dispatchers.IO) { app.crashLogStore.readRecords() }
+        app.refreshRootHealth()
+    }
+
+    LaunchedEffect(captureRev) { reloadStatus(checkLive = false) }
+    LaunchedEffect(Unit) { reloadStatus(checkLive = true) }
+
+    suspend fun buildDiagnosticBundle(): DiagnosticBundle? {
+        val data = app.dataLayer ?: return null
+        val snap = statusSnapshot ?: rootManager.readStatus(checkRootLive = false)
+        val diagJson = RootCaptureService.diagnostics()
+        val traceArray = diagJson.optJSONArray("recentTrace") ?: JSONArray()
+        val traceLines = buildList(traceArray.length()) {
+            for (i in 0 until traceArray.length()) {
+                add(traceArray.opt(i)?.toString().orEmpty())
+            }
+        }
+        val events = data.diagnosticRepository.getRecent(300)
+        val crashEntries = app.crashLogStore.readAll()
+        val rootStatus = DiagnosticRootStatus(
+            authorized = snap.rootGranted,
+            serviceRunning = snap.rootServiceRunning,
+            streamConnected = snap.streamConnected,
+            healthStatus = app.rootHealthWatchdog.snapshot().status.name,
+            enabledAppsCount = prefs.enabledPaymentApps.size,
+            enabledAppIds = PaymentApps.entries.filter { it.packageName in prefs.enabledPaymentApps }.map { it.id },
+            extra = mapOf(
+                "overlayAllowed" to snap.overlayAllowed.toString(),
+                "batteryExempt" to snap.batteryExempt.toString(),
+                "promotedAllowed" to snap.promotedNotificationsAllowed.toString(),
+                "shakeStatus" to RootCaptureService.sensorStatus(),
+            ),
+        )
+        return data.diagnosticExporter.buildBundle(
+            appVersion = DiagnosticBundleExporter.currentAppVersion(context),
+            device = DiagnosticDeviceInfo.current(),
+            rootStatus = rootStatus,
+            recentTrace = traceLines,
+            diagnosticEvents = events,
+            recentCrashes = crashEntries,
+            fullRedaction = true,
+        )
+    }
+
+    val diagSaveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bundle = buildDiagnosticBundle() ?: error("数据层未就绪")
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        app.dataLayer?.diagnosticExporter?.exportToStream(bundle, out)
+                    } ?: error("无法写入文件")
+                    "已保存 Zero-PII 诊断 JSON"
+                }.getOrElse { "导出失败：${it.message}" }
+            }
+            snackbar.showSnackbar(msg)
+        }
+    }
+
+    val deviceStrip = remember {
+        val model = listOf(Build.MANUFACTURER, Build.MODEL).filter { it.isNotBlank() }.distinct().joinToString(" ")
+        "$model · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · 纯 Root 零无障碍"
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = { CleanTopBar(title = "纯 Root 自动记账中心", onBack = onBack) },
+        snackbarHost = { SnackbarHost(snackbar) },
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(horizontal = JadeSpacing.lg, vertical = JadeSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(JadeSpacing.md),
+        ) {
+            item(key = "telemetry") {
+                TelemetryStatusCard(
+                    deviceStrip = deviceStrip,
+                    snapshot = statusSnapshot,
+                    actionReport = actionReport,
+                    runningSetup = runningSetup,
+                    onRunSetup = {
+                        scope.launch {
+                            runningSetup = true
+                            val report = withContext(Dispatchers.IO) { rootManager.applyPureRootSetup() }
+                            actionReport = report
+                            reloadStatus(checkLive = true)
+                            runningSetup = false
+                            snackbar.showSnackbar(report.summary)
+                        }
+                    },
+                    onOpenOverlaySettings = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            "package:${context.packageName}".toUri(),
+                        )
+                        runCatching { context.startActivity(intent) }
+                    },
+                )
+            }
+
+            item(key = "apps_matrix") {
+                PaymentAppsMatrixCard(
+                    enabledPackages = prefs.enabledPaymentApps,
+                    onToggleApp = { pkg, enabled ->
+                        scope.launch(Dispatchers.IO) {
+                            if (!enabled) {
+                                app.bumpAutoGeneration(pkg)
+                                app.captureQueue.cancelAutomatic(pkg)
+                            }
+                            prefsRepo.setPaymentAppEnabled(pkg, enabled)
+                            app.syncRootService()
+                        }
+                    },
+                    onToggleAll = { enableAll ->
+                        scope.launch(Dispatchers.IO) {
+                            if (!enableAll) {
+                                app.bumpAutoGeneration()
+                                app.captureQueue.cancelAutomatic()
+                            }
+                            prefsRepo.setEnabledPaymentApps(if (enableAll) PaymentApps.allPackageNames else emptySet())
+                            app.syncRootService()
+                        }
+                    },
+                )
+            }
+
+            item(key = "triggers_and_feedback") {
+                PaperCard {
+                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = JadeSpacing.lg, vertical = JadeSpacing.md)) {
+                        Text("触发方式与确认偏好", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(8.dp))
+                        ToggleLine("自动前台监听总闸", "仅监听已选支付应用的结算/支付结果页", prefs.autoBookkeepingEnabled) { on ->
+                            app.setAutoBookkeepingEnabled(on)
+                        }
+                        HorizontalDivider(thickness = 0.5.dp, color = jade.hairline)
+                        ToggleLine("摇一摇手动识别", "在任意非隐私页面摇晃手机触发一次离线 OCR", prefs.shakeEnabled) { on ->
+                            scope.launch(Dispatchers.IO) {
+                                if (!on) {
+                                    app.bumpShakeGeneration()
+                                    app.captureQueue.cancelShake()
+                                }
+                                prefsRepo.setShakeEnabled(on)
+                                app.stopOrSyncRootService()
+                            }
+                        }
+                        if (prefs.shakeEnabled) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                                listOf(ShakeSensitivity.LOW to "轻", ShakeSensitivity.MEDIUM to "中", ShakeSensitivity.HIGH to "重").forEach { (s, label) ->
+                                    FilterChip(
+                                        selected = prefs.shakeSensitivity == s,
+                                        onClick = { scope.launch { prefsRepo.setShakeSensitivity(s) } },
+                                        label = { Text("灵敏度：$label") },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = jade.hairline)
+                    SettingsRow(
+                        title = "添加控制中心快捷磁贴 (QS Tile)",
+                        subtitle = "下拉控制中心一键抓屏记账或启停守卫",
+                        onClick = {
+                            requestAddQuickTile(context) { msg ->
+                                scope.launch { snackbar.showSnackbar(msg) }
+                            }
+                        },
+                    )
+                    HorizontalDivider(thickness = 0.5.dp, color = jade.hairline)
+                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = JadeSpacing.lg, vertical = JadeSpacing.sm)) {
+                        ToggleLine("开机自恢复守卫", "重启设备或升级应用后自动恢复纯 Root 守卫", prefs.bootAutoRestoreEnabled) { on ->
+                            scope.launch(Dispatchers.IO) {
+                                prefsRepo.setBootAutoRestoreEnabled(on)
+                                rootManager.autoRestoreOnBoot = on
+                            }
+                        }
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), thickness = 0.5.dp, color = jade.hairline)
+                        Text("悬浮卡片自动保存倒计时", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp, bottom = 8.dp)) {
+                            listOf(3 to "3秒", 5 to "5秒", 8 to "8秒", 0 to "手动").forEach { (sec, label) ->
+                                FilterChip(
+                                    selected = prefs.overlayCountdownSec == sec,
+                                    onClick = { scope.launch { prefsRepo.setOverlayCountdownSec(sec) } },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                        Text("结果反馈样式", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
+                            listOf(
+                                FeedbackStyle.OVERLAY_AND_LIVE to "卡片+实况",
+                                FeedbackStyle.OVERLAY_ONLY to "仅卡片",
+                                FeedbackStyle.LIVE_ONLY to "仅实况",
+                            ).forEach { (style, label) ->
+                                FilterChip(
+                                    selected = prefs.feedbackStyle == style,
+                                    onClick = { scope.launch { prefsRepo.setFeedbackStyle(style) } },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = jade.hairline)
+                    val targetLedgerName = state.ledgers.firstOrNull { it.id == prefs.autoCaptureLedgerId }?.name
+                        ?: state.activeLedger?.name
+                        ?: "默认账本"
+                    SettingsRow(
+                        title = "自动记账默认账本",
+                        trailingText = targetLedgerName,
+                        onClick = { showLedgerPicker = true },
+                    )
+                }
+            }
+
+            item(key = "diag_and_blackbox") {
+                DiagnosticsAndBlackboxCard(
+                    recentTasks = recentTasks,
+                    crashes = crashes,
+                    zoneId = zoneId,
+                    onDryRunPreview = {
+                        val shown = app.overlayController.showDryRunPreview(prefs.overlayCountdownSec.coerceAtLeast(5))
+                        scope.launch {
+                            snackbar.showSnackbar(
+                                if (shown) "已试发悬浮确认卡与实况通知预览" else "未授权悬浮窗，已试发实况通知预览",
+                            )
+                        }
+                    },
+                    onExportDiagShare = {
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val bundle = buildDiagnosticBundle() ?: error("数据层未就绪")
+                                    val file = app.dataLayer?.diagnosticExporter?.exportToFile(bundle) ?: error("导出器未就绪")
+                                    DiagnosticBundleExporter.shareUri(context, file)
+                                }
+                            }
+                            result.onSuccess { uri ->
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/json"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                runCatching { context.startActivity(Intent.createChooser(share, "分享脱敏诊断 JSON")) }
+                                    .onFailure { snackbar.showSnackbar("诊断文件已生成，但未找到分享应用") }
+                            }.onFailure { snackbar.showSnackbar("导出失败：${it.message}") }
+                        }
+                    },
+                    onExportDiagSave = {
+                        diagSaveLauncher.launch("qingjian-diag-${LocalDate.now()}.json")
+                    },
+                    onOpenCrashViewer = { showCrashDialog = true },
+                )
+            }
+        }
+    }
+
+    if (showLedgerPicker) {
+        LedgerPickerDialog(
+            ledgers = state.ledgers,
+            selectedId = prefs.autoCaptureLedgerId.takeIf { it > 0L } ?: state.activeLedger?.id,
+            onSelect = { ledger ->
+                showLedgerPicker = false
+                scope.launch { prefsRepo.setAutoCaptureLedgerId(ledger.id) }
+            },
+            onDismiss = { showLedgerPicker = false },
+        )
+    }
+
+    if (showCrashDialog) {
+        CrashBlackboxDialog(
+            crashes = crashes,
+            zoneId = zoneId,
+            onCopy = {
+                val payload = buildCrashLogText(crashes, zoneId)
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("qingjian_crash_log", payload))
+                scope.launch { snackbar.showSnackbar("已复制脱敏崩溃日志") }
+            },
+            onClear = {
+                scope.launch {
+                    withContext(Dispatchers.IO) { app.crashLogStore.clear() }
+                    crashes = emptyList()
+                    showCrashDialog = false
+                    snackbar.showSnackbar("已清空崩溃黑匣子")
+                }
+            },
+            onDismiss = { showCrashDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun ToggleLine(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+private fun requestAddQuickTile(context: Context, onResult: (String) -> Unit) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        onResult("请下拉系统控制中心手动添加「青笺记 · 纯Root」磁贴")
+        return
+    }
+    val sbm = context.getSystemService(StatusBarManager::class.java)
+    if (sbm == null) {
+        onResult("当前系统不支持自动添加快捷磁贴")
+        return
+    }
+    runCatching {
+        sbm.requestAddTileService(
+            ComponentName(context, RootQuickTileService::class.java),
+            context.getString(R.string.qs_tile_label),
+            Icon.createWithResource(context, R.drawable.ic_stat_qingjian),
+            context.mainExecutor,
+        ) { result ->
+            val msg = when (result) {
+                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> "已添加快捷磁贴到控制中心"
+                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> "控制中心已存在该快捷磁贴"
+                else -> "未添加快捷磁贴，可稍后在控制中心手动添加"
+            }
+            onResult(msg)
+        }
+    }.onFailure { onResult("无法请求添加磁贴，请在控制中心手动添加") }
+}

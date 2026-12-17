@@ -1,0 +1,43 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+.tools/
+.idea/
+*.iml
+*.jks
+*.keystore
+artifacts/
+
+# Local evidence, caches, private data and signing material.
+output/
+__pycache__/
+*.pyc
+*.log
+*.hprof
+*.apk
+*.aab
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+.vscode/
+.DS_Store
+Thumbs.db
+ci-artifacts/
+
+# JVM crash dumps are disposable local diagnostics.
+hs_err_pid*.log
+
+# Local release outputs and signing config (must stay outside repo).
+dist/
+local.signing.properties
+*.p12
+*.pfx
+*.pem
+*.pk8
+*.idsig
+signing.json
+*-signing.json

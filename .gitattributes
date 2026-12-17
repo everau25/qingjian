@@ -1,0 +1,18 @@
+* text=auto
+*.sh text eol=lf
+gradlew text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.jar binary
+*.aar binary
+*.png binary
+*.tar.gz binary
+
+# Exclude local outputs from git archive.
+/output export-ignore
+/artifacts export-ignore
+/dist export-ignore
+
+# Preserve upstream license bytes required by pinned checksums.
+LICENSE -text
+third_party/ocr-runtime/licenses/** -text

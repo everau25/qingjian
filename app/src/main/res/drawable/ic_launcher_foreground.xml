@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Soft contact shadow beneath warm paper slip -->
+    <path
+        android:fillColor="#2A092B26"
+        android:pathData="M34,29 h28.5 l13.5,13.5 V78 c0,4.4 -3.6,8 -8,8 H38 c-4.4,0 -8,-3.6 -8,-8 V37 c0,-4.4 3.6,-8 4,-8 z" />
+    <!-- Warm Paper rounded folded stationery slip (fits 66dp adaptive safe zone) -->
+    <path
+        android:fillColor="#FFF6F7F5"
+        android:pathData="M36,26 h25.2 c1.6,0 3.1,0.6 4.2,1.8 l11.8,11.8 c1.1,1.1 1.8,2.6 1.8,4.2 V74 c0,4.4 -3.6,8 -8,8 H36 c-4.4,0 -8,-3.6 -8,-8 V34 c0,-4.4 3.6,-8 8,-8 z" />
+    <!-- Folded corner crease -->
+    <path
+        android:fillColor="#FFD4E7E3"
+        android:pathData="M62.5,26.2 V37.5 c0,2.8 2.2,5 5,5 H78.8 c-0.3,-1.1 -0.8,-2.1 -1.6,-2.9 L65.4,27.8 c-0.8,-0.8 -1.8,-1.3 -2.9,-1.6 z" />
+    <!-- Subtle paper ruling accents -->
+    <path
+        android:fillColor="#FFDFE8E5"
+        android:pathData="M36,36 h16 c0.8,0 1.5,0.7 1.5,1.5 s-0.7,1.5 -1.5,1.5 H36 c-0.8,0 -1.5,-0.7 -1.5,-1.5 S35.2,36 36,36 z" />
+    <!-- Crisp Deep Jade ¥ glyph stamp -->
+    <path
+        android:fillColor="#FF1A7F72"
+        android:pathData="M41.2,46.5 h5.2 l7.1,10.2 l7.1,-10.2 h5.2 l-9.1,12.5 h5.8 v3.4 h-6.9 v2.7 h6.9 v3.4 h-6.9 v5.8 h-4.2 v-5.8 h-6.9 v-3.4 h6.9 v-2.7 h-6.9 v-3.4 h5.8 z" />
+</vector>

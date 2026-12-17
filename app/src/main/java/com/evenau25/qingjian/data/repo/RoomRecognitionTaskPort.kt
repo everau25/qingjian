@@ -1,0 +1,269 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.data.repo
+
+import androidx.room.withTransaction
+import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.data.db.QingJianDatabase
+import com.evenau25.qingjian.data.db.RecognitionTaskDao
+import com.evenau25.qingjian.data.db.RecognitionTaskEntity
+import com.evenau25.qingjian.data.db.toDomain
+import com.evenau25.qingjian.data.db.toQueuedDescriptor
+import com.evenau25.qingjian.domain.model.RecognitionTask
+import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
+import com.evenau25.qingjian.domain.port.ClockPort
+import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
+import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.domain.port.SystemClockPort
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+/**
+ * Ephemeral image storage contract for active OCR tasks.
+ * Kept decoupled from `capture/` so Wave 3 can either use [FileTaskImageStorage] directly
+ * or adapt `capture.TaskImageCache` sharing the identical `cacheDir/ocr_queue/task_<id>.jpg` layout.
+ */
+interface TaskImageStorage {
+    fun write(taskId: Long, jpegBytes: ByteArray): Boolean
+    fun read(taskId: Long): ByteArray?
+    fun exists(taskId: Long): Boolean
+    fun delete(taskId: Long)
+    fun purgeExcept(keepTaskIds: Set<Long>)
+}
+
+/** Default ephemeral JPEG store under `<cacheDir>/ocr_queue/task_<id>.jpg`. */
+class FileTaskImageStorage(
+    cacheDir: File,
+) : TaskImageStorage {
+    private val queueDir: File = File(cacheDir, QUEUE_DIR_NAME)
+
+    override fun write(taskId: Long, jpegBytes: ByteArray): Boolean = runCatching {
+        if (jpegBytes.isEmpty()) return false
+        queueDir.mkdirs()
+        val target = fileFor(taskId)
+        val tmp = File(queueDir, "${target.name}.tmp")
+        tmp.writeBytes(jpegBytes)
+        runCatching {
+            Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        }.getOrElse {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+        true
+    }.getOrDefault(false)
+
+    override fun read(taskId: Long): ByteArray? = runCatching {
+        val file = fileFor(taskId)
+        if (file.isFile) file.readBytes() else null
+    }.getOrNull()
+
+    override fun exists(taskId: Long): Boolean = fileFor(taskId).let { it.isFile && it.length() > 0L }
+
+    override fun delete(taskId: Long) {
+        runCatching { fileFor(taskId).delete() }
+        runCatching { File(queueDir, "task_$taskId.jpg.tmp").delete() }
+    }
+
+    override fun purgeExcept(keepTaskIds: Set<Long>) {
+        val files = queueDir.listFiles() ?: return
+        for (file in files) {
+            if (!file.isFile) continue
+            val match = TASK_FILE_REGEX.matchEntire(file.name)
+            val id = match?.groupValues?.get(1)?.toLongOrNull()
+            if (id == null || id !in keepTaskIds) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    private fun fileFor(taskId: Long): File = File(queueDir, "task_$taskId.jpg")
+
+    companion object {
+        const val QUEUE_DIR_NAME: String = "ocr_queue"
+        private val TASK_FILE_REGEX: Regex = Regex("""^task_(\d+)\.jpg$""")
+    }
+}
+
+/** Room-backed [RecognitionTaskPort] with automatic ephemeral JPEG cleanup on terminal states. */
+class RoomRecognitionTaskPort(
+    private val database: QingJianDatabase,
+    private val imageStorage: TaskImageStorage,
+    private val dao: RecognitionTaskDao = database.recognitionTaskDao(),
+    private val clock: ClockPort = SystemClockPort,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : RecognitionTaskPort {
+
+    override suspend fun create(
+        source: Source,
+        origin: String,
+        allowIncome: Boolean,
+        paymentIdentity: String?,
+        livePaymentAtMs: Long?,
+    ): Long {
+        val nowMs = clock.nowMillis()
+        return dao.insert(
+            RecognitionTaskEntity(
+                source = source.name,
+                origin = origin,
+                status = RecognitionTaskStatus.CAPTURING.name,
+                message = "准备截屏识别",
+                allowIncome = allowIncome,
+                paymentIdentity = paymentIdentity,
+                livePaymentAtMs = livePaymentAtMs,
+                createdAtMs = nowMs,
+                updatedAtMs = nowMs,
+            ),
+        )
+    }
+
+    override suspend fun markQueued(taskId: Long, jpegBytes: ByteArray): Boolean {
+        val current = dao.getById(taskId) ?: return false
+        if (current.status != RecognitionTaskStatus.CAPTURING.name) return false
+
+        val written = withContext(ioDispatcher) { imageStorage.write(taskId, jpegBytes) }
+        if (!written) return false
+
+        val updated = dao.transitionCapturingToQueued(
+            taskId = taskId,
+            message = "等待识别",
+            updatedAtMs = clock.nowMillis(),
+        )
+        if (updated == 0) {
+            withContext(ioDispatcher) { imageStorage.delete(taskId) }
+            return false
+        }
+        return true
+    }
+
+    override suspend fun markRecognizing(taskId: Long) {
+        dao.updateActiveStatus(
+            taskId = taskId,
+            status = RecognitionTaskStatus.RECOGNIZING.name,
+            message = "识别中",
+            updatedAtMs = clock.nowMillis(),
+        )
+    }
+
+    override suspend fun markPendingOverlay(taskId: Long, message: String) {
+        dao.updateActiveStatus(
+            taskId = taskId,
+            status = RecognitionTaskStatus.PENDING_OVERLAY.name,
+            message = message,
+            updatedAtMs = clock.nowMillis(),
+        )
+    }
+
+    override suspend fun markTerminal(
+        taskId: Long,
+        status: RecognitionTaskStatus,
+        message: String,
+        transactionId: Long?,
+        decisionJson: String?,
+    ) {
+        require(status.isTerminal) { "Expected terminal RecognitionTaskStatus, got $status" }
+        dao.markTerminal(
+            taskId = taskId,
+            status = status.name,
+            message = message,
+            transactionId = transactionId,
+            decisionJson = decisionJson,
+            updatedAtMs = clock.nowMillis(),
+        )
+        withContext(ioDispatcher) { imageStorage.delete(taskId) }
+    }
+
+    override suspend fun pendingQueued(): List<QueuedTaskDescriptor> =
+        dao.getPendingQueued().map { it.toQueuedDescriptor() }
+
+    override suspend fun readImage(taskId: Long): ByteArray? =
+        withContext(ioDispatcher) { imageStorage.read(taskId) }
+
+    override suspend fun recoverInterrupted(sessionMinTaskId: Long?) {
+        val nowMs = clock.nowMillis()
+        val keepIds = database.withTransaction {
+            val active = dao.getNonTerminal()
+            val survivingQueued = LinkedHashSet<Long>()
+            for (task in active) {
+                if (sessionMinTaskId != null && task.id >= sessionMinTaskId) {
+                    if (task.status == RecognitionTaskStatus.QUEUED.name ||
+                        task.status == RecognitionTaskStatus.RECOGNIZING.name ||
+                        task.status == RecognitionTaskStatus.CAPTURING.name
+                    ) {
+                        survivingQueued += task.id
+                    }
+                    continue
+                }
+                val hasImage = imageStorage.exists(task.id)
+                when (task.status) {
+                    RecognitionTaskStatus.QUEUED.name -> {
+                        if (hasImage) {
+                            survivingQueued += task.id
+                        } else {
+                            dao.markTerminal(
+                                taskId = task.id,
+                                status = RecognitionTaskStatus.FAILED.name,
+                                message = "待识别图片已失效",
+                                transactionId = null,
+                                decisionJson = null,
+                                updatedAtMs = nowMs,
+                            )
+                        }
+                    }
+                    RecognitionTaskStatus.RECOGNIZING.name -> {
+                        if (hasImage) {
+                            dao.updateActiveStatus(
+                                taskId = task.id,
+                                status = RecognitionTaskStatus.QUEUED.name,
+                                message = "重启后等待重试",
+                                updatedAtMs = nowMs,
+                            )
+                            survivingQueued += task.id
+                        } else {
+                            dao.markTerminal(
+                                taskId = task.id,
+                                status = RecognitionTaskStatus.FAILED.name,
+                                message = "待识别图片已失效",
+                                transactionId = null,
+                                decisionJson = null,
+                                updatedAtMs = nowMs,
+                            )
+                        }
+                    }
+                    else -> {
+                        dao.markTerminal(
+                            taskId = task.id,
+                            status = RecognitionTaskStatus.CANCELLED.name,
+                            message = "应用重启已中断",
+                            transactionId = null,
+                            decisionJson = null,
+                            updatedAtMs = nowMs,
+                        )
+                    }
+                }
+            }
+            survivingQueued
+        }
+        withContext(ioDispatcher) { imageStorage.purgeExcept(keepIds) }
+    }
+
+    /** Recent task stream for the Root Center diagnostics card. */
+    fun observeRecent(limit: Int = 5): Flow<List<RecognitionTask>> =
+        dao.observeRecent(limit.coerceAtLeast(0)).map { rows -> rows.map { it.toDomain() } }
+
+    suspend fun getRecent(limit: Int = 5): List<RecognitionTask> =
+        dao.getRecent(limit.coerceAtLeast(0)).map { it.toDomain() }
+}
