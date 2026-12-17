@@ -6,6 +6,7 @@
  */
 package com.evenau25.qingjian.domain.usecase
 
+import com.evenau25.qingjian.core.BankCrossSourceDecision
 import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.CrossAppDedupDecision
 import com.evenau25.qingjian.core.Direction
@@ -132,6 +133,29 @@ class CapturePipelineUseCase(
             CrossAppDedupDecision.AllowNew -> Unit
         }
 
+        when (val bankMerge = CapturePipelineSupport.evaluateBankCrossSource(capture, bill, amountCents, direction, recentTxs)) {
+            is BankCrossSourceDecision.MergeIntoExisting -> {
+                val enriched = applyMerchantEnrichment(bankMerge.existingTxId, bankMerge.enrichedMerchantIfBetter)
+                val upgradedAccount = if (bankMerge.upgradeAccountFromIncoming) {
+                    txRunner.inTransaction { applyBankAccountEnrichmentInTx(bankMerge.existingTxId, capture) }
+                } else {
+                    null
+                }
+                if (eventKey != null) {
+                    captureEventRepo.remember(eventKey, capture.receivedAt)
+                }
+                val summary = findSummary(bankMerge.existingTxId)
+                    ?: return CapturePrepOutcome.Skipped("重复账单已被删除")
+                return CapturePrepOutcome.DuplicateSkipped(
+                    existing = summary,
+                    enrichedMerchant = enriched,
+                    silentMerge = bankMerge.silent,
+                    upgradedAccountName = upgradedAccount,
+                )
+            }
+            BankCrossSourceDecision.AllowNew -> Unit
+        }
+
         val duplicate = DuplicateDetector.find(capture, bill, CapturePipelineSupport.toExistingBills(recentTxs))
         val possibleDupId = when (duplicate) {
             is Duplicate.Exact -> {
@@ -162,6 +186,8 @@ class CapturePipelineUseCase(
             TransactionReviewState.POSTED
         }
 
+        val autoNote = channelAccount.unmatchedCardTail?.let { "尾号$it" }.orEmpty()
+
         return CapturePrepOutcome.Ready(
             PendingCaptureCandidate(
                 eventKey = eventKey,
@@ -175,7 +201,7 @@ class CapturePipelineUseCase(
                 accountId = channelAccount.account?.id,
                 accountName = channelAccount.account?.name.orEmpty(),
                 merchant = bill.merchant.trim(),
-                note = "",
+                note = autoNote,
                 occurredAtMs = bill.occurredAt,
                 timeExplicit = bill.timeExplicit,
                 reviewState = reviewState,
@@ -244,6 +270,33 @@ class CapturePipelineUseCase(
                     return@inTransaction CaptureIngestResult.DuplicateSkipped(summary, enrichedMerchant = enriched)
                 }
                 CrossAppDedupDecision.AllowNew -> Unit
+            }
+
+            when (val bankMerge = CapturePipelineSupport.evaluateBankCrossSource(
+                candidate.capture,
+                candidate.bill,
+                effectiveAmount,
+                effectiveDir,
+                recentTxs,
+            )) {
+                is BankCrossSourceDecision.MergeIntoExisting -> {
+                    val enriched = applyMerchantEnrichment(bankMerge.existingTxId, bankMerge.enrichedMerchantIfBetter)
+                    val upgradedAccount = if (bankMerge.upgradeAccountFromIncoming) {
+                        applyBankAccountEnrichmentInTx(bankMerge.existingTxId, candidate.capture)
+                    } else {
+                        null
+                    }
+                    candidate.eventKey?.let { captureEventRepo.remember(it, candidate.capture.receivedAt) }
+                    val summary = findSummary(bankMerge.existingTxId)
+                        ?: return@inTransaction CaptureIngestResult.Skipped("重复账单已被删除")
+                    return@inTransaction CaptureIngestResult.DuplicateSkipped(
+                        existing = summary,
+                        enrichedMerchant = enriched,
+                        silentMerge = bankMerge.silent,
+                        upgradedAccountName = upgradedAccount,
+                    )
+                }
+                BankCrossSourceDecision.AllowNew -> Unit
             }
 
             val duplicate = DuplicateDetector.find(
@@ -394,6 +447,64 @@ class CapturePipelineUseCase(
         if (enrichedMerchant.isNullOrBlank()) return null
         txRepo.updateMerchant(txId, enrichedMerchant, clock.nowMillis())
         return enrichedMerchant
+    }
+
+    /**
+     * Atomically upgrades an existing screen-captured transaction's account (and/or appends
+     * unmatched card tail to note) when a matching bank notification arrives within 120s.
+     * Reuses [CommitTransactionUseCase.updateInTransaction] so both old & new account balances
+     * stay strictly conserved.
+     */
+    private suspend fun applyBankAccountEnrichmentInTx(txId: Long, bankCapture: Capture): String? {
+        val existing = txRepo.getById(txId) ?: return null
+        if (existing.type != TransactionKind.EXPENSE && existing.type != TransactionKind.INCOME) return null
+        val resolved = AccountChannelResolver.resolve(
+            origin = bankCapture.origin,
+            rawText = bankCapture.text,
+            channelDefaultRepo = channelDefaultRepo,
+            accountRepo = accountRepo,
+        )
+        val targetAccount = resolved.account?.takeIf { resolved.isSpecificBankCard }
+        val newAccountId = if (targetAccount != null && existing.accountId != targetAccount.id) {
+            targetAccount.id
+        } else {
+            existing.accountId
+        }
+        val tailTag = resolved.unmatchedCardTail?.let { "尾号$it" }
+        val newNote = when {
+            tailTag == null -> existing.note
+            existing.note.contains(resolved.unmatchedCardTail!!) -> existing.note
+            existing.note.isBlank() -> tailTag
+            else -> "${existing.note} · $tailTag"
+        }
+        if (newAccountId == existing.accountId && newNote == existing.note) return null
+        commitTransaction.updateInTransaction(
+            transactionId = existing.id,
+            draft = TransactionDraft(
+                uid = existing.uid,
+                ledgerId = existing.ledgerId,
+                type = existing.type,
+                amountCents = existing.amountCents,
+                categoryId = existing.categoryId,
+                accountId = newAccountId,
+                toAccountId = existing.toAccountId,
+                refundOfId = existing.refundOfId,
+                merchant = existing.merchant,
+                note = newNote,
+                occurredAtMs = existing.occurredAtMs,
+                timeExplicit = existing.timeExplicit,
+                source = existing.source,
+                origin = existing.origin,
+                externalTxId = existing.externalTxId,
+                externalRefundId = existing.externalRefundId,
+                reviewState = existing.reviewState,
+                duplicateOfId = existing.duplicateOfId,
+                recurringRuleId = existing.recurringRuleId,
+                recurringDueDay = existing.recurringDueDay,
+                importBatchId = existing.importBatchId,
+            ),
+        )
+        return if (newAccountId != existing.accountId) targetAccount?.name else null
     }
 
     private suspend fun resolveCategory(direction: Direction, categoryName: String) =

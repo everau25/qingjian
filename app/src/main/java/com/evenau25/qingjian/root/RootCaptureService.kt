@@ -74,6 +74,7 @@ class RootCaptureService : Service() {
     @Volatile private var cachedGuardNotification: Notification? = null
     private var receiverRegistered = false
     private var eventStream: RootEventStreamController? = null
+    private var bankWatcher: RootBankNotificationWatcher? = null
     private var probeRunner: RootCaptureProbeRunner? = null
     private var shakeController: RootShakeController? = null
 
@@ -100,6 +101,11 @@ class RootCaptureService : Service() {
         super.onCreate()
         startGuardForeground()
         host?.let { runtimeHost ->
+            bankWatcher = RootBankNotificationWatcher(
+                host = runtimeHost,
+                scope = serviceScope,
+                shouldStayActive = ::shouldStayActive,
+            )
             eventStream = RootEventStreamController(
                 ownPackage = packageName,
                 scope = serviceScope,
@@ -107,6 +113,8 @@ class RootCaptureService : Service() {
                 shouldStayActive = ::shouldStayActive,
                 desiredTargets = ::desiredStreamTargets,
                 onEvent = ::handleActivityEvent,
+                desiredBankNotificationTargets = ::desiredBankNotificationTargets,
+                onNotificationEvent = { notifEvent -> bankWatcher?.onNotificationEvent(notifEvent) },
                 healthWatchdog = runtimeHost.rootHealthWatchdog,
             )
             probeRunner = RootCaptureProbeRunner(
@@ -156,11 +164,25 @@ class RootCaptureService : Service() {
         running = true
         host?.diagnostics?.recordEvent("system", "root_capture_service", "created", "{}")
         host?.onCaptureStateChanged()
+        host?.let { ensurePrefsThenStart(it, stopIfInactive = false) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startGuardForeground()
-        if (intent?.action == ACTION_STOP || host == null || !shouldStayActive()) {
+        val runtimeHost = host
+        if (intent?.action == ACTION_STOP || runtimeHost == null) {
+            stoppingIntentionally.set(true)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!runtimeHost.arePreferencesLoaded() && !shouldStayActive()) {
+            current = this
+            running = true
+            stoppingIntentionally.set(false)
+            ensurePrefsThenStart(runtimeHost, stopIfInactive = true)
+            return START_STICKY
+        }
+        if (!shouldStayActive()) {
             stoppingIntentionally.set(true)
             stopSelf()
             return START_NOT_STICKY
@@ -168,18 +190,27 @@ class RootCaptureService : Service() {
         current = this
         running = true
         stoppingIntentionally.set(false)
-
         if (intent?.action == RootEventCommandBuilder.wakeAction(packageName)) {
             eventStream?.ensureStarted()
             return START_STICKY
         }
-
         refreshRuntime()
-        host?.let { runtimeHost ->
-            serviceScope.launch { runCatching { runtimeHost.captureQueue.resume() } }
-            runtimeHost.onCaptureStateChanged()
-        }
+        serviceScope.launch { runCatching { runtimeHost.captureQueue.resume() } }
+        runtimeHost.onCaptureStateChanged()
         return START_STICKY
+    }
+
+    private fun ensurePrefsThenStart(runtimeHost: CaptureRuntimeHost, stopIfInactive: Boolean) {
+        serviceScope.launch {
+            runCatching { runtimeHost.awaitPreferencesLoaded() }
+            mainHandler.post {
+                if (current !== this@RootCaptureService || stoppingIntentionally.get()) return@post
+                if (shouldStayActive()) refreshRuntime() else if (stopIfInactive) {
+                    stoppingIntentionally.set(true)
+                    stopSelf()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -187,6 +218,7 @@ class RootCaptureService : Service() {
         running = false
         if (current === this) current = null
         probeRunner?.cancelAll()
+        bankWatcher?.cancelAll()
         eventStream?.stop()
         shakeController?.stopSensor()
         shakeController?.cancelShakeJob()
@@ -243,6 +275,9 @@ class RootCaptureService : Service() {
         val settings = host?.settingsSnapshot() ?: return emptySet()
         return if (settings.autoBookkeepingEnabled) settings.enabledPaymentApps else emptySet()
     }
+
+    private fun desiredBankNotificationTargets(): Set<String> =
+        host?.settingsSnapshot()?.enabledBankNotifyPackages().orEmpty()
 
     private fun isAwakeAndUnlocked(): Boolean {
         val power = getSystemService(PowerManager::class.java)
@@ -324,45 +359,50 @@ class RootCaptureService : Service() {
         state.currentForeground = pair
         val windowId = syntheticWindowId.next()
         state.currentWindowId = windowId
-        probeRunner?.stopGracefully()
+        val leavingInitiationForNextPayment = prevFg != null && prevFg.first == resolvedPkg &&
+            RootActivityPolicy.isPaymentSessionInitiationActivity(prevFg.first, prevFg.second) &&
+            (RootActivityPolicy.shouldAutoProbe(resolvedPkg, event.activity) ||
+                RootActivityPolicy.isPostCashierResultActivity(resolvedPkg, event.activity))
+        if (leavingInitiationForNextPayment) probeRunner?.cancelActiveProbeImmediately() else probeRunner?.stopGracefully()
 
         if (PaymentVisits.isNavigation(resolvedPkg, event.activity)) {
             runCatching { visits.detect(PaymentPage(resolvedPkg, windowId, event.activity, emptyList())) }
-            if (autoAllowed(resolvedPkg)) state.recordTrace("resumed", resolvedPkg, event.activity, "navigation")
+            if (autoAllowed(resolvedPkg)) recordResumed(resolvedPkg, event.activity, "navigation")
             return
         }
         if (initialSeed || !isAwakeAndUnlocked() || !autoEnabled) return
         if (!autoAllowed(resolvedPkg)) {
-            if (hadActiveProbe) state.recordTrace("resumed", resolvedPkg, event.activity, "foreground_changed")
+            if (hadActiveProbe) recordResumed(resolvedPkg, event.activity, "foreground_changed")
             return
         }
         if (RootActivityPolicy.isStaleEventLag(eventLagMs)) {
-            state.recordTrace("resumed", resolvedPkg, event.activity, "stale_backlog")
+            recordResumed(resolvedPkg, event.activity, "stale_backlog", "lag_${eventLagMs}ms")
             return
         }
         val bounce = RootActivityPolicy.isRecentPostCaptureBounce(
             resolvedPkg, event.activity, state.lastCapturedAtByPkg[resolvedPkg], nowElapsed,
         )
-        if (!bounce && RootActivityPolicy.isPaymentSessionInitiationActivity(resolvedPkg, event.activity)) {
-            visits.beginVisit(resolvedPkg)
-        }
-        if (!bounce && RootActivityPolicy.isCashierInitiationActivity(resolvedPkg, event.activity)) {
-            state.recentCashierAtByPkg[resolvedPkg] = nowElapsed
-        }
+        if (!bounce && RootActivityPolicy.isPaymentSessionInitiationActivity(resolvedPkg, event.activity)) visits.beginVisit(resolvedPkg)
+        if (!bounce && RootActivityPolicy.isCashierInitiationActivity(resolvedPkg, event.activity)) state.recentCashierAtByPkg[resolvedPkg] = nowElapsed
         if (!RootActivityPolicy.shouldAutoProbe(resolvedPkg, event.activity)) {
             val cashierAt = state.recentCashierAtByPkg[resolvedPkg]
             val inWindow = RootActivityPolicy.isWithinPostCashierWindow(resolvedPkg, cashierAt, nowElapsed)
             if (!inWindow && cashierAt != null) state.recentCashierAtByPkg.remove(resolvedPkg, cashierAt)
             if (inWindow && RootActivityPolicy.isPostCashierResultActivity(resolvedPkg, event.activity)) {
-                state.recordTrace("resumed", resolvedPkg, event.activity, "probe_scheduled_post_cashier")
+                recordResumed(resolvedPkg, event.activity, "probe_scheduled_post_cashier")
                 probeRunner?.schedule(resolvedPkg, event.activity, windowId, postCashierMode = true)
                 return
             }
-            state.recordTrace("resumed", resolvedPkg, event.activity, "not_allowlisted")
+            recordResumed(resolvedPkg, event.activity, "not_allowlisted")
             return
         }
-        state.recordTrace("resumed", resolvedPkg, event.activity, "probe_scheduled")
+        recordResumed(resolvedPkg, event.activity, "probe_scheduled")
         probeRunner?.schedule(resolvedPkg, event.activity, windowId)
+    }
+
+    private fun recordResumed(pkg: String, activity: String, outcome: String, reason: String = "") {
+        state.recordTrace("resumed", pkg, activity, outcome, detectReason = reason)
+        host?.manualDebugRecorder?.record("resumed", pkg, activity, outcome, reason = reason)
     }
 
     private fun startGuardForeground() {

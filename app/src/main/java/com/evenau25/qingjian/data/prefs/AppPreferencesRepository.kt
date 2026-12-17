@@ -7,6 +7,8 @@
 package com.evenau25.qingjian.data.prefs
 
 import android.content.Context
+import android.content.SharedPreferences
+import androidx.core.content.edit
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -18,6 +20,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.bank.BankNotificationApp
 import com.evenau25.qingjian.data.db.enumValueOrDefault
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,8 +46,9 @@ val Context.qingJianPreferencesDataStore: DataStore<Preferences> by preferencesD
 class AppPreferencesRepository(
     val dataStore: DataStore<Preferences>,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val syncMirror: SharedPreferences? = null,
 ) {
-    private val _state = MutableStateFlow(AppPreferences())
+    private val _state = MutableStateFlow(readInitialMirror(syncMirror))
     val state: StateFlow<AppPreferences> = _state.asStateFlow()
 
     private val _isLoaded = MutableStateFlow(false)
@@ -60,6 +64,7 @@ class AppPreferencesRepository(
                 .collect { snapshot ->
                     _state.value = snapshot
                     _isLoaded.value = true
+                    writeSyncMirror(snapshot)
                 }
         }
     }
@@ -79,7 +84,17 @@ class AppPreferencesRepository(
             .first()
         _state.value = snapshot
         _isLoaded.value = true
+        writeSyncMirror(snapshot)
         return snapshot
+    }
+
+    private fun writeSyncMirror(snapshot: AppPreferences) {
+        syncMirror?.edit {
+            putBoolean(MIRROR_AUTO, snapshot.autoBookkeepingEnabled)
+            putBoolean(MIRROR_SHAKE, snapshot.shakeEnabled)
+            putBoolean(MIRROR_BANK_NOTIFY, snapshot.bankNotifyEnabled)
+            putBoolean(MIRROR_BOOT_RESTORE, snapshot.bootAutoRestoreEnabled)
+        }
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
@@ -166,6 +181,32 @@ class AppPreferencesRepository(
         dataStore.edit { it[KEY_BIOMETRIC_LOCK_ENABLED] = enabled }
     }
 
+    suspend fun setBankNotifyEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_BANK_NOTIFY_ENABLED] = enabled }
+    }
+
+    suspend fun setEnabledBankNotifyIds(ids: Set<String>) {
+        val valid = ids.filterTo(LinkedHashSet()) { BankNotificationApp.byId(it) != null }
+        dataStore.edit { it[KEY_ENABLED_BANK_NOTIFY_IDS] = valid }
+    }
+
+    suspend fun setBankNotifyAppEnabled(bankId: String, enabled: Boolean) {
+        if (BankNotificationApp.byId(bankId) == null) return
+        dataStore.edit { prefs ->
+            val currentSet = readEnabledBankNotifyIds(prefs).toMutableSet()
+            if (enabled) currentSet += bankId else currentSet -= bankId
+            prefs[KEY_ENABLED_BANK_NOTIFY_IDS] = currentSet
+        }
+    }
+
+    suspend fun setDebugIncludeSanitizedText(enabled: Boolean) {
+        dataStore.edit { it[KEY_DEBUG_INCLUDE_TEXT] = enabled }
+    }
+
+    suspend fun setDebugShowFloatingPill(enabled: Boolean) {
+        dataStore.edit { it[KEY_DEBUG_SHOW_PILL] = enabled }
+    }
+
     private fun toSnapshot(prefs: Preferences): AppPreferences = AppPreferences(
         themeMode = enumValueOrDefault(prefs[KEY_THEME_MODE].orEmpty(), ThemeMode.SYSTEM),
         privacyMaskEnabled = prefs[KEY_PRIVACY_MASK] ?: false,
@@ -173,6 +214,8 @@ class AppPreferencesRepository(
         activeLedgerId = (prefs[KEY_ACTIVE_LEDGER_ID] ?: 0L).coerceAtLeast(0L),
         autoBookkeepingEnabled = prefs[KEY_AUTO_BOOKKEEPING] ?: false,
         enabledPaymentApps = readEnabledPaymentApps(prefs),
+        bankNotifyEnabled = prefs[KEY_BANK_NOTIFY_ENABLED] ?: true,
+        enabledBankNotifyIds = readEnabledBankNotifyIds(prefs),
         shakeEnabled = prefs[KEY_SHAKE_ENABLED] ?: false,
         shakeSensitivity = enumValueOrDefault(
             prefs[KEY_SHAKE_SENSITIVITY].orEmpty(),
@@ -193,6 +236,8 @@ class AppPreferencesRepository(
         dailyReminderMinute = (prefs[KEY_DAILY_REMINDER_MINUTE] ?: AppPreferences.DEFAULT_DAILY_REMINDER_MINUTE)
             .coerceIn(0, 59),
         biometricLockEnabled = prefs[KEY_BIOMETRIC_LOCK_ENABLED] ?: false,
+        debugIncludeSanitizedText = prefs[KEY_DEBUG_INCLUDE_TEXT] ?: false,
+        debugShowFloatingPill = prefs[KEY_DEBUG_SHOW_PILL] ?: true,
     )
 
     private fun readEnabledPaymentApps(prefs: Preferences): Set<String> {
@@ -200,8 +245,18 @@ class AppPreferencesRepository(
         return stored.filterTo(LinkedHashSet()) { it in PaymentApps.allPackageNames }
     }
 
+    private fun readEnabledBankNotifyIds(prefs: Preferences): Set<String> {
+        val stored = prefs[KEY_ENABLED_BANK_NOTIFY_IDS] ?: return AppPreferences.DEFAULT_ENABLED_BANK_NOTIFY_IDS
+        return stored.filterTo(LinkedHashSet()) { BankNotificationApp.byId(it) != null }
+    }
+
     companion object {
         const val STORE_NAME: String = "qingjian_prefs"
+        private const val MIRROR_PREFS_NAME: String = "qingjian_prefs_sync_mirror"
+        private const val MIRROR_AUTO = "auto_bookkeeping_enabled"
+        private const val MIRROR_SHAKE = "shake_enabled"
+        private const val MIRROR_BANK_NOTIFY = "bank_notify_enabled"
+        private const val MIRROR_BOOT_RESTORE = "boot_auto_restore_enabled"
 
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_PRIVACY_MASK = booleanPreferencesKey("privacy_mask_enabled")
@@ -209,6 +264,8 @@ class AppPreferencesRepository(
         private val KEY_ACTIVE_LEDGER_ID = longPreferencesKey("active_ledger_id")
         private val KEY_AUTO_BOOKKEEPING = booleanPreferencesKey("auto_bookkeeping_enabled")
         private val KEY_ENABLED_PAYMENT_APPS = stringSetPreferencesKey("enabled_payment_apps")
+        private val KEY_BANK_NOTIFY_ENABLED = booleanPreferencesKey("bank_notify_enabled")
+        private val KEY_ENABLED_BANK_NOTIFY_IDS = stringSetPreferencesKey("enabled_bank_notify_ids")
         private val KEY_SHAKE_ENABLED = booleanPreferencesKey("shake_enabled")
         private val KEY_SHAKE_SENSITIVITY = stringPreferencesKey("shake_sensitivity")
         private val KEY_BOOT_AUTO_RESTORE = booleanPreferencesKey("boot_auto_restore_enabled")
@@ -219,8 +276,23 @@ class AppPreferencesRepository(
         private val KEY_DAILY_REMINDER_HOUR = intPreferencesKey("daily_reminder_hour")
         private val KEY_DAILY_REMINDER_MINUTE = intPreferencesKey("daily_reminder_minute")
         private val KEY_BIOMETRIC_LOCK_ENABLED = booleanPreferencesKey("biometric_lock_enabled")
+        private val KEY_DEBUG_INCLUDE_TEXT = booleanPreferencesKey("debug_include_sanitized_text")
+        private val KEY_DEBUG_SHOW_PILL = booleanPreferencesKey("debug_show_floating_pill")
 
-        fun create(context: Context, scope: CoroutineScope): AppPreferencesRepository =
-            AppPreferencesRepository(context.applicationContext.qingJianPreferencesDataStore, scope)
+        private fun readInitialMirror(mirror: SharedPreferences?): AppPreferences {
+            if (mirror == null || !mirror.contains(MIRROR_AUTO)) return AppPreferences()
+            return AppPreferences(
+                autoBookkeepingEnabled = mirror.getBoolean(MIRROR_AUTO, false),
+                shakeEnabled = mirror.getBoolean(MIRROR_SHAKE, false),
+                bankNotifyEnabled = mirror.getBoolean(MIRROR_BANK_NOTIFY, true),
+                bootAutoRestoreEnabled = mirror.getBoolean(MIRROR_BOOT_RESTORE, true),
+            )
+        }
+
+        fun create(context: Context, scope: CoroutineScope): AppPreferencesRepository {
+            val appCtx = context.applicationContext
+            val mirror = appCtx.getSharedPreferences(MIRROR_PREFS_NAME, Context.MODE_PRIVATE)
+            return AppPreferencesRepository(appCtx.qingJianPreferencesDataStore, scope, mirror)
+        }
     }
 }

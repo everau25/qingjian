@@ -18,6 +18,7 @@ import com.evenau25.qingjian.core.PaymentPage
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.StandaloneRefundReceipt
 import com.evenau25.qingjian.core.TransactionRejection
+import com.evenau25.qingjian.core.bank.ParsedBankNotification
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
@@ -108,6 +109,56 @@ class CaptureProcessor(
             createdAtMs = nowMs(),
         )
         return processPrepared(jpeg, descriptor, allowed)
+    }
+
+    /**
+     * Direct offline ingestion path for Pure-Root UID-0 bank notifications (zero screenshot/OCR).
+     * Silently merges into an already-booked screen transaction within 120s without spamming UI,
+     * and shows normal floating confirm card / Live Update when acting as a standalone fallback.
+     */
+    suspend fun processBankNotification(
+        parsed: ParsedBankNotification,
+        allowed: () -> Boolean = { true },
+    ): CaptureProcessOutcome {
+        if (!allowed()) return CaptureProcessOutcome.Skipped("通知监听已关闭")
+        val now = nowMs()
+        val identity = parsed.eventIdentity
+        if (ledger.hasCaptureEvent(identity)) {
+            return CaptureProcessOutcome.DuplicateBeforeModel
+        }
+        val capture = parsed.toCapture(receivedAtMs = now)
+        val bill = parsed.toParsedBill()
+        val decisionMeta = buildDecisionJson(bill.reliable, bill.amountCents != null, bill.direction != null, bill.timeExplicit)
+        return when (val prep = ledger.prepareCandidate(capture, bill, eventKey = identity, requireReview = false)) {
+            CapturePrepOutcome.Ignored -> CaptureProcessOutcome.Ignored
+            is CapturePrepOutcome.Skipped -> CaptureProcessOutcome.Skipped(prep.reason)
+            is CapturePrepOutcome.DuplicateSkipped -> {
+                if (!prep.silentMerge) {
+                    val msg = duplicateTaskMessage(prep.existing, prep.enrichedMerchant, now, zoneId())
+                    feedback.showTerminalNotice(msg)
+                }
+                onStateChanged()
+                CaptureProcessOutcome.Finalized(
+                    CaptureIngestResult.DuplicateSkipped(
+                        existing = prep.existing,
+                        enrichedMerchant = prep.enrichedMerchant,
+                        silentMerge = prep.silentMerge,
+                        upgradedAccountName = prep.upgradedAccountName,
+                    ),
+                )
+            }
+            is CapturePrepOutcome.Ready -> {
+                val settings = settingsProvider()
+                val countdown = settings.overlayCountdownSec
+                if (settings.overlayEnabled && countdown > 0) {
+                    dispatchPendingOverlay(0L, prep.candidate, countdown, decisionMeta)
+                    CaptureProcessOutcome.PendingOverlay(prep.candidate)
+                } else {
+                    val committed = commitAndFinalize(null, prep.candidate, null, decisionMeta)
+                    CaptureProcessOutcome.Finalized(committed)
+                }
+            }
+        }
     }
 
     suspend fun processPrepared(
@@ -202,9 +253,18 @@ class CaptureProcessor(
                     taskId?.let {
                         tasks.markTerminal(it, RecognitionTaskStatus.DUPLICATE, msg, prep.existing.transactionId, decisionMeta)
                     }
-                    feedback.showTerminalNotice(msg)
+                    if (!prep.silentMerge) {
+                        feedback.showTerminalNotice(msg)
+                    }
                     onStateChanged()
-                    CaptureProcessOutcome.Finalized(CaptureIngestResult.DuplicateSkipped(prep.existing, prep.enrichedMerchant))
+                    CaptureProcessOutcome.Finalized(
+                        CaptureIngestResult.DuplicateSkipped(
+                            existing = prep.existing,
+                            enrichedMerchant = prep.enrichedMerchant,
+                            silentMerge = prep.silentMerge,
+                            upgradedAccountName = prep.upgradedAccountName,
+                        ),
+                    )
                 }
 
                 is CapturePrepOutcome.Ready -> {
@@ -330,7 +390,9 @@ class CaptureProcessor(
                 taskId?.let {
                     tasks.markTerminal(it, RecognitionTaskStatus.DUPLICATE, msg, result.existing.transactionId, decisionMeta)
                 }
-                feedback.showTerminalNotice(msg)
+                if (!result.silentMerge) {
+                    feedback.showTerminalNotice(msg)
+                }
             }
 
             is CaptureIngestResult.Skipped -> {

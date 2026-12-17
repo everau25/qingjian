@@ -99,6 +99,41 @@ object PiiScrubber {
         maxLength = DEFAULT_MAX_LENGTH,
     )
 
+    /**
+     * Structure-preserving sanitizer used ONLY during an explicit user-started Manual Debug Session
+     * when the user explicitly toggles on "附带去敏页面文本".
+     * Preserves CJK UI status words, labels, buttons, and amount formats for bug diagnosis while
+     * STILL scrubbing ID cards, phone numbers, full bank card numbers, 8+ digit order/tx numbers,
+     * emails, IPs, secrets, and synthetic canary tokens.
+     */
+    fun scrubForDebugText(
+        input: String,
+        extraSensitiveTerms: Iterable<String> = emptyList(),
+        maxLength: Int = 240,
+    ): String {
+        if (input.isEmpty()) return ""
+        var out = input.replace(controlChars, " ")
+        for (term in extraSensitiveTerms) {
+            if (term.isNotEmpty() && out.contains(term)) {
+                out = out.replace(term, REDACTED)
+            }
+        }
+        out = bearerOrSecret.replace(out, "[SECRET]")
+        out = syntheticCanary.replace(out, REDACTED)
+        out = mainlandId.replace(out, "[ID]")
+        out = groupedBankCard.replace(out, "[CARD]")
+        out = mainlandPhone.replace(out, "[PHONE]")
+        out = longDigits.replace(out, "[NUM]")
+        out = email.replace(out, "[EMAIL]")
+        out = ipv4.replace(out, "[IP]")
+        out = txToken.replace(out, "[TXID]")
+        return if (maxLength > 0 && out.length > maxLength) {
+            out.take(maxLength) + "...[truncated]"
+        } else {
+            out
+        }
+    }
+
     const val REDACTED: String = "[REDACTED]"
     const val DEFAULT_MAX_LENGTH: Int = 16_384
 }

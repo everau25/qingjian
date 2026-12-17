@@ -40,7 +40,8 @@ object RootEventCommandBuilder {
             "*Osp*|*OnsitePay*|*OfflinePay*|*OPSuccess*|*NResPage*|*Nfc*|*NFC*|*nfc*|*XRiver*|*nebulax*|" +
             "*SchemeLauncher*|*Transfer*|*Payee*|*WebView*|*WebOffLine*|*WebActivity*|*Nebula*|*Qr*|*QR*|" +
             "*Buy*|*Ultron*|*Weex*|*NewPage*|*Lego*|*Counter*|*Dcep*|*MixPay*|*CJPay*|*DyPay*|*Fkm*|*Skm*|" +
-            "*BuyNow*|*ChatBuy*|*AnnieX*|*Bullet*|*UPPay*|*UPActivity*|*UnionPay*|*LiteProcess*"
+            "*BuyNow*|*ChatBuy*|*AnnieX*|*Bullet*|*UPPay*|*UPActivity*|*UnionPay*|*LiteProcess*|" +
+            "*OrderConfirm*|*WMMP*|*WMOrderDetail*"
 
     fun wakeAction(ownPackage: String): String =
         RootPrivilegeCommands.validatePackageName(ownPackage) + WAKE_ACTION_SUFFIX
@@ -72,16 +73,24 @@ object RootEventCommandBuilder {
             "am start-foreground-service --user 0 -n $pkg/$ROOT_CAPTURE_SERVICE_CLASS -a sync"
     }
 
-    /** Builds the passive 11-app `logcat -b events` command dynamically from [targetPackages]. */
+    /**
+     * Builds the passive `logcat -b events` command dynamically from [targetPackages] and optional
+     * [bankNotificationPackages] (UID-0 `notification_enqueue` / `notification_posted` watching
+     * with ZERO `BIND_NOTIFICATION_LISTENER_SERVICE`).
+     */
     fun buildEventStreamCommand(
         ownPackage: String,
         targetPackages: Collection<String> = PaymentApps.allPackageNames,
+        bankNotificationPackages: Collection<String> = emptyList(),
     ): String {
         val pkg = RootPrivilegeCommands.validatePackageName(ownPackage)
         val validatedTargets = targetPackages
             .map(RootPrivilegeCommands::validatePackageName)
             .distinct()
-        if (validatedTargets.isEmpty()) {
+        val validatedBankPkgs = bankNotificationPackages
+            .map(RootPrivilegeCommands::validatePackageName)
+            .distinct()
+        if (validatedTargets.isEmpty() && validatedBankPkgs.isEmpty()) {
             return "echo \"HB ready\"; $LOGCAT_EVENTS_COMMAND"
         }
 
@@ -124,6 +133,27 @@ object RootEventCommandBuilder {
         }
         val pkgCase = pkgPatterns.distinct().joinToString("|")
         val wakeCmd = buildWakeCommand(pkg)
+        val activityWakeClause = if (pkgCase.isNotEmpty()) {
+            "case \"\$l\" in $pkgCase) " +
+                "case \"\$l\" in $WAKE_ACTIVITY_CASE_PATTERN) " +
+                "now=\$SECONDS; " +
+                "if [ \$((now - lw)) -ge 1 ]; then lw=\$now; ( $wakeCmd >/dev/null 2>&1 ) & fi ;; " +
+                "esac ;; " +
+                "esac; "
+        } else {
+            ""
+        }
+        val notifBranch = if (validatedBankPkgs.isNotEmpty()) {
+            val bankCase = validatedBankPkgs.joinToString("|") { "*$it*" }
+            "*notification_enqueue*|*notification_posted*) " +
+                "case \"\$l\" in $bankCase) " +
+                "echo \"\$l\" || break; " +
+                "now=\$SECONDS; " +
+                "if [ \$((now - lw)) -ge 1 ]; then lw=\$now; ( $wakeCmd >/dev/null 2>&1 ) & fi ;; " +
+                "esac ;; "
+        } else {
+            ""
+        }
 
         return "sh -c 'echo \"PID \$\$\"; $LOGCAT_EVENTS_COMMAND' | { " +
             "LPID=\"\"; " +
@@ -136,18 +166,18 @@ object RootEventCommandBuilder {
             "case \"\$l\" in " +
             "*wm_set_resumed_activity*|*wm_on_resume_called*) " +
             "echo \"\$l\" || break; " +
-            "case \"\$l\" in $pkgCase) " +
-            "case \"\$l\" in $WAKE_ACTIVITY_CASE_PATTERN) " +
-            "now=\$SECONDS; " +
-            "if [ \$((now - lw)) -ge 1 ]; then lw=\$now; ( $wakeCmd >/dev/null 2>&1 ) & fi ;; " +
-            "esac ;; " +
-            "esac ;; " +
+            activityWakeClause +
+            ";; " +
             "*wm_pause_activity*) " +
             "echo \"\$l\" || break ;; " +
+            notifBranch +
             "esac; " +
             "done; " +
             "test -n \"\$LPID\" && kill \"\$LPID\" 2>/dev/null; }"
     }
+
+    /** UID-0 command to read unredacted active notifications without BIND_NOTIFICATION_LISTENER_SERVICE. */
+    fun buildNotificationDumpCommand(): String = "dumpsys notification --noredact"
 
     /** Pure-POSIX foreground-activity query fallback (no external `grep` binary). */
     fun buildTopResumedQueryCommand(): String =

@@ -49,9 +49,9 @@ object MeituanFamilySupport {
 
     private val postCashierResultActivityPattern = Regex(
         "(?:PayResult|PaySuccess|PayComplete|MTPayResult|DianpingPayResult|OrderResult|OrderStatus|" +
-            "OrderConfirm|OrderProgress|OrderTrack|TakeoutOrder|WaimaiOrder|VoucherResult|CouponResult|" +
-            "GroupResult|BikeOrder|PowerBank|MRNBaseActivity|MRNActivity|TitansActivity|TitansWebView|" +
-            "KNBWebView|DianpingWebActivity|CommonWebActivity|HybridActivity|WebActivity)",
+            "OrderConfirm|OrderProgress|OrderTrack|TakeoutOrder|WaimaiOrder|WMMPActivity|WMOrderDetailActivity|" +
+            "VoucherResult|CouponResult|GroupResult|BikeOrder|PowerBank|MRNBaseActivity|MRNActivity|" +
+            "TitansActivity|TitansWebView|KNBWebView|DianpingWebActivity|CommonWebActivity|HybridActivity|WebActivity)",
         RegexOption.IGNORE_CASE,
     )
 
@@ -81,7 +81,7 @@ object MeituanFamilySupport {
     )
 
     private val inlineMeituanSuccessAmountRegex = Regex(
-        "(?:支付成功|付款成功|订单已支付|扣款成功|充电宝扣款成功|单车扣款成功|骑行扣款成功)[：:]?(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?元)(?![0-9.])",
+        "(?:支付成功|付款成功|订单已支付|扣款成功|充电宝扣款成功|单车扣款成功|骑行扣款成功)[：:]?(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|Y[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})元?|([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?元)(?![0-9.])",
     )
 
     private val standaloneMeituanSuccessAmountLabel = setOf(
@@ -90,7 +90,8 @@ object MeituanFamilySupport {
 
     private val meituanFeeOrPromoLine = Regex(
         "配送费|打包费|包装费|餐盒费|餐具费|冷链费|保温袋|满减|红包|立减|美团神券|神券|津贴|优惠|抵扣|已省|共省|" +
-            "预计送达|商品总价|商品小计|商品总计|原价|准时宝|慢必赔|食安险|放心吃|起送|换购|加价购|凑单",
+            "预计送达|商品总价|商品小计|商品总计|原价|准时宝|慢必赔|食安险|放心吃|起送|换购|加价购|凑单|" +
+            "月付福利|现金券|支付奖励|限时奖励|今日下单奖励|待领|可领取|下次支付|无门槛",
     )
 
     private val meituanInternalMethodPositive = Regex(
@@ -166,7 +167,7 @@ object MeituanFamilySupport {
         orderedTexts.forEachIndexed { index, text ->
             val beforeCount = tier1.size
             inlineMeituanSuccessAmountRegex.findAll(text).forEach { m ->
-                val raw = m.groupValues[1].ifBlank { m.groupValues[2] }
+                val raw = m.groupValues[1].ifBlank { m.groupValues[2] }.ifBlank { m.groupValues[3] }
                 Money.parseCents(raw)?.let { tier1 += it }
             }
             if (tier1.size == beforeCount && text.trimEnd(':', '：') in standaloneMeituanSuccessAmountLabel) {
@@ -238,8 +239,11 @@ object MeituanFamilySupport {
         if (role == ActivityRole.HISTORY) return DetectionDiagnostic(null, "history_activity")
         if (role == ActivityRole.IGNORE) return DetectionDiagnostic(null, "ineligible_activity")
 
-        // Strict 45s post-cashier window gate: without recentCashierTransition, ALWAYS reject.
-        if (!ctx.recentCashierTransition) {
+        // Strict 45s post-cashier window gate applies to POST_CASHIER_RESULT containers;
+        // an active CASHIER surface (e.g. MTCashierActivity / HybridCashierActivity) displaying
+        // an explicit in-cashier success screen ("支付成功 ¥16.99") is already inside the cashier.
+        val isInCashier = role == ActivityRole.CASHIER
+        if (!isInCashier && !ctx.recentCashierTransition) {
             return DetectionDiagnostic(null, "no_recent_cashier_transition")
         }
 
@@ -266,7 +270,8 @@ object MeituanFamilySupport {
         val hasOrderControl = prepared.texts.any {
             PlatformDetectionSupport.stripTrailingArrows(it) in OcrTextLexicon.MEITUAN_ORDER_CONTROLS
         }
-        val heuristicStatus = !explicitStatus &&
+        val heuristicStatus = !isInCashier &&
+            !explicitStatus &&
             paidAmounts.size == 1 &&
             OcrTextLexicon.MEITUAN_PROGRESS_CUE.containsMatchIn(prepared.joined) &&
             hasOrderControl

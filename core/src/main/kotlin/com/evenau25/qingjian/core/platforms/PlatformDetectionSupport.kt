@@ -266,8 +266,14 @@ internal object PlatformDetectionSupport {
                 buildSignals(prepared, "none", effectiveActualAmounts, selectedForDiag, includeEcommerceSummary = true),
             )
         }
-        val selectedAmounts = PlatformAmountMatcher.selectSingleAmount(prepared.orderedTexts, effectiveActualAmounts)
-        val signals = buildSignals(prepared, "explicit_success", effectiveActualAmounts, selectedAmounts, includeEcommerceSummary = true)
+        val anchoredAmounts = if (effectiveActualAmounts.isEmpty()) {
+            PlatformAmountMatcher.extractSuccessAnchoredAmounts(prepared.orderedTexts)
+        } else {
+            emptyList()
+        }
+        val primaryActualAmounts = if (effectiveActualAmounts.isNotEmpty()) effectiveActualAmounts else anchoredAmounts
+        val selectedAmounts = PlatformAmountMatcher.selectSingleAmount(prepared.orderedTexts, primaryActualAmounts)
+        val signals = buildSignals(prepared, "explicit_success", primaryActualAmounts, selectedAmounts, includeEcommerceSummary = true)
         return finalizeSingleAmountMatch(
             page = page,
             texts = prepared.texts,
@@ -284,7 +290,7 @@ internal object PlatformDetectionSupport {
                 }
                 when {
                     dedicatedCashier -> null
-                    effectiveActualAmounts.size != 1 && !(transaction != null && hasTime) &&
+                    primaryActualAmounts.size != 1 && !(transaction != null && hasTime) &&
                         !(completionControl && prepared.texts.none { it.contains("商品价格") }) -> "ecommerce_structure"
                     else -> null
                 }

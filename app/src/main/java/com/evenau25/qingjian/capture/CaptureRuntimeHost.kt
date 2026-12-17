@@ -9,6 +9,8 @@ package com.evenau25.qingjian.capture
 import android.content.Context
 import android.content.Intent
 import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.bank.BankNotificationApp
+import com.evenau25.qingjian.diag.ManualDebugRecorder
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
 import com.evenau25.qingjian.domain.port.CaptureLedgerPort
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
@@ -27,6 +29,8 @@ fun interface AlarmRescheduleCallback {
 data class CaptureSettingsSnapshot(
     val autoBookkeepingEnabled: Boolean = false,
     val enabledPaymentApps: Set<String> = PaymentApps.allPackageNames,
+    val bankNotifyEnabled: Boolean = false,
+    val enabledBankNotifyIds: Set<String> = BankNotificationApp.defaultEnabledIds,
     val shakeEnabled: Boolean = false,
     val bootAutoRestoreEnabled: Boolean = false,
     val overlayEnabled: Boolean = true,
@@ -34,10 +38,13 @@ data class CaptureSettingsSnapshot(
     val liveUpdateEnabled: Boolean = true,
 ) {
     val anyCaptureEnabled: Boolean
-        get() = autoBookkeepingEnabled || shakeEnabled
+        get() = autoBookkeepingEnabled || shakeEnabled || (bankNotifyEnabled && enabledBankNotifyIds.isNotEmpty())
 
     fun autoAllowed(packageName: String): Boolean =
         autoBookkeepingEnabled && packageName in enabledPaymentApps
+
+    fun enabledBankNotifyPackages(): Set<String> =
+        if (bankNotifyEnabled) BankNotificationApp.packagesForEnabledIds(enabledBankNotifyIds) else emptySet()
 }
 
 /** Zero-PII diagnostic event sink bridged to Room `diagnostic_events` by the application container. */
@@ -70,11 +77,19 @@ interface CaptureRuntimeHost {
     val alarmRescheduler: AlarmRescheduleCallback
     val diagnostics: CaptureDiagnosticSink
     val taskRecovery: Deferred<Unit>
+    val manualDebugRecorder: ManualDebugRecorder?
+        get() = null
 
     val notificationSmallIconRes: Int
         get() = android.R.drawable.ic_menu_agenda
 
     fun settingsSnapshot(): CaptureSettingsSnapshot
+
+    suspend fun awaitPreferencesLoaded() {}
+
+    fun arePreferencesLoaded(): Boolean = true
+
+    fun setDebugPillTemporarilyHidden(hidden: Boolean) {}
 
     fun autoGeneration(packageName: String): Long = 0L
 

@@ -45,6 +45,18 @@ sealed class CrossAppDedupDecision {
     ) : CrossAppDedupDecision()
 }
 
+/** Result of bidirectional bank-notification <-> screen-capture cross-source deduplication. */
+sealed class BankCrossSourceDecision {
+    data object AllowNew : BankCrossSourceDecision()
+
+    data class MergeIntoExisting(
+        val existingTxId: Long,
+        val enrichedMerchantIfBetter: String?,
+        val upgradeAccountFromIncoming: Boolean,
+        val silent: Boolean,
+    ) : BankCrossSourceDecision()
+}
+
 /**
  * Pure-JVM anti-duplicate coordinator for cross-app cashier jumps:
  * `{meituan, meituan_waimai, dianping, taobao}` -> `{wechat, alipay}` -> back to merchant app.
@@ -77,6 +89,7 @@ object CrossAppDedupCoordinator {
     private val genericMerchantPatterns: List<Regex> = listOf(
         Regex("^(?:美团|大众点评|淘宝|天猫|饿了么)(?:平台)?(?:商户|订单|消费|支出|收银台|外卖)?$"),
         Regex("^(?:北京三快|上海汉涛|浙江淘宝|拉扎斯).*有限公司$"),
+        Regex("^(?:中国)?(?:农业|工商|建设|中国|交通|招商|邮储|中信|浦发|兴业|光大|民生|平安|银联|云闪付|农行|工行|建行|中行|交行|招行)(?:银行)?(?:信用卡|储蓄卡|借记卡)?(?:消费|支出|收入|入账|付款|扣款)?$"),
     )
 
     fun evaluate(
@@ -134,6 +147,56 @@ object CrossAppDedupCoordinator {
         if (compact.isBlank()) return true
         if (compact in genericPlatformMerchants) return true
         return genericMerchantPatterns.any { it.matches(compact) }
+    }
+
+    /**
+     * Bidirectional 120s cross-source deduplication between a Pure-Root UID-0 bank notification
+     * (`origin = "bank_notify:*"`) and ANY recent screen-captured payment (`payment_auto:*` / `ocr`),
+     * so bank push + Meituan/WeChat/Alipay screen capture NEVER double-book.
+     *
+     * - When incoming is a bank notification and a recent screen-captured tx matches `(direction, amount, <=120s)`:
+     *   suppresses duplicate, preserves the screen's richer merchant name, and signals silent account upgrade.
+     * - When incoming is a screen capture and a recent bank-notification tx matches `(direction, amount, <=120s)`:
+     *   suppresses duplicate and upgrades the bank notification's generic merchant to the screen's store name.
+     */
+    fun evaluateBankCrossSource(
+        incomingIsBankNotification: Boolean,
+        incomingOrigin: String,
+        incomingDirection: Direction,
+        incomingAmountCents: Long,
+        incomingOccurredAtMs: Long,
+        incomingMerchant: String,
+        recentTransactions: List<ConfirmedExternalPayment>,
+        windowMs: Long = CROSS_APP_DEDUP_WINDOW_MS,
+    ): BankCrossSourceDecision {
+        if (incomingAmountCents <= 0L) return BankCrossSourceDecision.AllowNew
+        val effectiveWindow = windowMs.coerceAtLeast(0L)
+        val matched = recentTransactions
+            .asSequence()
+            .filter { existing ->
+                val existingIsBank = existing.provider.startsWith("bank_notify:")
+                val oppositeSource = incomingIsBankNotification != existingIsBank
+                oppositeSource &&
+                    existing.direction == incomingDirection &&
+                    existing.amountCents == incomingAmountCents &&
+                    abs(incomingOccurredAtMs - existing.occurredAtMs) <= effectiveWindow
+            }
+            .minWithOrNull(
+                compareBy<ConfirmedExternalPayment> { abs(incomingOccurredAtMs - it.occurredAtMs) }
+                    .thenByDescending { it.occurredAtMs }
+                    .thenByDescending { it.txId },
+            ) ?: return BankCrossSourceDecision.AllowNew
+
+        val enrichedMerchant = selectBetterMerchant(
+            existingMerchant = matched.merchant,
+            incomingMerchant = incomingMerchant,
+        )
+        return BankCrossSourceDecision.MergeIntoExisting(
+            existingTxId = matched.txId,
+            enrichedMerchantIfBetter = enrichedMerchant,
+            upgradeAccountFromIncoming = incomingIsBankNotification,
+            silent = incomingIsBankNotification,
+        )
     }
 
     private fun selectBetterMerchant(existingMerchant: String, incomingMerchant: String): String? {

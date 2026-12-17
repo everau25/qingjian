@@ -35,6 +35,8 @@ internal class RootEventStreamController(
     private val shouldStayActive: () -> Boolean,
     private val desiredTargets: () -> Set<String>,
     private val onEvent: (RootActivityEvent, Boolean) -> Unit,
+    private val desiredBankNotificationTargets: () -> Set<String> = { emptySet() },
+    private val onNotificationEvent: (RootNotificationEvent) -> Unit = {},
     private val healthWatchdog: RootHealthWatchdog? = null,
     private val shell: ShellRunner = SuShellRunner,
     private val nowElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
@@ -45,6 +47,7 @@ internal class RootEventStreamController(
     private val rawLinesReceived = AtomicLong(0L)
     @Volatile private var streamJob: Job? = null
     @Volatile private var activeTargetPackages: Set<String> = emptySet()
+    @Volatile private var activeBankNotificationPackages: Set<String> = emptySet()
     @Volatile var streamConnected: Boolean = false
         private set
     @Volatile private var lastRawLineAtElapsedMs: Long = -1L
@@ -64,13 +67,21 @@ internal class RootEventStreamController(
         if (!shouldStayActive()) return
 
         val targets = desiredTargets()
+        val bankTargets = desiredBankNotificationTargets()
         if (streamJob?.isActive == true) {
-            if (!RootEventParser.shouldRestartEventStream(activeTargetPackages, targets)) return
+            if (!RootEventParser.shouldRestartEventStream(activeTargetPackages, targets) &&
+                activeBankNotificationPackages == bankTargets
+            ) return
             stop()
         }
 
         activeTargetPackages = targets
-        val streamCommand = RootEventCommandBuilder.buildEventStreamCommand(ownPackage, targets)
+        activeBankNotificationPackages = bankTargets
+        val streamCommand = RootEventCommandBuilder.buildEventStreamCommand(
+            ownPackage = ownPackage,
+            targetPackages = targets,
+            bankNotificationPackages = bankTargets,
+        )
 
         streamJob = scope.launch {
             val selfJob = coroutineContext[Job]
@@ -105,6 +116,16 @@ internal class RootEventStreamController(
                                 healthWatchdog?.recordHealthyHeartbeat(now)
                             }
                             if (line == "HB" || line.startsWith("HB ")) return@streamLines
+                            if (RootNotificationDumpParser.isNotificationEventLine(line)) {
+                                val notifEvent = RootNotificationDumpParser.parseNotificationEventLine(line)
+                                    ?: return@streamLines
+                                val isInitialTailLine =
+                                    (rawTotal - rawAtStart) <= 2L && (now - startedAt) < INITIAL_TAIL_WINDOW_MS
+                                if (!isInitialTailLine) {
+                                    onNotificationEvent(notifEvent)
+                                }
+                                return@streamLines
+                            }
                             if (!RootEventParser.isCandidateLine(line)) return@streamLines
                             val event = RootEventParser.parseLine(line) ?: return@streamLines
                             val isInitialTailLine =

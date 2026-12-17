@@ -86,6 +86,17 @@ internal class RootCaptureProbeRunner(
         detached.forEach { it.cancel() }
     }
 
+    /** Immediately cancels an active pre-payment probe so a new result Activity isn't blocked on `captureBusy`. */
+    fun cancelActiveProbeImmediately() {
+        synchronized(lock) {
+            val session = activeProbe ?: return
+            session.stopFurtherProbes.set(true)
+            session.keepAwakeJob?.cancel()
+            session.loopJob?.cancel()
+            activeProbe = null
+        }
+    }
+
     /** Detaches an already-captured in-flight PNG so quick taps on 「完成」 still finish OCR. */
     fun stopGracefully() {
         synchronized(lock) {
@@ -227,6 +238,7 @@ internal class RootCaptureProbeRunner(
     ): ProbeResult {
         if (!captureBusy.compareAndSet(false, true)) return ProbeResult(ProbeOutcome.BUSY_RETRY, "capture_busy")
         var bitmap: Bitmap? = null
+        val probeStartElapsed = SystemClock.elapsedRealtime()
         return try {
             fun stillPermitted(): Boolean =
                 shouldStayActive() && isAwakeAndUnlocked() &&
@@ -243,23 +255,31 @@ internal class RootCaptureProbeRunner(
             if (dismissed) delay(RootShakeController.OVERLAY_SETTLE_DELAY_MS)
             if (!stillForeground()) return ProbeResult(ProbeOutcome.FAILED, "stale_window")
 
-            val minGap = 200L - (SystemClock.elapsedRealtime() - state.lastScreenshotAt)
+            val minGap = 100L - (SystemClock.elapsedRealtime() - state.lastScreenshotAt)
             if (state.lastScreenshotAt != 0L && minGap > 0L) delay(minGap)
             if (!stillForeground()) return ProbeResult(ProbeOutcome.FAILED, "stale_window")
 
+            // Mark in-flight BEFORE screencap so a fast tap on 「完成」 during screencap still finishes OCR.
+            val startedCapture = synchronized(lock) {
+                if (!stillForeground()) false else { session.inFlightOcr.set(true); true }
+            }
+            if (!startedCapture) return ProbeResult(ProbeOutcome.FAILED, "stale_window")
+
             state.probesExecuted.incrementAndGet()
             state.lastScreenshotAt = SystemClock.elapsedRealtime()
-            val png = shell.runBytes("screencap -p", timeoutMs = 4_000L)
+            host.setDebugPillTemporarilyHidden(true)
+            val png = try {
+                shell.runBytes("screencap -p", timeoutMs = 4_000L)
+            } finally {
+                host.setDebugPillTemporarilyHidden(false)
+            }
             if (!png.ok || !ShellRunner.isPng(png.bytes)) return ProbeResult(ProbeOutcome.FAILED, "screencap_failed")
 
             val fp = ShellRunner.frameFingerprint(png.bytes)
             RootCaptureProbeHelpers.reuseUnchangedFrame(session, fp, allowLoadingRetry, postCashierMode, transitionAttempts)
                 ?.let { return it }
 
-            val captured = synchronized(lock) {
-                if (!stillForeground()) false else { session.inFlightOcr.set(true); true }
-            }
-            if (!captured) return ProbeResult(ProbeOutcome.FAILED, "stale_window")
+            if (!stillPermitted()) return ProbeResult(ProbeOutcome.FAILED, "stale_window")
 
             bitmap = RootCaptureProbeHelpers.decodeScaledBitmap(png.bytes, 1800)
                 ?: return ProbeResult(ProbeOutcome.FAILED, "decode_failed")
@@ -271,9 +291,12 @@ internal class RootCaptureProbeRunner(
             if (!stillPermitted()) return ProbeResult(ProbeOutcome.FAILED, "stale_window")
 
             val rawTexts = ocr.lines.map { it.text }
+            val probeDurationMs = (SystemClock.elapsedRealtime() - probeStartElapsed).coerceAtLeast(0L)
             val rawPage = PaymentPage(pkg, windowId, activity, rawTexts, editable = false)
             if (CapturePrivacy.sensitive(rawPage)) {
-                return handleSensitive(session, fp, pkg, rawTexts, emptyList(), "sensitive_raw")
+                val res = handleSensitive(session, fp, pkg, rawTexts, emptyList(), "sensitive_raw")
+                recordDebugProbe(pkg, activity, attempt, res, probeDurationMs, emptyList(), isSensitive = true)
+                return res
             }
 
             val localLines = ocr.lines.map { line ->
@@ -283,7 +306,9 @@ internal class RootCaptureProbeRunner(
             val cleanTexts = RootOcrLineSanitizer.prepareForDetector(localLines, ocr.width, ocr.height)
             val page = PaymentPage(pkg, windowId, activity, cleanTexts, editable = false)
             if (CapturePrivacy.sensitive(page)) {
-                return handleSensitive(session, fp, pkg, rawTexts, cleanTexts, "sensitive_clean")
+                val res = handleSensitive(session, fp, pkg, rawTexts, cleanTexts, "sensitive_clean")
+                recordDebugProbe(pkg, activity, attempt, res, probeDurationMs, emptyList(), isSensitive = true)
+                return res
             }
 
             val isPending = PaymentPageDetector.isPendingWechatReceipt(rawPage) ||
@@ -294,14 +319,20 @@ internal class RootCaptureProbeRunner(
 
             val recentReceipt = session.sawPendingReceipt.get()
             val diag = visits.diagnose(page, recentReceiptTransition = recentReceipt, recentCashierTransition = postCashierMode)
-            val match = diag.match ?: return RootCaptureProbeHelpers.classifyNonMatch(
-                session, fp, diag, rawTexts, cleanTexts, isPending, recentReceipt,
-                attempt, maxProbes, transitionAttempts, allowLoadingRetry, qrReceiveMode, postCashierMode,
-            )
+            val match = diag.match ?: run {
+                val nonMatch = RootCaptureProbeHelpers.classifyNonMatch(
+                    session, fp, diag, rawTexts, cleanTexts, isPending, recentReceipt,
+                    attempt, maxProbes, transitionAttempts, allowLoadingRetry, qrReceiveMode, postCashierMode,
+                )
+                recordDebugProbe(pkg, activity, attempt, nonMatch, probeDurationMs, cleanTexts, isSensitive = false)
+                return nonMatch
+            }
 
             if (!claims.observe(match) || !claims.claim(match)) {
                 session.rememberFrame(fp, ProbeOutcome.ALREADY_CLAIMED, diag.reason)
-                return ProbeResult(ProbeOutcome.ALREADY_CLAIMED, diag.reason, rawTexts.size, cleanTexts.size, recentReceipt)
+                val claimed = ProbeResult(ProbeOutcome.ALREADY_CLAIMED, diag.reason, rawTexts.size, cleanTexts.size, recentReceipt)
+                recordDebugProbe(pkg, activity, attempt, claimed, probeDurationMs, cleanTexts, isSensitive = false)
+                return claimed
             }
 
             val jpeg = withContext(Dispatchers.Default) { host.ocrClient.prepareScreenshot(activeBitmap) }
@@ -337,7 +368,9 @@ internal class RootCaptureProbeRunner(
                 JSONObject().put("package", pkg).put("attempt", attempt).put("direction", match.direction.name).toString(),
             )
             host.onCaptureStateChanged()
-            ProbeResult(ProbeOutcome.CAPTURED, diag.reason)
+            val capturedRes = ProbeResult(ProbeOutcome.CAPTURED, diag.reason, rawTexts.size, cleanTexts.size, recentReceipt)
+            recordDebugProbe(pkg, activity, attempt, capturedRes, probeDurationMs, cleanTexts, isSensitive = false)
+            capturedRes
         } catch (cancelled: CancellationException) {
             state.recordTrace("probe", pkg, activity, "cancelled", attempt = attempt)
             throw cancelled
@@ -369,6 +402,36 @@ internal class RootCaptureProbeRunner(
         val outcome = if (inProgress) ProbeOutcome.RETRY_CASHIER else ProbeOutcome.PRIVACY_ABORT
         session.rememberFrame(fp, outcome, reason)
         return ProbeResult(outcome, reason, rawTexts.size, if (cleanTexts.isEmpty()) -1 else cleanTexts.size, session.sawPendingReceipt.get())
+    }
+
+    private fun recordDebugProbe(
+        pkg: String,
+        activity: String,
+        attempt: Int,
+        probe: ProbeResult,
+        durationMs: Long,
+        cleanLines: List<String>,
+        isSensitive: Boolean,
+    ) {
+        val recorder = host.manualDebugRecorder ?: return
+        if (!recorder.isRecording) return
+        val extra = buildMap {
+            put("attempt", attempt.toString())
+            if (probe.rawLines >= 0) put("rawLines", probe.rawLines.toString())
+            if (probe.cleanLines >= 0) put("cleanLines", probe.cleanLines.toString())
+            if (probe.retryTrigger.isNotEmpty()) put("retryTrigger", probe.retryTrigger)
+        }
+        recorder.record(
+            kind = "probe",
+            pkg = pkg,
+            activity = activity,
+            outcome = probe.outcome.name.lowercase(),
+            reason = probe.detectReason,
+            durationMs = durationMs,
+            extra = extra,
+            rawLines = if (isSensitive) emptyList() else cleanLines,
+            isSensitive = isSensitive,
+        )
     }
 
     private fun logProbeOutcome(pkg: String, activity: String, attempt: Int, probe: ProbeResult, postCashierMode: Boolean) {

@@ -20,9 +20,9 @@ import com.evenau25.qingjian.core.PaymentApps
  * for Pure Root Mode across all 11 supported payment platforms.
  */
 object RootActivityPolicy {
-    const val INITIAL_PROBE_DELAY_MS = 500L
-    const val ACTIVE_PAYMENT_RETRY_DELAY_MS = 200L
-    const val MAX_ACTIVE_PAYMENT_PROBES = 45
+    const val INITIAL_PROBE_DELAY_MS = 220L
+    const val ACTIVE_PAYMENT_RETRY_DELAY_MS = 120L
+    const val MAX_ACTIVE_PAYMENT_PROBES = 60
     const val POST_CASHIER_RESULT_WINDOW_MS = 45_000L
     const val MAX_POST_CASHIER_PROBES = 25
     const val POST_CASHIER_TRANSITION_MAX_ATTEMPT = 12

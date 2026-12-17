@@ -75,6 +75,8 @@ sealed class CapturePrepOutcome {
     data class DuplicateSkipped(
         val existing: CapturedTxSummary,
         val enrichedMerchant: String? = null,
+        val silentMerge: Boolean = false,
+        val upgradedAccountName: String? = null,
     ) : CapturePrepOutcome()
 
     data class Skipped(val reason: String) : CapturePrepOutcome()
@@ -92,6 +94,8 @@ sealed class CaptureIngestResult {
     data class DuplicateSkipped(
         val existing: CapturedTxSummary,
         val enrichedMerchant: String? = null,
+        val silentMerge: Boolean = false,
+        val upgradedAccountName: String? = null,
     ) : CaptureIngestResult()
 
     data class Skipped(val reason: String) : CaptureIngestResult()

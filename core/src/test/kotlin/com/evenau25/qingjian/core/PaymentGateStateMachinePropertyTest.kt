@@ -16,6 +16,7 @@ import io.kotest.property.arbitrary.element
 import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.list
 import io.kotest.property.arbitrary.of
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import org.junit.Test
 
@@ -125,7 +126,7 @@ class PaymentGateStateMachinePropertyTest {
         checkAll(
             config,
             SyntheticArbs.realisticBillCents(),
-            SyntheticArbs.syntheticTxId(),
+            SyntheticArbs.syntheticTxId().withEdgecases("TX31qNa71EcvvPIgGP4U0mj"),
             promoArb,
             promoArb,
         ) { cents, txId, promo1, promo2 ->

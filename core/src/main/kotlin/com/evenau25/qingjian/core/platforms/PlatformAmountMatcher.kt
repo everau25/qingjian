@@ -41,6 +41,9 @@ internal object PlatformAmountMatcher {
         "商品总价", "商品金额", "商品小计", "已减", "共减", "减免", "神券", "美团神券", "超级吃货卡", "吃货卡", "吃货豆",
         "准时宝", "慢必赔", "食安险", "放心吃", "起送", "预计省", "约省", "立省", "可省", "再省",
         "换购", "加价购", "凑单", "券后", "到手价", "划线价", "参考价", "预估", "津贴", "预计送达",
+        "全额返", "拼单返", "领现金", "瓜分", "现金奖励", "支付奖励", "限时奖励", "今日下单奖励",
+        "月付福利", "立得", "可抵扣", "待领", "可领取", "下次支付", "无门槛", "现金券",
+        "抽免单", "得红包", "拆红包", "免费领",
     )
 
     val nonTransactionPrecedingCues = listOf(
@@ -53,6 +56,9 @@ internal object PlatformAmountMatcher {
         "商品总价", "商品金额", "商品小计", "已减", "共减", "减免", "神券", "美团神券", "超级吃货卡", "吃货卡", "吃货豆",
         "准时宝", "慢必赔", "食安险", "放心吃", "起送", "预计省", "约省", "立省", "可省", "再省",
         "换购", "加价购", "凑单", "券后", "到手价", "划线价", "参考价", "预估", "津贴", "预计送达",
+        "全额返", "拼单返", "领现金", "瓜分", "现金奖励", "支付奖励", "限时奖励", "今日下单奖励",
+        "月付福利", "立得", "可抵扣", "待领", "可领取", "下次支付", "无门槛", "现金券",
+        "抽免单", "得红包", "拆红包", "免费领",
     )
 
     val nonFreeShippingFee = Regex("(?<!免)运费")
@@ -91,6 +97,12 @@ internal object PlatformAmountMatcher {
     )
     private val qrArrivalInlineAmount = Regex(
         "(?:(?:微信|支付宝|二维码)?(?:收款|收钱)?到账|(?:你?[已己]|成功)收[款钱]|向你付款)[：:]?[¥+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?(?![0-9.])",
+    )
+    private val inlineSuccessAnchoredAmount = Regex(
+        "(?:订单支付成功|订单已支付|付款已成功|支付成功|付款成功|支付完成|付款完成|交易成功|购买成功|下单成功)[：:]?(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|Y[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})元?|([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?元)(?![0-9.])",
+    )
+    private val standaloneSuccessAnchor = setOf(
+        "订单支付成功", "订单已支付", "付款已成功", "支付成功", "付款成功", "支付完成", "付款完成", "交易成功", "购买成功", "下单成功",
     )
     private val paymentMethodLabels = setOf("支付方式", "付款方式")
 
@@ -184,6 +196,26 @@ internal object PlatformAmountMatcher {
 
     fun extractQrArrivalAmounts(texts: List<String>): List<Long> = texts.flatMap { text ->
         qrArrivalInlineAmount.findAll(text).mapNotNull { Money.parseCents(it.groupValues[1]) }.toList()
+    }.distinct()
+
+    /**
+     * Extracts an unambiguous payment amount anchored directly on or immediately below an
+     * explicit success line (e.g. PDD `NewPageMaskActivity` popups with coupon clutter below).
+     */
+    fun extractSuccessAnchoredAmounts(texts: List<String>): List<Long> = texts.flatMapIndexed { index, text ->
+        val found = mutableListOf<Long>()
+        inlineSuccessAnchoredAmount.findAll(text).forEach { m ->
+            val raw = m.groupValues[1].ifBlank { m.groupValues[2] }.ifBlank { m.groupValues[3] }
+            Money.parseCents(raw)?.let { found += it }
+        }
+        val cleanedAnchor = PlatformDetectionSupport.cleanStatusLine(text).replace(PlatformDetectionSupport.whitespace, "")
+        if (found.isEmpty() && cleanedAnchor in standaloneSuccessAnchor) {
+            val next = texts.getOrNull(index + 1).orEmpty()
+            if (next.isNotEmpty() && !isPromotionOrFeeLine(next)) {
+                found += parseLabeledAmount(next)
+            }
+        }
+        found
     }.distinct()
 
     fun selectSingleAmount(texts: List<String>, actualAmounts: List<Long>): List<Long> {

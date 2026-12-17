@@ -32,6 +32,8 @@ import com.evenau25.qingjian.data.prefs.FeedbackStyle
 import com.evenau25.qingjian.data.repo.RoomTransactionRepository
 import com.evenau25.qingjian.diag.CrashBlackboxHandler
 import com.evenau25.qingjian.diag.CrashLogStore
+import com.evenau25.qingjian.diag.ManualDebugRecorder
+import com.evenau25.qingjian.diag.ManualDebugSessionBundle
 import com.evenau25.qingjian.domain.model.DiagnosticEvent
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
@@ -53,6 +55,7 @@ import com.evenau25.qingjian.ocr.RecognitionSession
 import com.evenau25.qingjian.root.RootCaptureService
 import com.evenau25.qingjian.root.RootHealthWatchdog
 import com.evenau25.qingjian.root.RootPrivilegeManager
+import com.evenau25.qingjian.ui.overlay.DebugFloatingPillController
 import com.evenau25.qingjian.ui.overlay.OverlayFeedbackController
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -172,6 +175,11 @@ class QingJianApp : Application(), CaptureRuntimeHost, QingJianAppHost {
     override var taskRecovery: Deferred<Unit> = CompletableDeferred(Unit)
         private set
 
+    override val manualDebugRecorder: ManualDebugRecorder = ManualDebugRecorder()
+
+    lateinit var debugFloatingPill: DebugFloatingPillController
+        private set
+
     override val notificationSmallIconRes: Int
         get() = R.drawable.ic_stat_qingjian
 
@@ -192,6 +200,15 @@ class QingJianApp : Application(), CaptureRuntimeHost, QingJianAppHost {
         shakeRuntime = ShakeRuntime(this)
         rootHealthWatchdog = RootHealthWatchdog(this)
         captureHealth = CaptureHealth(this)
+        debugFloatingPill = DebugFloatingPillController(
+            context = this,
+            scope = applicationScope,
+            recorder = manualDebugRecorder,
+            onStopRequested = {
+                stopManualDebugSession()
+                runCatching { startActivity(createRootCenterIntent()) }
+            },
+        )
 
         when (val opened = QingJianDataLayer.openGuarded(this, preferencesRepository, crashLogStore = crashLogStore)) {
             is DataOpenResult.DowngradeBlocked -> {
@@ -260,12 +277,41 @@ class QingJianApp : Application(), CaptureRuntimeHost, QingJianAppHost {
         return CaptureSettingsSnapshot(
             autoBookkeepingEnabled = prefs.autoBookkeepingEnabled,
             enabledPaymentApps = prefs.enabledPaymentApps,
+            bankNotifyEnabled = prefs.bankNotifyEnabled,
+            enabledBankNotifyIds = prefs.enabledBankNotifyIds,
             shakeEnabled = prefs.shakeEnabled,
             bootAutoRestoreEnabled = prefs.bootAutoRestoreEnabled,
             overlayEnabled = prefs.feedbackStyle != FeedbackStyle.LIVE_ONLY,
             overlayCountdownSec = prefs.overlayCountdownSec,
             liveUpdateEnabled = prefs.feedbackStyle != FeedbackStyle.OVERLAY_ONLY,
         )
+    }
+
+    override suspend fun awaitPreferencesLoaded() {
+        preferencesRepository.awaitLoaded()
+    }
+
+    override fun arePreferencesLoaded(): Boolean = preferencesRepository.isLoaded.value
+
+    override fun setDebugPillTemporarilyHidden(hidden: Boolean) {
+        if (::debugFloatingPill.isInitialized) {
+            debugFloatingPill.setTemporarilyHidden(hidden)
+        }
+    }
+
+    fun startManualDebugSession(): Boolean {
+        val prefs = preferencesRepository.current
+        manualDebugRecorder.start(includeSanitizedText = prefs.debugIncludeSanitizedText)
+        return if (prefs.debugShowFloatingPill && ::debugFloatingPill.isInitialized) {
+            debugFloatingPill.showIfAllowed()
+        } else {
+            false
+        }
+    }
+
+    fun stopManualDebugSession(reason: String = "manual_stop"): ManualDebugSessionBundle? {
+        if (::debugFloatingPill.isInitialized) debugFloatingPill.hide()
+        return manualDebugRecorder.stop(reason = reason)
     }
 
     override fun autoGeneration(packageName: String): Long =

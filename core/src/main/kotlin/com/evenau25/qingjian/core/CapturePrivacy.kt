@@ -29,11 +29,13 @@ object CapturePrivacy {
 
     private val sensitiveLabels = listOf(
         "密码", "交易密码", "支付密码", "取款密码", "登录密码", "手势密码",
-        "验证码", "短信验证码", "动态口令", "K宝", "k宝", "K令", "k令", "安全码", "CVV", "cvv",
+        "验证码", "短信验证码", "动态口令", "K宝", "k宝", "K令", "k令", "安全码",
         "安全验证", "身份验证", "指纹验证", "人脸验证", "面容验证", "刷脸验证",
         "刷脸认证", "人脸识别", "实名认证", "绑定银行卡",
         "指纹支付", "刷脸支付", "验证指纹", "验证身份", "确认支付", "确认付款", "立即付款",
     )
+
+    private val sensitiveCvvToken = Regex("(?<![A-Za-z])cvv2?(?![A-Za-z])", RegexOption.IGNORE_CASE)
 
     private val systemPackage = Regex(
         "(?:^|[.])(?:inputmethod|keyboard|launcher|permissioncontroller)(?:[.]|$)",
@@ -59,7 +61,9 @@ object CapturePrivacy {
         activity.isNotBlank() && sensitiveActivity.containsMatchIn(activity)
 
     fun sensitive(page: PaymentPage): Boolean = page.editable || isSensitiveActivity(page.activity) ||
-        page.texts.any { text -> sensitiveLabels.any(text::contains) }
+        page.texts.any { text ->
+            sensitiveLabels.any(text::contains) || sensitiveCvvToken.containsMatchIn(text)
+        }
 
     fun manualAllowed(page: PaymentPage): Boolean {
         if (!manualPackageAllowed(page.packageName) || sensitive(page)) return false

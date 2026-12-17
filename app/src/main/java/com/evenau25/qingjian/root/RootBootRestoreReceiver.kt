@@ -48,16 +48,16 @@ class RootBootRestoreReceiver internal constructor(
         val appContext = context.applicationContext ?: return
         val host = CaptureRuntimeHost.from(appContext) ?: return
         val manager = RootPrivilegeManager(appContext)
-        val settings = host.settingsSnapshot()
-        val shouldRestoreRoot = (settings.bootAutoRestoreEnabled || manager.autoRestoreOnBoot) &&
-            settings.anyCaptureEnabled
-
         val pendingResult = goAsync() ?: return
         host.applicationScope.launch(dispatcher) {
             try {
+                runCatching { host.awaitPreferencesLoaded() }
+                val loadedSettings = host.settingsSnapshot()
+                val shouldRestoreNow = (loadedSettings.bootAutoRestoreEnabled || manager.autoRestoreOnBoot) &&
+                    loadedSettings.anyCaptureEnabled
                 val outcome = executeRestore(
                     timeoutMs = timeoutMs,
-                    shouldRestoreRoot = shouldRestoreRoot,
+                    shouldRestoreRoot = shouldRestoreNow,
                     rescheduleAlarms = { host.alarmRescheduler.rescheduleAll() },
                     restoreRoot = { manager.applyPureRootSetup(stage = "root_boot_restore") },
                 )

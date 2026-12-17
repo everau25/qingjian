@@ -322,7 +322,7 @@ class RootPrivilegeManager internal constructor(
      */
     suspend fun tryAutoHealOnResume(): RootActionReport? {
         if (!host.autoRestoreOnResume || !host.rootEverAuthorized || !host.isCaptureEnabled()) return null
-        if (host.isRootServiceRunning()) return null
+        if (host.isRootServiceRunning() && host.isStreamConnected()) return null
 
         val now = host.elapsedRealtimeMs()
         if (isWithinCooldown(lastAutoHealElapsedMs.get(), now)) return null
@@ -331,7 +331,7 @@ class RootPrivilegeManager internal constructor(
             val lockedNow = host.elapsedRealtimeMs()
             if (isWithinCooldown(lastAutoHealElapsedMs.get(), lockedNow)) return null
             if (!host.autoRestoreOnResume || !host.rootEverAuthorized || !host.isCaptureEnabled()) return null
-            if (host.isRootServiceRunning()) return null
+            if (host.isRootServiceRunning() && host.isStreamConnected()) return null
             lastAutoHealElapsedMs.set(lockedNow)
             val synced = host.syncRootCaptureService()
             host.onPermissionsChanged()

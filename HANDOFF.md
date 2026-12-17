@@ -10,7 +10,7 @@
 
 | 维度 | 当前约定与事实 |
 |---|---|
-| **双轨应用身份** | **正式版**：「青笺记」`com.evenau25.qingjian`（`v1.0.0`，`versionCode = 1`，主力自用）<br>**彩排版**：「青笺记 Dev」`com.evenau25.qingjian.debug`（右下角 `DEV` 图标角标，同机共存，用于未来改版先试后升）<br>与旧版「逸谱记账」`com.evenau25.ledger` 三包和平共存。 |
+| **双轨应用身份** | **正式版**：「青笺记」`com.evenau25.qingjian`（`v1.0.1`，`versionCode = 2`，主力自用）<br>**彩排版**：「青笺记 Dev」`com.evenau25.qingjian.debug`（右下角 `DEV` 图标角标，同机共存，用于未来改版先试后升）<br>与旧版「逸谱记账」`com.evenau25.ledger` 三包和平共存。 |
 | **目标真机** | OnePlus 15T（`PLZ110`，`arm64-v8a`，Android 16 / API 36，ColorOS 16.1，SukiSU-Ultra Root）。 |
 | **安全与隐私红线** | 1. **纯 App 形态**：严禁制作或刷入任何 SukiSU/Magisk 模块到 `/data/adb/modules`。<br>2. **零注入**：严禁对任何支付/银行 App 使用 Xposed/LSPosed Hook（保护 TEE/StrongBox/指纹支付绿锁）。<br>3. **100% 离线零网权**：合并后 `AndroidManifest.xml` 严禁出现 `INTERNET`、`ACCESS_NETWORK_STATE`、`ACCESS_WIFI_STATE`、`BIND_ACCESSIBILITY_SERVICE`、`BIND_NOTIFICATION_LISTENER_SERVICE`、`Shizuku`、`READ_SMS`、`QUERY_ALL_PACKAGES`、`USE_EXACT_ALARM`（由 `:app:verifyMergedManifest` 与 `check-public-source.py` 双重拦截）。<br>4. **不触碰无障碍与 Root 管理器数据库**：`RootPrivilegeManager` 仅执行自包作用域命令，绝不读写系统无障碍设置或 SukiSU/HMA 配置。<br>5. **开源与洁净室合规**：完整保留根目录未修改 GPL-3.0 `LICENSE`（SHA-256 `c7a7e34f...`）与 `NOTICE.md`（归属 `AldenHe/huayoupu-ledger` 及 OCR 依赖）；严禁引用或复制工作区同级未开源参考目录任何代码。 |
 | **长期可维护红线** | 1. **零删库**：源码严禁出现破坏性降级迁移调用；升级数据库或 `versionCode` 前由 `PreUpgradeDbGuard` 自动冷备旧 `qingjian.db` 快照（滚动保留 5 份）；误装旧包拦截拒启、绝不清空账单；每次改表必须导出 `app/schemas/.../N.json` 并补显式 `Migration` 与回放测试。<br>2. **Every Fixed Bug → PBT**：**每修复一个新 Bug，必须先补齐对应 Kotest 属性测试并把失败样本钉入 `withEdgecases(...)`**，跑通 1,500 轮随机压测再出包。<br>3. **模块与篇幅红线**：严守 4 模块分层，`:app` 单个 Kotlin 文件软上限 500 行、硬门禁 650 行（当前最大 479 行），全仓保持 0 Kotlin/Gradle 警告、0 Lint Error。 |
@@ -27,8 +27,8 @@
 | **Python** | `D:\Python\python.exe` | 用于离线 OCR 资产准备与公开源码安检（**零 Node.js 依赖**） |
 | **ADB（唯一指定）** | `C:\Android\platform-tools\adb.exe` | **严禁混用** `D:\Android\Sdk\platform-tools\adb.exe`；**严禁执行 `adb install -r`**（ColorOS 16 会永久卡死），永远只用 `adb push` 到 `/sdcard/Download/` + `sha256sum` + 手机手动点装 |
 | **正式签名库（仓库外）** | `D:\Android\keystores\evenau25-qingjian-release.p12`<br>`D:\Android\keystores\evenau25-qingjian-signing.json` | PKCS12 / RSA 4096 / alias `qingjian-release` / v3 证书 SHA-256：<br>`d9544f465b95f9c6012fb3dad6c1d3f9784c332ebab8a6f55b09239cedf6e186`<br>**严禁拷贝进仓库目录** |
-| **R8 混淆映射归档** | `D:\Android\releases\qingjian\v1.0.0-code1\mapping.txt` | 用于把用户发来的「崩溃黑匣子」堆栈反混淆回精确源码行号 |
-| **最新正式版 APK** | `qingjian\dist\QingJian-arm64-v8a.apk` | `v1.0.0` (code 1)，**23.72 MiB**（≤ 28 MiB），16KB 对齐 + 验签通过<br>SHA-256：`96e6d047f602681047a445868841be0d515e489bb61f6cd94de0dff25bcb2ad2` |
+| **R8 混淆映射归档** | `D:\Android\releases\qingjian\v1.0.1-code2\mapping.txt`（旧版 `v1.0.0-code1` 保留同目录） | 用于把用户发来的「崩溃黑匣子」堆栈反混淆回精确源码行号 |
+| **最新正式版 APK** | `qingjian\dist\QingJian-arm64-v8a.apk` | `v1.0.1` (code 2)，**23.82 MiB**（≤ 28 MiB），16KB 对齐 + 验签通过<br>SHA-256：`79e1d1f0414ba11696be527aca1bef3670836f126bb8a39f136cb271a49c1fde` |
 | **最新彩排版 APK** | `qingjian\dist\QingJian-Dev-debug.apk` | `v1.0.0-dev` (code 1)，83.30 MiB<br>SHA-256：`08d3b4e190686b6acffa56cb6f876899a9143c0dcd1ba29358b986147d4110d8` |
 
 ---
@@ -37,33 +37,34 @@
 
 ```text
 qingjian/
-├── core/                               # 纯 JVM 核心（45 生产文件 + 23 PBT 套件 / 72 测试 + shared testFixtures）
+├── core/                               # 纯 JVM 核心（47 生产文件 + 24 PBT 套件 / 79 测试 + shared testFixtures）
 │   └── src/main/kotlin/com/evenau25/qingjian/core/
-│       ├── platforms/                  # 11 个插件化独立支付平台规则（改一家不牵连其余 10 家）
+│       ├── platforms/                  # 11 个插件化独立支付平台规则（美团收银台直认 + 外卖结果页 + 拼多多多金额隔离）
 │       │   ├── PaymentPlatformRule.kt / PaymentPlatformRegistry.kt / MeituanFamilySupport.kt
 │       │   ├── WechatPlatformRule.kt / AlipayPlatformRule.kt / TaobaoPlatformRule.kt
 │       │   ├── MeituanPlatformRule.kt / MeituanWaimaiPlatformRule.kt / DianpingPlatformRule.kt
 │       │   └── PddPlatformRule.kt / JdPlatformRule.kt / DouyinPlatformRule.kt / DouyinMallPlatformRule.kt / AbcBankPlatformRule.kt
-│       ├── CrossAppDedupCoordinator.kt # 美团/外卖/点评/淘宝 ⇄ 微信/支付宝 120s 跨 App 防双记 + 真实店名补全
+│       ├── bank/                       # 15 银行/短信动账通知解析 + 4 位尾号与卡种提取（支出+入账、严滤验证码/广告）
+│       ├── CrossAppDedupCoordinator.kt # 美团/外卖/点评/淘宝 ⇄ 微信/支付宝 + 银行通知 ⇄ 屏幕识别 120s 双向去重合并
 │       ├── CapturePrivacy.kt / OcrLineGeometry.kt / OcrTextLexicon.kt / PaymentPageDetector.kt / LocalOcrBillParser.kt
 │       └── bookkeeping/                # 纯 Long 分数学、BigDecimal 计算器、42 格月历、周期推进、5 格式 CSV & 明文 JSON 编解码
-├── domain/                             # 纯 JVM 业务用例与端口（17 生产文件 + 8 PBT 套件 / 28 测试）
+├── domain/                             # 纯 JVM 业务用例与端口（17 生产文件 + 9 PBT 套件 / 30 测试）
 │   └── src/main/kotlin/com/evenau25/qingjian/domain/
 │       ├── model/ & port/              # 1:1 Room 领域模型 + 仓储端口 + 两阶段 CaptureLedgerPort
-│       └── usecase/                    # CommitTransaction / ReconcileAccount / ComputeStats / RunRecurring / ImportBills / BackupRestore / AppLock / CapturePipeline / RootHealthStateMachine
+│       └── usecase/                    # CommitTransaction / ReconcileAccount / ComputeStats / RunRecurring / ImportBills / BackupRestore / AppLock / CapturePipeline(含尾号分卡与银行通知静默合并) / RootHealthStateMachine
 ├── .tools/ocr-ab/sdk/ (:paddle-ocr-sdk)# 离线 PP-OCRv6 Tiny + 16KB 对齐精简 ONNX Runtime 1.21.1 & OpenCV 4.12.0
 ├── third_party/ocr-runtime/            # 离线锁定 AAR、SHA-256 锁文件、协议文本与 Eigen 源码
-├── app/                                # 薄 Android 壳（110 生产文件 + 16 PBT/门禁套件 / 62 测试）
+├── app/                                # 薄 Android 壳（116 生产文件 + 18 PBT/门禁套件 / 66 测试，全文件 ≤ 485 行）
 │   ├── schemas/.../QingJianDatabase/1.json  # Room v1 导出 Schema（13 表）
 │   └── src/main/java/com/evenau25/qingjian/
 │       ├── QingJianApp.kt / MainActivity.kt # 纯 ComponentActivity + 原生 BiometricPrompt + onTrimMemory(>=40)
-│       ├── root/                       # UID-0 logcat、ColorOS 16 保活、内存截屏、摇一摇、QS 磁贴、罢工哨兵、开机 8.5s 恢复
+│       ├── root/                       # UID-0 logcat(含冷启动同步镜像与假死自愈)、银行通知监听(dumpsys --noredact 零敏感权限)、ColorOS 16 保活、内存截屏、摇一摇、QS 磁贴、罢工哨兵、开机 8.5s 恢复
 │       ├── ocr/                        # LocalInferenceGate 12s 温引擎池 + 30s/16 条单次消费缓存
-│       ├── capture/                    # PaymentVisits、PaymentRecognitionQueue、CaptureProcessor、API 36 PROMOTED_ONGOING 实况通知
-│       ├── data/                       # Room v1（13 表）、PreUpgradeDbGuard（5 份快照+降级拦截）、DataStore 偏好、DatabaseSeeder
+│       ├── capture/                    # PaymentVisits、PaymentRecognitionQueue、CaptureProcessor(含银行通知直通)、API 36 PROMOTED_ONGOING 实况通知
+│       ├── data/                       # Room v1（13 表）、PreUpgradeDbGuard（5 份快照+降级拦截）、DataStore + 同步冷启镜像、DatabaseSeeder
 │       ├── alarm/                      # 纯 AlarmManager（零 WorkManager）：周期记账与每日提醒
-│       ├── diag/                       # CrashBlackboxHandler（crash.log ≤10 条，零 PII）+ DiagnosticBundleExporter（脱敏 JSON）
-│       └── ui/                         # 洁净室「温润纸感 · 翡翠墨绿」Compose M3（明细/资产/日历/统计/记一笔/5s悬浮确认卡/我的/纯Root中心/管理/迁移）
+│       ├── diag/                       # CrashBlackboxHandler + DiagnosticBundleExporter(平时 100% Zero-PII) + ManualDebugRecorder(手动调试录制与可选去敏文本)
+│       └── ui/                         # 洁净室「温润纸感 · 翡翠墨绿」Compose M3（含可拖动迷你调试浮标与银行通知监听矩阵）
 └── scripts/
     ├── check-public-source.py          # GPL/密钥/Manifest红线/单文件行数/零非法引用安检
     ├── init-release-keystore.ps1       # 仓库外独立签名库初始化
@@ -86,7 +87,7 @@ $env:PATH = "D:\Android\jdk-21\bin;D:\Python;$env:PATH"
 # 1) 源码合规与红线安检
 & "D:\Python\python.exe" "d:\Auagy\Automated_Bookkeeping\qingjian\scripts\check-public-source.py"
 
-# 2) 日常极速门禁（162 项属性测试确定性 150 轮 + 合并 Manifest + Lint，离线可跑）
+# 2) 日常极速门禁（175 项属性测试确定性 150 轮 + 合并 Manifest + Lint，离线可跑）
 & "d:\Auagy\Automated_Bookkeeping\qingjian\gradlew.bat" -p "d:\Auagy\Automated_Bookkeeping\qingjian" :core:test :domain:test :app:testDebugUnitTest :app:verifyMergedManifest :app:lintDebug -PledgerAbi=arm64-v8a -PledgerPython="D:\Python\python.exe" --warning-mode=all --offline
 
 # 3) 完整发版流水线（1,500 轮随机 PBT + ≤28MiB + 16KB 对齐 + 签名验签 + 归档 mapping.txt）

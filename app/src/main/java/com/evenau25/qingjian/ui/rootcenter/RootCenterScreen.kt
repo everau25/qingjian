@@ -6,13 +6,9 @@
  */
 package com.evenau25.qingjian.ui.rootcenter
 
-import android.app.StatusBarManager
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
-import android.graphics.drawable.Icon
 import android.os.Build
 import android.provider.Settings
 import androidx.core.net.toUri
@@ -51,19 +47,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.QingJianApp
-import com.evenau25.qingjian.R
 import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.bank.BankNotificationApp
 import com.evenau25.qingjian.data.prefs.FeedbackStyle
 import com.evenau25.qingjian.data.prefs.ShakeSensitivity
-import com.evenau25.qingjian.diag.DiagnosticBundle
 import com.evenau25.qingjian.diag.DiagnosticBundleExporter
-import com.evenau25.qingjian.diag.DiagnosticDeviceInfo
-import com.evenau25.qingjian.diag.DiagnosticRootStatus
+import com.evenau25.qingjian.diag.ManualDebugRecorder
 import com.evenau25.qingjian.domain.model.CrashRecord
 import com.evenau25.qingjian.root.RootActionReport
-import com.evenau25.qingjian.root.RootCaptureService
 import com.evenau25.qingjian.root.RootPrivilegeManager
-import com.evenau25.qingjian.root.RootQuickTileService
 import com.evenau25.qingjian.root.RootStatusSnapshot
 import com.evenau25.qingjian.ui.add.LedgerPickerDialog
 import com.evenau25.qingjian.ui.components.CleanTopBar
@@ -75,7 +67,6 @@ import com.evenau25.qingjian.ui.theme.LocalJadeColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -104,8 +95,10 @@ fun RootCenterScreen(
     var runningSetup by remember { mutableStateOf(false) }
     var crashes by remember { mutableStateOf<List<CrashRecord>>(emptyList()) }
     var showCrashDialog by remember { mutableStateOf(false) }
+    var showDebugPreviewDialog by remember { mutableStateOf(false) }
     var showLedgerPicker by remember { mutableStateOf(false) }
 
+    val debugState by app.manualDebugRecorder.uiState.collectAsState()
     val captureRev by app.captureRevision.collectAsState()
     val recentTasks by remember(app.dataLayer) {
         app.dataLayer?.recognitionTaskPort?.observeRecent(5)
@@ -120,41 +113,24 @@ fun RootCenterScreen(
     LaunchedEffect(captureRev) { reloadStatus(checkLive = false) }
     LaunchedEffect(Unit) { reloadStatus(checkLive = true) }
 
-    suspend fun buildDiagnosticBundle(): DiagnosticBundle? {
-        val data = app.dataLayer ?: return null
-        val snap = statusSnapshot ?: rootManager.readStatus(checkRootLive = false)
-        val diagJson = RootCaptureService.diagnostics()
-        val traceArray = diagJson.optJSONArray("recentTrace") ?: JSONArray()
-        val traceLines = buildList(traceArray.length()) {
-            for (i in 0 until traceArray.length()) {
-                add(traceArray.opt(i)?.toString().orEmpty())
+    val debugSaveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bundle = RootCenterDiagActions.buildEnrichedDebugSession(context, app, prefs, rootManager, statusSnapshot)
+                        ?: error("暂无可导出的调试会话")
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(ManualDebugRecorder.toJson(bundle).toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("无法写入文件")
+                    "已保存本次调试会话 JSON"
+                }.getOrElse { "导出失败：${it.message}" }
             }
+            snackbar.showSnackbar(msg)
         }
-        val events = data.diagnosticRepository.getRecent(300)
-        val crashEntries = app.crashLogStore.readAll()
-        val rootStatus = DiagnosticRootStatus(
-            authorized = snap.rootGranted,
-            serviceRunning = snap.rootServiceRunning,
-            streamConnected = snap.streamConnected,
-            healthStatus = app.rootHealthWatchdog.snapshot().status.name,
-            enabledAppsCount = prefs.enabledPaymentApps.size,
-            enabledAppIds = PaymentApps.entries.filter { it.packageName in prefs.enabledPaymentApps }.map { it.id },
-            extra = mapOf(
-                "overlayAllowed" to snap.overlayAllowed.toString(),
-                "batteryExempt" to snap.batteryExempt.toString(),
-                "promotedAllowed" to snap.promotedNotificationsAllowed.toString(),
-                "shakeStatus" to RootCaptureService.sensorStatus(),
-            ),
-        )
-        return data.diagnosticExporter.buildBundle(
-            appVersion = DiagnosticBundleExporter.currentAppVersion(context),
-            device = DiagnosticDeviceInfo.current(),
-            rootStatus = rootStatus,
-            recentTrace = traceLines,
-            diagnosticEvents = events,
-            recentCrashes = crashEntries,
-            fullRedaction = true,
-        )
     }
 
     val diagSaveLauncher = rememberLauncherForActivityResult(
@@ -164,7 +140,8 @@ fun RootCenterScreen(
         scope.launch {
             val msg = withContext(Dispatchers.IO) {
                 runCatching {
-                    val bundle = buildDiagnosticBundle() ?: error("数据层未就绪")
+                    val bundle = RootCenterDiagActions.buildZeroPiiDiagnosticBundle(context, app, prefs, rootManager, statusSnapshot)
+                        ?: error("数据层未就绪")
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         app.dataLayer?.diagnosticExporter?.exportToStream(bundle, out)
                     } ?: error("无法写入文件")
@@ -245,6 +222,76 @@ fun RootCenterScreen(
                 )
             }
 
+            item(key = "bank_notify_matrix") {
+                BankNotifyMatrixCard(
+                    enabled = prefs.bankNotifyEnabled,
+                    enabledBankIds = prefs.enabledBankNotifyIds,
+                    onToggleMaster = { on ->
+                        scope.launch(Dispatchers.IO) {
+                            prefsRepo.setBankNotifyEnabled(on)
+                            app.stopOrSyncRootService()
+                        }
+                    },
+                    onToggleBank = { bankId, enabled ->
+                        scope.launch(Dispatchers.IO) {
+                            prefsRepo.setBankNotifyAppEnabled(bankId, enabled)
+                            app.stopOrSyncRootService()
+                        }
+                    },
+                    onToggleAll = { enableAll ->
+                        scope.launch(Dispatchers.IO) {
+                            prefsRepo.setEnabledBankNotifyIds(if (enableAll) BankNotificationApp.defaultEnabledIds else emptySet())
+                            app.stopOrSyncRootService()
+                        }
+                    },
+                )
+            }
+
+            item(key = "manual_debug_recorder") {
+                ManualDebugRecorderCard(
+                    debugState = debugState,
+                    includeSanitizedText = prefs.debugIncludeSanitizedText,
+                    showFloatingPill = prefs.debugShowFloatingPill,
+                    onToggleIncludeText = { on -> scope.launch { prefsRepo.setDebugIncludeSanitizedText(on) } },
+                    onToggleShowPill = { on -> scope.launch { prefsRepo.setDebugShowFloatingPill(on) } },
+                    onStartRecording = {
+                        val pillShown = app.startManualDebugSession()
+                        scope.launch {
+                            snackbar.showSnackbar(
+                                if (pillShown) "已开始调试录制并显示迷你浮标，去支付页复现吧"
+                                else "已开始调试录制，复现后回此页点停止导出",
+                            )
+                        }
+                    },
+                    onStopRecording = {
+                        val stopped = app.stopManualDebugSession()
+                        scope.launch {
+                            snackbar.showSnackbar("调试已停止，共捕获 ${stopped?.eventsCount ?: 0} 条事件")
+                        }
+                    },
+                    onPreviewSession = { showDebugPreviewDialog = true },
+                    onShareSession = {
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val bundle = RootCenterDiagActions.buildEnrichedDebugSession(context, app, prefs, rootManager, statusSnapshot)
+                                        ?: error("暂无可导出的调试会话")
+                                    RootCenterDiagActions.exportDebugSessionUri(context, app, bundle)
+                                }
+                            }
+                            result.onSuccess { uri ->
+                                if (!RootCenterDiagActions.shareJsonFile(context, "分享本次调试会话 JSON", uri)) {
+                                    snackbar.showSnackbar("调试文件已生成，但未找到分享应用")
+                                }
+                            }.onFailure { snackbar.showSnackbar("导出失败：${it.message}") }
+                        }
+                    },
+                    onSaveSession = {
+                        debugSaveLauncher.launch("qingjian-debug-${LocalDate.now()}.json")
+                    },
+                )
+            }
+
             item(key = "triggers_and_feedback") {
                 PaperCard {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = JadeSpacing.lg, vertical = JadeSpacing.md)) {
@@ -281,7 +328,7 @@ fun RootCenterScreen(
                         title = "添加控制中心快捷磁贴 (QS Tile)",
                         subtitle = "下拉控制中心一键抓屏记账或启停守卫",
                         onClick = {
-                            requestAddQuickTile(context) { msg ->
+                            RootCenterDiagActions.requestAddQuickTile(context) { msg ->
                                 scope.launch { snackbar.showSnackbar(msg) }
                             }
                         },
@@ -349,19 +396,16 @@ fun RootCenterScreen(
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
                                 runCatching {
-                                    val bundle = buildDiagnosticBundle() ?: error("数据层未就绪")
+                                    val bundle = RootCenterDiagActions.buildZeroPiiDiagnosticBundle(context, app, prefs, rootManager, statusSnapshot)
+                                        ?: error("数据层未就绪")
                                     val file = app.dataLayer?.diagnosticExporter?.exportToFile(bundle) ?: error("导出器未就绪")
                                     DiagnosticBundleExporter.shareUri(context, file)
                                 }
                             }
                             result.onSuccess { uri ->
-                                val share = Intent(Intent.ACTION_SEND).apply {
-                                    type = "application/json"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                if (!RootCenterDiagActions.shareJsonFile(context, "分享脱敏诊断 JSON", uri)) {
+                                    snackbar.showSnackbar("诊断文件已生成，但未找到分享应用")
                                 }
-                                runCatching { context.startActivity(Intent.createChooser(share, "分享脱敏诊断 JSON")) }
-                                    .onFailure { snackbar.showSnackbar("诊断文件已生成，但未找到分享应用") }
                             }.onFailure { snackbar.showSnackbar("导出失败：${it.message}") }
                         }
                     },
@@ -407,6 +451,20 @@ fun RootCenterScreen(
             onDismiss = { showCrashDialog = false },
         )
     }
+
+    val previewBundle = debugState.lastCompletedSession
+    if (showDebugPreviewDialog && previewBundle != null) {
+        DebugSessionPreviewDialog(
+            bundle = previewBundle,
+            onCopy = {
+                val text = ManualDebugRecorder.buildReadablePreview(previewBundle)
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("qingjian_debug_session", text))
+                scope.launch { snackbar.showSnackbar("已复制本次调试日志") }
+            },
+            onDismiss = { showDebugPreviewDialog = false },
+        )
+    }
 }
 
 @Composable
@@ -421,31 +479,4 @@ private fun ToggleLine(title: String, subtitle: String, checked: Boolean, onChan
         }
         Switch(checked = checked, onCheckedChange = onChange)
     }
-}
-
-private fun requestAddQuickTile(context: Context, onResult: (String) -> Unit) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        onResult("请下拉系统控制中心手动添加「青笺记 · 纯Root」磁贴")
-        return
-    }
-    val sbm = context.getSystemService(StatusBarManager::class.java)
-    if (sbm == null) {
-        onResult("当前系统不支持自动添加快捷磁贴")
-        return
-    }
-    runCatching {
-        sbm.requestAddTileService(
-            ComponentName(context, RootQuickTileService::class.java),
-            context.getString(R.string.qs_tile_label),
-            Icon.createWithResource(context, R.drawable.ic_stat_qingjian),
-            context.mainExecutor,
-        ) { result ->
-            val msg = when (result) {
-                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> "已添加快捷磁贴到控制中心"
-                StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> "控制中心已存在该快捷磁贴"
-                else -> "未添加快捷磁贴，可稍后在控制中心手动添加"
-            }
-            onResult(msg)
-        }
-    }.onFailure { onResult("无法请求添加磁贴，请在控制中心手动添加") }
 }

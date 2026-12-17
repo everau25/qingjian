@@ -74,11 +74,16 @@ class RootQuickTileService : TileService() {
         val authorized = RootPrivilegeManager.isRootEverAuthorized(applicationContext)
         val running = RootCaptureService.running && RootCaptureService.current != null
         val connected = RootCaptureService.isStreamConnected()
+        val debugRecording = CaptureRuntimeHost.from(applicationContext)?.manualDebugRecorder?.isRecording == true
         tile.label = "青笺记"
         when {
             !authorized -> {
                 tile.state = Tile.STATE_INACTIVE
                 tile.subtitle = "未授权 Root"
+            }
+            running && debugRecording -> {
+                tile.state = Tile.STATE_ACTIVE
+                tile.subtitle = "调试录制中 · 点按抓屏"
             }
             running && connected -> {
                 tile.state = Tile.STATE_ACTIVE

@@ -217,4 +217,130 @@ class MeituanFamilyPropertyTest {
             PaymentPlatformRegistry.resolveDefaultChannel("payment_auto:${PaymentApps.ABC_BANK}", bareText, emptySet()) shouldBe "abc"
         }
     }
+
+    @Test
+    fun `BUG-MT-01 in-cashier MTCashierActivity and HybridCashierActivity payment success matches without postCashier flag`() = runBugProperty(
+        bugId = "BUG-MT-01",
+        testName = "meituan_in_cashier_success_and_promo_isolation",
+    ) { config ->
+        val cashierActArb = Arb.of(
+            "com.meituan.android.cashier.activity.MTCashierActivity",
+            "com.meituan.android.hybridcashier.HybridCashierActivity",
+        )
+        val paidArb = Arb.element(1699L, 2500L, 100L, 9999L, 3850L)
+
+        checkAll(config, meituanAppsArb, cashierActArb, paidArb) { pkg, cashierAct, paidCents ->
+            // Real-world OnePlus 15T Meituan Waimai screenshot 1 layout (with promo clutter below).
+            val successTexts = listOf(
+                "静音",
+                "支付成功 ¥${Money.format(paidCents)}",
+                "支付方式",
+                "中国农业银行信用卡(1375)",
+                "本单使用【信用卡】支付成功",
+                "点击查看您的交易明细",
+                "**鑫 你有月付福利待领取",
+                "5元立减券 (10张0.5...",
+                "无门槛现金券 升级月付安心用可得",
+                "领取",
+                "今日下单奖励",
+                "1张",
+                "待领: 1张券",
+                "1笔",
+                "可领取: (1/1)笔支付奖励",
+                "限时奖励 下次支付可抵扣0.01元",
+                "完成",
+            )
+            val successPage = PaymentPage(pkg, 70, cashierAct, successTexts)
+            // MUST match directly inside cashier even when recentCashierTransition = false!
+            val diag = PaymentPageDetector.diagnose(successPage, recentCashierTransition = false)
+            diag.reason shouldBe "matched_expense"
+            diag.match.shouldNotBeNull()
+            diag.match!!.direction shouldBe Direction.EXPENSE
+
+            val ocrLines = successTexts.mapIndexed { idx, line ->
+                SyntheticArbs.ocrLine(line, 100, 180 + idx * 70, 820, 44)
+            }
+            val parsed = LocalOcrBillParser.parse(
+                lines = ocrLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:$pkg",
+            )
+            parsed.shouldNotBeNull()
+            parsed.amountCents shouldBe paidCents
+            parsed.direction shouldBe Direction.EXPENSE
+            parsed.reliable.shouldBeTrue()
+            // Promo banners or bank lines must never leak into merchant.
+            parsed.merchant.contains("立减券").shouldBeFalse()
+            parsed.merchant.contains("交易明细").shouldBeFalse()
+            parsed.merchant.contains("农业银行").shouldBeFalse()
+
+            // Pre-payment cashier screen inside MTCashierActivity MUST still be rejected!
+            val prePayTexts = listOf(
+                "美团收银台",
+                "¥${Money.format(paidCents)}",
+                "支付方式",
+                "中国农业银行信用卡(1375)",
+                "确认支付",
+            )
+            PaymentPageDetector.detect(PaymentPage(pkg, 71, cashierAct, prePayTexts), recentCashierTransition = false)
+                .shouldBeNull()
+        }
+    }
+
+    @Test
+    fun `BUG-MT-02 Meituan Waimai WMMPActivity and WMOrderDetailActivity require post-cashier gate`() = runBugProperty(
+        bugId = "BUG-MT-02",
+        testName = "meituan_waimai_wmmp_and_order_detail_post_cashier",
+    ) { config ->
+        val waimaiResultActArb = Arb.of(
+            "com.sankuai.waimai.platform.machpro.container.WMMPActivity",
+            "com.sankuai.waimai.bussiness.order.detail.WMOrderDetailActivity",
+        )
+        checkAll(config, waimaiResultActArb, SyntheticArbs.realisticBillCents()) { act, paidCents ->
+            val rule = PaymentPlatformRegistry.ruleFor(PaymentApps.MEITUAN_WAIMAI)!!
+            rule.classifyActivity(act) shouldBe ActivityRole.POST_CASHIER_RESULT
+            rule.isAutoProbeActivity(act).shouldBeFalse()
+            rule.isPostCashierResultActivity(act).shouldBeTrue()
+
+            val page = PaymentPage(
+                PaymentApps.MEITUAN_WAIMAI,
+                72,
+                act,
+                listOf("等待商家接单", "麦当劳(科技园店)", "实付 ¥${Money.format(paidCents)}", "联系商家"),
+            )
+            PaymentPageDetector.diagnose(page, recentCashierTransition = false).reason shouldBe "no_recent_cashier_transition"
+            PaymentPageDetector.diagnose(page, recentCashierTransition = true).reason shouldBe "matched_expense"
+        }
+    }
+
+    @Test
+    fun `BUG-PDD-01 Pinduoduo NewPageMaskActivity payment success isolates paid amount from coupon clutter`() = runBugProperty(
+        bugId = "BUG-PDD-01",
+        testName = "pdd_mask_popup_single_paid_amount",
+    ) { config ->
+        checkAll(config, SyntheticArbs.realisticBillCents()) { paidCents ->
+            val pddPopupTexts = listOf(
+                "支付成功",
+                "¥${Money.format(paidCents)}",
+                "全额返 ¥15.00",
+                "拼单返现 ¥3.50",
+                "下单返5元无门槛现金券",
+                "完成",
+            )
+            val page = PaymentPage(
+                PaymentApps.PINDUODUO,
+                73,
+                "com.xunmeng.pinduoduo.activity.NewPageMaskActivity",
+                pddPopupTexts,
+            )
+            val diag = PaymentPageDetector.diagnose(page)
+            diag.reason shouldBe "matched_expense"
+            diag.match.shouldNotBeNull()
+            diag.match!!.direction shouldBe Direction.EXPENSE
+        }
+    }
 }
