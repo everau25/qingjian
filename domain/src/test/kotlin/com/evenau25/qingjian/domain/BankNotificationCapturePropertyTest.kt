@@ -228,7 +228,7 @@ class BankNotificationCapturePropertyTest {
                 val parsedBank = BankNotificationParser.parse(
                     packageName = "com.android.bankabc",
                     title = "中国农业银行",
-                    body = "您尾号为1375的农行信用卡于12月26日12:26发生一笔消费${Money.format(actualCents)}元，详情请点击查看",
+                    body = "您尾号为1375的农行信用卡于12月26日12:26发生一笔消费${Money.format(actualCents)}元（立减${Money.format(discountCents)}元），详情请点击查看",
                     postedAtMs = bankNow,
                     zoneId = zone,
                 ).parsed!!

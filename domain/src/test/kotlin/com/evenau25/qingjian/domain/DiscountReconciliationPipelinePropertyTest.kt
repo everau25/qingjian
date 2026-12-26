@@ -333,12 +333,12 @@ class DiscountReconciliationPipelinePropertyTest {
                 ).shouldBeInstanceOf<CapturePrepOutcome.Ready>()
                 fixture.capture.commitCandidate(screenPrep.candidate, null).shouldBeInstanceOf<CaptureIngestResult.Saved>()
 
-                // Bank push arrives 6s later with lower bankActual -> stacks discount = merchantDisc + bankDisc!
+                // Bank push arrives 6s later with lower bankActual & explicit bank discount -> stacks discount = merchantDisc + bankDisc!
                 val bankMs = baseMs + 6_000L
                 val bankPush = BankNotificationParser.parse(
                     packageName = "com.android.bankabc",
                     title = "中国农业银行",
-                    body = "您尾号为1375的农行信用卡于12月26日12:26消费${Money.format(bankActual)}元",
+                    body = "您尾号为1375的农行信用卡于12月26日12:26消费${Money.format(bankActual)}元（农行立减${Money.format(bankDisc)}元）",
                     postedAtMs = bankMs,
                     zoneId = zone,
                 ).parsed!!

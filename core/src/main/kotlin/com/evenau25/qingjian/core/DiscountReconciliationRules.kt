@@ -157,6 +157,10 @@ internal object DiscountReconciliationRules {
      *   already bank-confirmed transactions, explicit non-bank sub-channels / explicit 余额/零钱 OCR rows,
      *   conflicting card tails / banks, conflicting concrete merchants, and same-wallet stacking onto
      *   an already-discounted screen capture.
+     * - Bank-tier alerts MUST carry at least one positive anchor (matching 4-digit card tail,
+     *   matching concrete bank ID, matching concrete merchant, or exact explicit notification discount
+     *   `incomingAmountCents + incomingDiscountCents == existing.amountCents`).
+     * - Without exact explicit discount proof, refuses absurd wipeouts (> 50% off AND > ¥5.00 drop).
      */
     fun evaluateForwardDiscountReconciliation(
         incomingChannel: CrossSourceChannel,
@@ -166,6 +170,7 @@ internal object DiscountReconciliationRules {
         incomingOccurredAtMs: Long,
         incomingReceivedAtMs: Long?,
         incomingMerchant: String,
+        incomingDiscountCents: Long,
         incomingIsExplicitTransfer: Boolean,
         normIncomingTail: String?,
         resolvedIncomingBankId: String?,
@@ -174,7 +179,7 @@ internal object DiscountReconciliationRules {
         classifyChannel: (String, Boolean?) -> CrossSourceChannel,
         isBankTier: (CrossSourceChannel) -> Boolean,
         normalizeCardTail: (String?) -> String?,
-        resolveBankId: (String, String) -> String?,
+        resolveConcreteBankId: (String?, String, String) -> String?,
         normalizeProvider: (String) -> String?,
         selectBetterMerchant: (String, String) -> String?,
     ): BankCrossSourceDecision {
@@ -189,6 +194,7 @@ internal object DiscountReconciliationRules {
         val effectiveWindow = discountWindowMs.coerceAtLeast(0L)
         val arrivalNow = incomingReceivedAtMs ?: incomingOccurredAtMs
         val incomingProviderKey = normalizeProvider(incomingOrigin)
+        val normalizedIncomingDiscount = incomingDiscountCents.coerceAtLeast(0L)
 
         val matched = recentTransactions
             .asSequence()
@@ -214,19 +220,37 @@ internal object DiscountReconciliationRules {
                     return@filter false
                 }
 
+                val deltaDiscount = existing.amountCents - incomingAmountCents
+                val hasExactExplicitDiscount = normalizedIncomingDiscount > 0L &&
+                    normalizedIncomingDiscount == deltaDiscount
+                if (normalizedIncomingDiscount > 0L && !hasExactExplicitDiscount) {
+                    return@filter false
+                }
+
                 if (incomingIsBankTier) {
                     if (existing.hasExplicitNonBankMethod) return@filter false
                     val normExistingTail = normalizeCardTail(existing.cardTail)
                     if (normIncomingTail != null && normExistingTail != null && normIncomingTail != normExistingTail) {
                         return@filter false
                     }
-                    val resolvedExistingBankId = existing.bankId?.takeIf { it.isNotBlank() }
-                        ?: resolveBankId(existing.provider, existing.merchant)
+                    val resolvedExistingBankId = resolveConcreteBankId(existing.bankId, existing.provider, existing.merchant)
                     if (resolvedIncomingBankId != null && resolvedExistingBankId != null &&
                         resolvedIncomingBankId != resolvedExistingBankId
                     ) {
                         return@filter false
                     }
+                    val sameCardTail = normIncomingTail != null && normExistingTail != null &&
+                        normIncomingTail == normExistingTail
+                    val sameBank = resolvedIncomingBankId != null && resolvedExistingBankId != null &&
+                        resolvedIncomingBankId == resolvedExistingBankId
+                    val sameConcreteMerchant = hasMatchingConcreteMerchants(existing.merchant, incomingMerchant)
+                    if (!sameCardTail && !sameBank && !sameConcreteMerchant && !hasExactExplicitDiscount) {
+                        return@filter false
+                    }
+                }
+
+                if (!hasExactExplicitDiscount && isAbsurdUnverifiedDiscount(existing.amountCents, deltaDiscount)) {
+                    return@filter false
                 }
 
                 val existingArrival = existing.capturedAtMs ?: existing.occurredAtMs
@@ -269,6 +293,22 @@ internal object DiscountReconciliationRules {
     }
 
     /**
+     * Returns true ONLY when BOTH merchants are concrete, non-generic store names that match
+     * or contain each other (e.g. `"星巴克"` and `"星巴克(软件园店)"`).
+     */
+    fun hasMatchingConcreteMerchants(existingMerchant: String, incomingMerchant: String): Boolean {
+        if (CrossAppDedupCoordinator.isGenericExternalMerchant(existingMerchant) ||
+            CrossAppDedupCoordinator.isGenericExternalMerchant(incomingMerchant)
+        ) {
+            return false
+        }
+        val left = CrossAppDedupCoordinator.normalizeMerchantKey(existingMerchant)
+        val right = CrossAppDedupCoordinator.normalizeMerchantKey(incomingMerchant)
+        if (left.length < 2 || right.length < 2) return false
+        return left == right || left.contains(right) || right.contains(left)
+    }
+
+    /**
      * Returns true ONLY when BOTH merchants are concrete, non-generic store names that neither match
      * nor contain each other (e.g. `"星巴克"` vs `"中国移动"`). Generic wallet/bank labels never conflict.
      */
@@ -283,6 +323,13 @@ internal object DiscountReconciliationRules {
         if (left.length < 2 || right.length < 2) return false
         if (left == right || left.contains(right) || right.contains(left)) return false
         return true
+    }
+
+    private const val UNVERIFIED_SMALL_DISCOUNT_CENTS: Long = 500L
+
+    private fun isAbsurdUnverifiedDiscount(existingAmountCents: Long, deltaDiscount: Long): Boolean {
+        if (deltaDiscount <= UNVERIFIED_SMALL_DISCOUNT_CENTS) return false
+        return deltaDiscount > existingAmountCents / 2L
     }
 
     private fun safeSumEquals(a: Long, b: Long, expected: Long): Boolean {

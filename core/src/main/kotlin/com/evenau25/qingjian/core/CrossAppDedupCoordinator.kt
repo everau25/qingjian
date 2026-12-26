@@ -111,6 +111,8 @@ object CrossAppDedupCoordinator {
         "抖音", "抖音消费", "抖音支出", "抖音商城", "抖音商城消费", "抖音支付", "抖音小店", "武汉合众易宝科技有限公司",
         "微信支付", "微信支出", "微信商户", "财付通",
         "支付宝", "支付宝支出", "支付宝商户",
+        "银行卡消费", "银行卡支出", "银行卡入账", "银行卡收入",
+        "银行消费", "信用卡消费", "储蓄卡消费", "借记卡消费",
     )
 
     private val genericMerchantPatterns: List<Regex> = listOf(
@@ -158,8 +160,10 @@ object CrossAppDedupCoordinator {
      * Guardrails against false merges:
      * - Same-channel pairs (`BANK_APP`↔`BANK_APP`, `WALLET_NOTIFY`↔`WALLET_NOTIFY`, `BANK_SMS`↔`BANK_SMS`,
      *   `SCREEN_CAPTURE`↔`SCREEN_CAPTURE`) never cross-source merge here.
-     * - Explicitly different 4-digit card tails never merge across any channel pair.
-     * - Explicitly different banks never merge between `BANK_APP` and `BANK_SMS`.
+     * - Distinct external wallets (`wechat` ↔ `alipay`) never cross-source merge across channels.
+     * - Conflicting concrete merchants, already bank-confirmed txs (for incoming bank alerts), and
+     *   explicit non-bank wallet methods (`零钱`/`花呗`/`余额` etc. vs incoming bank alerts) never merge.
+     * - Explicitly different 4-digit card tails or issuing banks never merge across any channel pair.
      * - Events outside [windowMs] (default 120s) never merge.
      */
     fun evaluateBankCrossSource(
@@ -181,9 +185,9 @@ object CrossAppDedupCoordinator {
         if (incomingAmountCents <= 0L) return BankCrossSourceDecision.AllowNew
         val effectiveWindow = windowMs.coerceAtLeast(0L)
         val incomingChannel = classifySourceChannel(incomingOrigin, incomingIsBankNotification)
+        val incomingProviderKey = normalizeProviderKey(incomingOrigin)
         val normIncomingTail = normalizeCardTail(incomingCardTail)
-        val resolvedIncomingBankId = incomingBankId?.takeIf { it.isNotBlank() }
-            ?: resolveBankId(incomingOrigin, incomingMerchant)
+        val resolvedIncomingBankId = resolveConcreteBankId(incomingBankId, incomingOrigin, incomingMerchant)
 
         val matched = recentTransactions
             .asSequence()
@@ -194,19 +198,27 @@ object CrossAppDedupCoordinator {
                     return@filter false
                 }
                 if (abs(incomingOccurredAtMs - existing.occurredAtMs) > effectiveWindow) return@filter false
+                if (areConflictingWallets(incomingProviderKey, normalizeProviderKey(existing.provider))) {
+                    return@filter false
+                }
+                if (DiscountReconciliationRules.hasConflictingConcreteMerchants(existing.merchant, incomingMerchant)) {
+                    return@filter false
+                }
+                if (isBankTier(incomingChannel) &&
+                    (existing.alreadyBankConfirmed || existing.hasExplicitNonBankMethod)
+                ) {
+                    return@filter false
+                }
 
                 val normExistingTail = normalizeCardTail(existing.cardTail)
                 if (normIncomingTail != null && normExistingTail != null && normIncomingTail != normExistingTail) {
                     return@filter false
                 }
-                if (isBankTier(incomingChannel) && isBankTier(existingChannel)) {
-                    val resolvedExistingBankId = existing.bankId?.takeIf { it.isNotBlank() }
-                        ?: resolveBankId(existing.provider, existing.merchant)
-                    if (resolvedIncomingBankId != null && resolvedExistingBankId != null &&
-                        resolvedIncomingBankId != resolvedExistingBankId
-                    ) {
-                        return@filter false
-                    }
+                val resolvedExistingBankId = resolveConcreteBankId(existing.bankId, existing.provider, existing.merchant)
+                if (resolvedIncomingBankId != null && resolvedExistingBankId != null &&
+                    resolvedIncomingBankId != resolvedExistingBankId
+                ) {
+                    return@filter false
                 }
                 true
             }
@@ -252,6 +264,7 @@ object CrossAppDedupCoordinator {
             incomingOccurredAtMs = incomingOccurredAtMs,
             incomingReceivedAtMs = incomingReceivedAtMs,
             incomingMerchant = incomingMerchant,
+            incomingDiscountCents = incomingDiscountCents.coerceAtLeast(0L),
             incomingIsExplicitTransfer = incomingIsExplicitTransfer,
             normIncomingTail = normIncomingTail,
             resolvedIncomingBankId = resolvedIncomingBankId,
@@ -260,7 +273,7 @@ object CrossAppDedupCoordinator {
             classifyChannel = ::classifySourceChannel,
             isBankTier = ::isBankTier,
             normalizeCardTail = ::normalizeCardTail,
-            resolveBankId = ::resolveBankId,
+            resolveConcreteBankId = ::resolveConcreteBankId,
             normalizeProvider = ::normalizeProviderKey,
             selectBetterMerchant = ::selectBetterMerchant,
         )
@@ -292,22 +305,42 @@ object CrossAppDedupCoordinator {
         existing: CrossSourceChannel,
     ): Boolean = incoming != existing
 
+    internal fun areConflictingWallets(leftProvider: String?, rightProvider: String?): Boolean =
+        leftProvider != null &&
+            rightProvider != null &&
+            leftProvider in EXTERNAL_WALLET_PROVIDERS &&
+            rightProvider in EXTERNAL_WALLET_PROVIDERS &&
+            leftProvider != rightProvider
+
     private fun isBankTier(channel: CrossSourceChannel): Boolean =
         channel == CrossSourceChannel.BANK_APP || channel == CrossSourceChannel.BANK_SMS
 
     private fun normalizeCardTail(raw: String?): String? =
         raw?.trim()?.takeIf { it.length == 4 && it.all(Char::isDigit) }
 
+    internal fun resolveConcreteBankId(explicitBankId: String?, origin: String, merchant: String): String? {
+        val explicit = explicitBankId?.trim()?.takeIf {
+            it.isNotBlank() &&
+                !it.startsWith("notify_") &&
+                it != "bank_sms" &&
+                it != "bank_sms_generic"
+        }
+        if (explicit != null) return explicit
+        return resolveBankId(origin, merchant)
+    }
+
     private fun resolveBankId(origin: String, merchant: String): String? {
         val trimmed = origin.trim()
-        if (trimmed.startsWith(BANK_NOTIFY_PREFIX)) {
-            val pkg = trimmed.removePrefix(BANK_NOTIFY_PREFIX).trim()
-            val carrier = BankNotificationApp.byPackage(pkg)
-            if (carrier != null && !carrier.isSmsCarrier && !carrier.isWalletNotify) {
-                return carrier.id
-            }
+        val pkg = trimmed.substringAfter(':', missingDelimiterValue = trimmed).trim()
+        val carrier = BankNotificationApp.byPackage(pkg)
+        if (carrier != null && !carrier.isSmsCarrier && !carrier.isWalletNotify) {
+            return carrier.id
         }
-        return BankNotificationApp.matchBankInText(merchant)?.id
+        val channel = classifySourceChannel(origin, isBankNotificationHint = null)
+        if (isBankTier(channel) || isGenericExternalMerchant(merchant)) {
+            return BankNotificationApp.matchBankInText(merchant)?.id
+        }
+        return null
     }
 
     private const val BANK_NOTIFY_PREFIX: String = "bank_notify:"

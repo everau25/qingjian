@@ -372,8 +372,12 @@ class CrossAppDedupPropertyTest {
                     direction = Direction.EXPENSE,
                     capturedAtMs = captureMs,
                 )
+                val anchoredAlipayScreen = alipayScreen.copy(
+                    cardTail = tailA,
+                    bankId = "bank_abc",
+                )
 
-                // 1. Alipay screen (origCents) -> ABC bank push (actualCents < origCents) within 30s (minute-truncated ts)
+                // 1. Anchored Alipay screen (origCents, same bank/tail) -> ABC bank push (actualCents < origCents) within 30s (minute-truncated ts)
                 val bankReconciled = CrossAppDedupCoordinator.evaluateBankCrossSource(
                     incomingIsBankNotification = true,
                     incomingOrigin = "bank_notify:com.android.bankabc",
@@ -381,7 +385,7 @@ class CrossAppDedupPropertyTest {
                     incomingAmountCents = actualCents,
                     incomingOccurredAtMs = minuteTruncatedBankOccurredMs,
                     incomingMerchant = "农业银行信用卡消费",
-                    recentTransactions = listOf(alipayScreen),
+                    recentTransactions = listOf(anchoredAlipayScreen),
                     incomingCardTail = tailA,
                     incomingBankId = "bank_abc",
                     incomingReceivedAtMs = incomingReceivedMs,
@@ -429,7 +433,7 @@ class CrossAppDedupPropertyTest {
                     incomingAmountCents = origCents + 100L,
                     incomingOccurredAtMs = incomingReceivedMs,
                     incomingMerchant = "农业银行信用卡消费",
-                    recentTransactions = listOf(alipayScreen),
+                    recentTransactions = listOf(anchoredAlipayScreen),
                     incomingCardTail = tailA,
                     incomingBankId = "bank_abc",
                     incomingReceivedAtMs = incomingReceivedMs,
@@ -443,7 +447,7 @@ class CrossAppDedupPropertyTest {
                     incomingAmountCents = actualCents,
                     incomingOccurredAtMs = captureMs + 30_001L,
                     incomingMerchant = "农业银行信用卡消费",
-                    recentTransactions = listOf(alipayScreen),
+                    recentTransactions = listOf(anchoredAlipayScreen),
                     incomingCardTail = tailA,
                     incomingBankId = "bank_abc",
                     incomingReceivedAtMs = captureMs + 30_001L,
@@ -457,7 +461,7 @@ class CrossAppDedupPropertyTest {
                     incomingAmountCents = actualCents,
                     incomingOccurredAtMs = captureMs - 120_000L,
                     incomingMerchant = "农业银行信用卡消费",
-                    recentTransactions = listOf(alipayScreen),
+                    recentTransactions = listOf(anchoredAlipayScreen),
                     incomingCardTail = tailA,
                     incomingBankId = "bank_abc",
                     incomingReceivedAtMs = incomingReceivedMs,
@@ -471,7 +475,7 @@ class CrossAppDedupPropertyTest {
                     incomingAmountCents = actualCents,
                     incomingOccurredAtMs = incomingReceivedMs,
                     incomingMerchant = "农业银行信用卡消费",
-                    recentTransactions = listOf(alipayScreen.copy(hasExplicitNonBankMethod = true)),
+                    recentTransactions = listOf(anchoredAlipayScreen.copy(hasExplicitNonBankMethod = true)),
                     incomingCardTail = tailA,
                     incomingBankId = "bank_abc",
                     incomingReceivedAtMs = incomingReceivedMs,
@@ -512,7 +516,7 @@ class CrossAppDedupPropertyTest {
                     incomingAmountCents = actualCents,
                     incomingOccurredAtMs = incomingReceivedMs,
                     incomingMerchant = "农业银行信用卡消费",
-                    recentTransactions = listOf(alipayScreen.copy(alreadyBankConfirmed = true)),
+                    recentTransactions = listOf(anchoredAlipayScreen.copy(alreadyBankConfirmed = true)),
                     incomingCardTail = tailA,
                     incomingBankId = "bank_abc",
                     incomingReceivedAtMs = incomingReceivedMs,
@@ -525,7 +529,7 @@ class CrossAppDedupPropertyTest {
                     incomingAmountCents = actualCents,
                     incomingOccurredAtMs = incomingReceivedMs,
                     incomingMerchant = "农业银行信用卡消费",
-                    recentTransactions = listOf(alipayScreen.copy(hasLinkedRefunds = true)),
+                    recentTransactions = listOf(anchoredAlipayScreen.copy(hasLinkedRefunds = true)),
                     incomingCardTail = tailA,
                     incomingBankId = "bank_abc",
                     incomingReceivedAtMs = incomingReceivedMs,
@@ -548,7 +552,7 @@ class CrossAppDedupPropertyTest {
                     incomingAmountCents = actualCents,
                     incomingOccurredAtMs = incomingReceivedMs,
                     incomingMerchant = "农业银行信用卡消费",
-                    recentTransactions = listOf(alipayScreen, exactMatch),
+                    recentTransactions = listOf(anchoredAlipayScreen, exactMatch),
                     incomingCardTail = tailA,
                     incomingBankId = "bank_abc",
                     incomingReceivedAtMs = incomingReceivedMs,
@@ -579,6 +583,330 @@ class CrossAppDedupPropertyTest {
                     recentTransactions = listOf(bankExisting),
                     incomingReceivedAtMs = incomingReceivedMs,
                 ) shouldBe BankCrossSourceDecision.AllowNew
+            }
+        }
+
+    @Test
+    fun `P0-1 same-amount cross-source guardrails block conflicting merchants non-bank methods bank conflicts cross-wallets and double bank confirms`() =
+        runBugProperty(
+            bugId = "P0-1",
+            testName = "same_amount_cross_source_five_guardrails",
+        ) { config ->
+            val centsArb = SyntheticArbs.realisticBillCents().withEdgecases(1_500L, 2_000L)
+            val tailArb = Arb.int(1000..9999)
+            checkAll(config, centsArb, tailArb) { cents, tailNum ->
+                val tailA = tailNum.toString()
+                val tailB = ((tailNum % 8999) + 1000).let { if (it == tailNum) ((it + 1) % 8999) + 1000 else it }.toString()
+
+                // 1. Conflicting concrete merchants within 120s (便利店 15元 vs 奶茶店 15元) MUST NOT merge.
+                val convenienceStore = ConfirmedExternalPayment(
+                    txId = 9501L,
+                    provider = "payment_auto:${PaymentApps.WECHAT}",
+                    amountCents = cents,
+                    occurredAtMs = baseTime,
+                    merchant = "全家便利店",
+                    direction = Direction.EXPENSE,
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:cmb.pb",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = cents,
+                    incomingOccurredAtMs = baseTime + 20_000L,
+                    incomingMerchant = "喜茶奶茶店",
+                    recentTransactions = listOf(convenienceStore),
+                    incomingCardTail = tailA,
+                    incomingBankId = "bank_cmb",
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // 2. Explicit non-bank method (微信零钱/花呗) MUST NOT merge with bank notification,
+                //    even with generic merchants and identical amount.
+                val explicitWalletCash = ConfirmedExternalPayment(
+                    txId = 9502L,
+                    provider = "payment_auto:${PaymentApps.WECHAT}",
+                    amountCents = cents,
+                    occurredAtMs = baseTime,
+                    merchant = "全家便利店",
+                    direction = Direction.EXPENSE,
+                    hasExplicitNonBankMethod = true,
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:cmb.pb",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = cents,
+                    incomingOccurredAtMs = baseTime + 15_000L,
+                    incomingMerchant = "招商银行信用卡消费",
+                    recentTransactions = listOf(explicitWalletCash),
+                    incomingCardTail = tailA,
+                    incomingBankId = "bank_cmb",
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // Positive guardrail preservation: same-wallet notify still deduplicates explicit 花呗 screen capture.
+                val huabeiScreen = ConfirmedExternalPayment(
+                    txId = 9503L,
+                    provider = "payment_auto:${PaymentApps.ALIPAY}",
+                    amountCents = cents,
+                    occurredAtMs = baseTime,
+                    merchant = "全家便利店",
+                    direction = Direction.EXPENSE,
+                    hasExplicitNonBankMethod = true,
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:${PaymentApps.ALIPAY}",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = cents,
+                    incomingOccurredAtMs = baseTime + 3_000L,
+                    incomingMerchant = "支付宝支出",
+                    recentTransactions = listOf(huabeiScreen),
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .existingTxId shouldBe 9503L
+
+                // 3. Already bank-confirmed transaction MUST NOT merge a second bank notification (same or other card).
+                val alreadyConfirmed = ConfirmedExternalPayment(
+                    txId = 9504L,
+                    provider = "payment_auto:${PaymentApps.ALIPAY}",
+                    amountCents = cents,
+                    occurredAtMs = baseTime,
+                    merchant = "全家便利店",
+                    direction = Direction.EXPENSE,
+                    alreadyBankConfirmed = true,
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.oplus.mms",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = cents,
+                    incomingOccurredAtMs = baseTime + 10_000L,
+                    incomingMerchant = "中国农业银行消费",
+                    recentTransactions = listOf(alreadyConfirmed),
+                    incomingCardTail = tailB,
+                    incomingBankId = "bank_abc",
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // 4. Conflicting bank between screen capture (CMB) and bank notification (ABC) MUST NOT merge.
+                val cmbScreen = ConfirmedExternalPayment(
+                    txId = 9505L,
+                    provider = "payment_auto:${PaymentApps.ALIPAY}",
+                    amountCents = cents,
+                    occurredAtMs = baseTime,
+                    merchant = "全家便利店",
+                    direction = Direction.EXPENSE,
+                    bankId = "bank_cmb",
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.android.bankabc",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = cents,
+                    incomingOccurredAtMs = baseTime + 10_000L,
+                    incomingMerchant = "农业银行信用卡消费",
+                    recentTransactions = listOf(cmbScreen),
+                    incomingBankId = "bank_abc",
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // 5. Cross-wallet WeChat <-> Alipay MUST NEVER merge in either direction.
+                val wechatScreen = ConfirmedExternalPayment(
+                    txId = 9506L,
+                    provider = "payment_auto:${PaymentApps.WECHAT}",
+                    amountCents = cents,
+                    occurredAtMs = baseTime,
+                    merchant = "微信支出",
+                    direction = Direction.EXPENSE,
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:${PaymentApps.ALIPAY}",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = cents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = "支付宝支出",
+                    recentTransactions = listOf(wechatScreen),
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                val alipayNotifyExisting = ConfirmedExternalPayment(
+                    txId = 9507L,
+                    provider = "bank_notify:${PaymentApps.ALIPAY}",
+                    amountCents = cents,
+                    occurredAtMs = baseTime,
+                    merchant = "支付宝支出",
+                    direction = Direction.EXPENSE,
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = false,
+                    incomingOrigin = "payment_auto:${PaymentApps.WECHAT}",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = cents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = "微信支出",
+                    recentTransactions = listOf(alipayNotifyExisting),
+                ) shouldBe BankCrossSourceDecision.AllowNew
+            }
+        }
+
+    @Test
+    fun `P0-1 30s forward discount reconciliation rejects unanchored or absurd drops while preserving anchored real discounts`() =
+        runBugProperty(
+            bugId = "P0-1",
+            testName = "forward_discount_strict_anchor_and_absurd_drop_guardrails",
+        ) { config ->
+            val coffeeCentsArb = Arb.long(2_000L..10_000L).withEdgecases(2_000L, 5_000L)
+            val smallDiscountArb = Arb.long(50L..300L).withEdgecases(100L, 106L, 200L)
+            val tailArb = Arb.int(1000..9999)
+
+            checkAll(config, coffeeCentsArb, smallDiscountArb, tailArb) { coffeeCents, realDiscount, tailNum ->
+                val tail = tailNum.toString()
+                val captureMs = baseTime
+
+                // 1. Unanchored 20元 coffee + 25s later unrelated bank SMS 2元 subway MUST NOT reconcile.
+                val unanchoredCoffee = ConfirmedExternalPayment(
+                    txId = 9601L,
+                    provider = "payment_auto:${PaymentApps.WECHAT}",
+                    amountCents = coffeeCents,
+                    occurredAtMs = captureMs,
+                    merchant = "瑞幸咖啡",
+                    direction = Direction.EXPENSE,
+                    capturedAtMs = captureMs,
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.oplus.mms",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = 200L,
+                    incomingOccurredAtMs = captureMs + 25_000L,
+                    incomingMerchant = "招商银行信用卡消费",
+                    recentTransactions = listOf(unanchoredCoffee),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_cmb",
+                    incomingReceivedAtMs = captureMs + 25_000L,
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // 2. Unanchored small-delta (20元 coffee + 25s later unrelated bank SMS 19元) MUST ALSO NOT reconcile.
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.oplus.mms",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = coffeeCents - 100L,
+                    incomingOccurredAtMs = captureMs + 25_000L,
+                    incomingMerchant = "招商银行信用卡消费",
+                    recentTransactions = listOf(unanchoredCoffee),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_cmb",
+                    incomingReceivedAtMs = captureMs + 25_000L,
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // 3. Even when anchored by same bank + card tail, an unverified absurd wipeout
+                //    (>50% off and >¥5.00 drop, e.g. ¥20 -> ¥2 without explicit discount text) MUST NOT reconcile.
+                val anchoredSameBankCoffee = unanchoredCoffee.copy(
+                    txId = 9602L,
+                    bankId = "bank_abc",
+                    cardTail = tail,
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.android.bankabc",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = 200L,
+                    incomingOccurredAtMs = captureMs + 25_000L,
+                    incomingMerchant = "农业银行信用卡消费",
+                    recentTransactions = listOf(anchoredSameBankCoffee),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_abc",
+                    incomingReceivedAtMs = captureMs + 25_000L,
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // 4. Mismatched explicit notification discount (actual + incomingDiscount != existing) MUST NOT reconcile.
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.android.bankabc",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = coffeeCents - 500L,
+                    incomingOccurredAtMs = captureMs + 5_000L,
+                    incomingMerchant = "农业银行信用卡消费",
+                    recentTransactions = listOf(anchoredSameBankCoffee),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_abc",
+                    incomingReceivedAtMs = captureMs + 5_000L,
+                    incomingDiscountCents = 100L,
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // 5. Positive regressions: real 30s instant discounts STILL reconcile cleanly when anchored!
+                val discountedActual = coffeeCents - realDiscount
+
+                // (5a) WeChat screen + same bank match (bank_abc)
+                val sameBankRes = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.android.bankabc",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = discountedActual,
+                    incomingOccurredAtMs = captureMs + 6_000L,
+                    incomingMerchant = "农业银行信用卡消费",
+                    recentTransactions = listOf(unanchoredCoffee.copy(txId = 9603L, bankId = "bank_abc")),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_abc",
+                    incomingReceivedAtMs = captureMs + 6_000L,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                sameBankRes.existingTxId shouldBe 9603L
+                sameBankRes.correctedAmountCents shouldBe discountedActual
+                sameBankRes.newDiscountCents shouldBe realDiscount
+
+                // (5b) Alipay screen + same card tail match
+                val sameTailRes = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.oplus.mms",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = discountedActual,
+                    incomingOccurredAtMs = captureMs + 6_000L,
+                    incomingMerchant = "招商银行信用卡消费",
+                    recentTransactions = listOf(
+                        unanchoredCoffee.copy(
+                            txId = 9604L,
+                            provider = "payment_auto:${PaymentApps.ALIPAY}",
+                            cardTail = tail,
+                        ),
+                    ),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_cmb",
+                    incomingReceivedAtMs = captureMs + 6_000L,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                sameTailRes.existingTxId shouldBe 9604L
+                sameTailRes.correctedAmountCents shouldBe discountedActual
+                sameTailRes.newDiscountCents shouldBe realDiscount
+
+                // (5c) UnionPay / bank push with exact explicit discount (even without bank/tail on screen!)
+                val explicitDiscountRes = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.unionpay",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = discountedActual,
+                    incomingOccurredAtMs = captureMs + 6_000L,
+                    incomingMerchant = "云闪付消费",
+                    recentTransactions = listOf(unanchoredCoffee),
+                    incomingBankId = "bank_unionpay",
+                    incomingReceivedAtMs = captureMs + 6_000L,
+                    incomingDiscountCents = realDiscount,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                explicitDiscountRes.existingTxId shouldBe 9601L
+                explicitDiscountRes.correctedAmountCents shouldBe discountedActual
+                explicitDiscountRes.newDiscountCents shouldBe realDiscount
+
+                // (5d) Matching concrete merchant anchor (瑞幸咖啡 on both sides)
+                val sameMerchantRes = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:cmb.pb",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = discountedActual,
+                    incomingOccurredAtMs = captureMs + 6_000L,
+                    incomingMerchant = "瑞幸咖啡(高新店)",
+                    recentTransactions = listOf(unanchoredCoffee),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_cmb",
+                    incomingReceivedAtMs = captureMs + 6_000L,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                sameMerchantRes.existingTxId shouldBe 9601L
+                sameMerchantRes.correctedAmountCents shouldBe discountedActual
+                sameMerchantRes.newDiscountCents shouldBe realDiscount
             }
         }
 }
