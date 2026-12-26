@@ -18,10 +18,8 @@ import kotlin.math.abs
  * expenses. Primary amount extraction blacklists stay completely untouched.
  */
 internal object OcrDiscountExtractor {
-    private const val AMOUNT_TOKEN =
-        "(?:人民币|RMB|CNY)?(?:[¥￥Y]?[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?)"
     private const val CURRENCY_OR_YUAN_TOKEN =
-        "(?:(?:人民币|RMB|CNY)?[¥￥Y][+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|" +
+        "(?:[+\\-−]?(?:人民币|RMB|CNY)?[¥￥Y][+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|" +
             "[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元)"
 
     private val promoOrFutureReject = Regex(
@@ -32,9 +30,15 @@ internal object OcrDiscountExtractor {
             "立得|可用于发红包|发红包|零钱通收益|余额宝收益|七日年化|年化|领金币|笔笔攒|微信支付有优惠|吃货卡预计|" +
             "膨胀至|待发放|即将过期|无门槛券|[0-9]+张[0-9.]+元|\\([0-9]+张|（[0-9]+张",
     )
+    private val screenPrepaidOrFeeCue = Regex(
+        "京东E卡|(?<![A-Za-z])E卡|礼品卡|购物卡|猫超卡|储值卡|预付卡|余额抵扣|余额支付|钱包抵扣|零钱抵扣|" +
+            "手续费|服务费|配送费(?!减免|优惠|立减|抵扣)|打包费|包装费|餐盒费|餐具费|冷链费|保温袋|运费险|" +
+            "(?<!免)运费(?!减免|优惠|立减|抵扣)|快递费(?!减免|优惠|立减|抵扣)|附加费",
+    )
     private val prepaidOrFeeReject = Regex(
-        "京东E卡|(?<![A-Za-z])E卡|礼品卡|购物卡|猫超卡|储值卡|预付卡|卡内余额|零钱余额|账户余额|可用余额|余额抵扣|余额支付|" +
+        "京东E卡|(?<![A-Za-z])E卡|礼品卡|购物卡|猫超卡|储值卡|预付卡|卡内余额|零钱余额|账户余额|可用余额|余额抵扣|余额支付|钱包抵扣|零钱抵扣|" +
             "手续费|服务费|免手续费|配送费(?!减免|优惠|立减|抵扣)|打包费|包装费|餐盒费|餐具费|冷链费|保温袋|运费险|" +
+            "(?<!免)运费(?!减免|优惠|立减|抵扣)|快递费(?!减免|优惠|立减|抵扣)|附加费|" +
             "商品总价|商品小计|商品金额|商品总计|实付价",
     )
     private val transferOrRepaymentScreen = Regex(
@@ -79,17 +83,22 @@ internal object OcrDiscountExtractor {
         "(?:抵扣|立减|减免|优惠|已减|省)$CURRENCY_OR_YUAN_TOKEN(?![0-9.])",
     )
 
-    // Tier 2: itemized e-commerce / delivery deductions (MUST carry negative sign or explicit past-tense 抵扣/减免).
-    private val itemizedLabel = Regex(
-        "^(?:美团神券|神券|美团红包|商家代金券|店铺优惠|商家优惠|平台优惠|平台券|商品券|商品立减|官方立减|达人优惠|" +
+    // Tier 2: itemized e-commerce / delivery deductions (MUST carry negative sign, explicit 减<amt>, or past-tense 抵扣/减免).
+    private const val ITEMIZED_LABEL_NAMES =
+        "美团神券|神券|美团红包|商家代金券|店铺优惠|商家优惠|平台优惠|平台红包|平台立减|平台满减|平台券|" +
+            "店铺红包|商家红包|店铺立减|商家立减|品牌立减|品类券|满减券|叠加券|商品券|商品立减|官方立减|达人优惠|" +
             "跨店满减|门店满减|店铺满减|满减优惠|满减|百亿补贴|国补立减|政府补贴|以旧换新补贴|补贴|津贴|" +
             "超级红包|吃货卡红包|花呗红包|红包抵扣|红包|优惠券|京券|东券|点评券|月卡券|消费券|代金券|商家券|立减金|" +
-            "88VIP优惠|PLUS会员优惠|会员优惠|折扣优惠|配送费减免|运费减免|淘金币抵扣|天猫积分抵扣|京豆抵扣|积分抵扣|集分宝抵扣|消费金抵扣)[：:]?",
+            "88VIP优惠|PLUS会员优惠|会员优惠|折扣优惠|配送费减免|运费减免|淘金币抵扣|天猫积分抵扣|京豆抵扣|积分抵扣|集分宝抵扣|消费金抵扣"
+    private val itemizedLabel = Regex("^(?:$ITEMIZED_LABEL_NAMES)[：:]?")
+    private val itemizedInlineSignedPattern = Regex(
+        "(?:$ITEMIZED_LABEL_NAMES)[：:]?(?=[-−]|减|(?:人民币|RMB|CNY)?[¥￥Y][-−])(?:减)?$CURRENCY_OR_YUAN_TOKEN(?![0-9.])",
     )
     private val pastTenseDeduction = Regex("抵扣|减免|已减|已优惠|立减")
+    private val explicitMinusVerb = Regex("^减(?:人民币|RMB|CNY)?[¥￥Y]?[0-9]")
 
     // Tier 3: explicit gross order/original price (NEVER 商品总价 / 商品小计!).
-    private val explicitGrossLabel = Regex("^(?:原价|原金额|订单金额|应付金额|订单总价|原付款金额|原支付金额)[：:]?")
+    private val explicitGrossLabel = Regex("^(?:原价|原金额|订单金额|应付金额|订单总价|商品总额|原付款金额|原支付金额)[：:]?")
 
     private val actualClauseSplit = Regex("(?=实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|实付(?![价满])|合计|小计|总计)")
 
@@ -110,28 +119,26 @@ internal object OcrDiscountExtractor {
             val compactLine = line.text.filterNot(Char::isWhitespace)
             headsUpBannerLine.containsMatchIn(compactLine)
         }
+        val hasPrepaidOrFee = filtered.any { line ->
+            screenPrepaidOrFeeCue.containsMatchIn(line.text.filterNot(Char::isWhitespace))
+        }
         val explicitGross = extractExplicitGross(filtered, actualAmountCents, isFieldLabel)
+        val allowGrossOverride = !hasPrepaidOrFee
 
-        // Tier 1A: total discount summary (incl. inline paired "已优惠¥X 实付¥A").
+        // Tier 1A: authoritative total discount summary (overrides itemized rows so subtotals never double-count).
         val tier1A = extractSummaryDiscounts(filtered, isFieldLabel)
         if (tier1A.isNotEmpty()) {
-            return pickVerifiedDiscount(tier1A, actualAmountCents, explicitGross)
+            return pickVerifiedDiscount(tier1A, actualAmountCents, explicitGross, allowGrossOverride)
         }
 
-        // Tier 1B: explicit payment-side applied discount rows & 优惠说明 prose.
-        val tier1B = extractPaymentSideDiscounts(filtered, isFieldLabel, originPkg)
-        if (tier1B.isNotEmpty()) {
-            return pickVerifiedDiscount(tier1B, actualAmountCents, explicitGross)
+        // Tier 1B + Tier 2: individual payment-side & itemized applied discounts (each span counted at most once).
+        val appliedItemsTotal = extractAppliedItemDiscounts(filtered, isFieldLabel, originPkg)
+        if (appliedItemsTotal > 0L) {
+            return verifyAgainstGross(appliedItemsTotal, actualAmountCents, explicitGross, allowGrossOverride)
         }
 
-        // Tier 2: itemized e-commerce / local-life deductions (strictly negative-signed or past-tense 抵扣/减免).
-        val tier2 = extractItemizedSum(filtered, isFieldLabel)
-        if (tier2 > 0L) {
-            return verifyAgainstGross(tier2, actualAmountCents, explicitGross)
-        }
-
-        // Tier 3: explicit gross - actual diff (NEVER 商品总价 / 商品小计!).
-        if (explicitGross != null && explicitGross > actualAmountCents) {
+        // Tier 3: explicit gross - actual diff (disabled whenever prepaid cards / balance deductions / fees exist).
+        if (!hasPrepaidOrFee && explicitGross != null && explicitGross > actualAmountCents) {
             val diff = explicitGross - actualAmountCents
             if (diff in 1L..(Money.MAX_CENTS - actualAmountCents)) return diff
         }
@@ -174,12 +181,17 @@ internal object OcrDiscountExtractor {
         return found.toList()
     }
 
-    private fun extractPaymentSideDiscounts(
+    private fun extractAppliedItemDiscounts(
         lines: List<LocalOcrLine>,
         isFieldLabel: (String) -> Boolean,
         originPkg: String,
-    ): List<Long> {
-        val found = LinkedHashSet<Long>()
+    ): Long {
+        var total = 0L
+        fun addSafe(cents: Long) {
+            if (cents in 1L..(Money.MAX_CENTS - total)) {
+                total += cents
+            }
+        }
         lines.forEachIndexed { index, line ->
             val clauses = splitBeforeActualTotal(line.text)
             for (clause in clauses) {
@@ -193,61 +205,52 @@ internal object OcrDiscountExtractor {
                         .ifEmpty { adjacentValue(lines, index, line, isFieldLabel).orEmpty().filterNot(Char::isWhitespace) }
                     if (!isRejectedLine(noteBody)) {
                         discountNoteAppliedAmount.findAll(noteBody).forEach { m ->
-                            parseMatchAmount(m)?.let { if (it > 0L) found.add(it) }
+                            parseMatchAmount(m)?.let(::addSafe)
                         }
                     }
                     continue
                 }
-                val inlineHits = paymentDiscountInlinePattern.findAll(compactClause)
-                    .mapNotNull(::parseMatchAmount)
-                    .filter { it > 0L }
-                    .toList()
-                if (inlineHits.isNotEmpty()) {
-                    found.addAll(inlineHits)
+                val inlineSpans = (
+                    paymentDiscountInlinePattern.findAll(compactClause).toList() +
+                        itemizedInlineSignedPattern.findAll(compactClause).toList()
+                    ).mapNotNull { m -> parseMatchAmount(m)?.takeIf { it > 0L }?.let { m.range to it } }
+                    .sortedWith(compareBy<Pair<IntRange, Long>> { it.first.first }.thenByDescending { it.first.last })
+                if (inlineSpans.isNotEmpty()) {
+                    var lastEnd = -1
+                    for ((range, cents) in inlineSpans) {
+                        if (range.first > lastEnd) {
+                            addSafe(cents)
+                            lastEnd = range.last
+                        }
+                    }
                     continue
                 }
-                val prefixMatch = paymentDiscountPrefixLabel.find(compactClause) ?: continue
-                val matchedLabel = compactClause.substring(prefixMatch.range)
-                // Bare "优惠" / "立减" on noisy e-commerce screens must carry an explicit negative sign unless wallet/bank.
-                val bareAmbiguous = matchedLabel.trimEnd(':', '：') in setOf("优惠", "立减")
-                val remainder = compactClause.substring(prefixMatch.range.last + 1).trimStart(':', '：')
+                val paymentPrefix = paymentDiscountPrefixLabel.find(compactClause)
+                if (paymentPrefix != null) {
+                    val matchedLabel = compactClause.substring(paymentPrefix.range)
+                    // Bare "优惠" / "立减" on noisy e-commerce screens must carry an explicit negative sign unless wallet/bank.
+                    val bareAmbiguous = matchedLabel.trimEnd(':', '：') in setOf("优惠", "立减")
+                    val remainder = compactClause.substring(paymentPrefix.range.last + 1).trimStart(':', '：')
+                    val rawValue = remainder.ifEmpty { adjacentValue(lines, index, line, isFieldLabel).orEmpty() }
+                    if (rawValue.isBlank() || isRejectedLine(rawValue.filterNot(Char::isWhitespace))) continue
+                    if (bareAmbiguous && originPkg in PaymentPlatformRegistry.ecommercePackages &&
+                        !negativeSign.containsMatchIn(rawValue)
+                    ) {
+                        continue
+                    }
+                    parseSafeMoney(rawValue)?.let(::addSafe)
+                    continue
+                }
+                val itemPrefix = itemizedLabel.find(compactClause) ?: continue
+                val remainder = compactClause.substring(itemPrefix.range.last + 1).trimStart(':', '：')
                 val rawValue = remainder.ifEmpty { adjacentValue(lines, index, line, isFieldLabel).orEmpty() }
                 if (rawValue.isBlank() || isRejectedLine(rawValue.filterNot(Char::isWhitespace))) continue
-                if (bareAmbiguous && originPkg in PaymentPlatformRegistry.ecommercePackages &&
-                    !negativeSign.containsMatchIn(rawValue)
-                ) {
-                    continue
-                }
-                parseSafeMoney(rawValue)?.let { if (it > 0L) found.add(it) }
-            }
-        }
-        return found.toList()
-    }
-
-    private fun extractItemizedSum(
-        lines: List<LocalOcrLine>,
-        isFieldLabel: (String) -> Boolean,
-    ): Long {
-        var total = 0L
-        lines.forEachIndexed { index, line ->
-            val clauses = splitBeforeActualTotal(line.text)
-            for (clause in clauses) {
-                val compactClause = clause.filterNot(Char::isWhitespace)
-                if (isRejectedLine(compactClause)) continue
-                val prefixMatch = itemizedLabel.find(compactClause) ?: continue
-                if (bareRuleTag.containsMatchIn(compactClause) && !negativeSign.containsMatchIn(compactClause)) {
-                    continue
-                }
-                val remainder = compactClause.substring(prefixMatch.range.last + 1).trimStart(':', '：')
-                val rawValue = remainder.ifEmpty { adjacentValue(lines, index, line, isFieldLabel).orEmpty() }
-                if (rawValue.isBlank() || isRejectedLine(rawValue.filterNot(Char::isWhitespace))) continue
+                val compactValue = rawValue.filterNot(Char::isWhitespace)
                 val hasNegative = negativeSign.containsMatchIn(rawValue) || negativeSign.containsMatchIn(compactClause)
                 val hasPastTense = pastTenseDeduction.containsMatchIn(compactClause)
-                if (!hasNegative && !hasPastTense) continue
-                val cents = parseSafeMoney(rawValue) ?: continue
-                if (cents in 1L..(Money.MAX_CENTS - total)) {
-                    total += cents
-                }
+                val hasMinusVerb = explicitMinusVerb.containsMatchIn(compactValue)
+                if (!hasNegative && !hasPastTense && !hasMinusVerb) continue
+                parseSafeMoney(rawValue)?.let(::addSafe)
             }
         }
         return total
@@ -276,22 +279,24 @@ internal object OcrDiscountExtractor {
         candidates: List<Long>,
         actualAmountCents: Long,
         explicitGross: Long?,
+        allowGrossOverride: Boolean,
     ): Long {
-        if (explicitGross != null) {
+        if (allowGrossOverride && explicitGross != null) {
             val expected = explicitGross - actualAmountCents
             if (expected > 0L && expected in candidates) return expected
         }
         val single = candidates.singleOrNull() ?: return 0L
-        return verifyAgainstGross(single, actualAmountCents, explicitGross)
+        return verifyAgainstGross(single, actualAmountCents, explicitGross, allowGrossOverride)
     }
 
     private fun verifyAgainstGross(
         discountCents: Long,
         actualAmountCents: Long,
         explicitGross: Long?,
+        allowGrossOverride: Boolean,
     ): Long {
         if (discountCents <= 0L || discountCents > Money.MAX_CENTS - actualAmountCents) return 0L
-        if (explicitGross != null && actualAmountCents + discountCents != explicitGross) {
+        if (allowGrossOverride && explicitGross != null && actualAmountCents + discountCents != explicitGross) {
             val diff = explicitGross - actualAmountCents
             return if (diff in 1L..(Money.MAX_CENTS - actualAmountCents)) diff else 0L
         }

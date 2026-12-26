@@ -377,4 +377,209 @@ class DiscountExtractionPropertyTest {
                 transferNotify.discountCents shouldBe 0L
             }
         }
+
+    @Test
+    fun `P0-5 prepaid cards and delivery fees never bypass discount guards while leading minus-yen and combined itemized discounts extract accurately`() =
+        runBugProperty(
+            bugId = "P0-5",
+            testName = "prepaid_fee_gross_guard_leading_minus_yen_and_combined_discounts",
+        ) { config ->
+            val grossLabelArb = Arb.of("订单金额", "商品总额", "应付金额")
+            val prepaidLineArb = Arb.of("京东E卡 -¥40.00", "猫超卡 -¥40.00", "余额抵扣 -¥40.00")
+            val feeLabelArb = Arb.of("配送费", "打包费", "运费")
+            val minusSignArb = Arb.of("-", "−")
+            val currencyArb = Arb.of("¥", "￥")
+
+            checkAll(
+                config,
+                grossLabelArb,
+                prepaidLineArb,
+                feeLabelArb,
+                minusSignArb,
+                currencyArb,
+            ) { grossLabel, prepaidLine, feeLabel, minusSign, currency ->
+                // 1a. JD 100元 + 5元优惠券 + 40元京东E卡/猫超卡/余额抵扣 + 实付55元 -> MUST be 500 (NEVER 4500!).
+                val jdWithCoupon = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("京东自营店", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("$grossLabel ¥100.00", 120, 380, 460, 40),
+                        SyntheticArbs.ocrLine("优惠券 ${minusSign}${currency}5.00", 120, 440, 460, 40),
+                        SyntheticArbs.ocrLine(prepaidLine, 120, 500, 460, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥55.00", 120, 580, 440, 48),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.JD}",
+                ).shouldNotBeNull()
+                jdWithCoupon.amountCents shouldBe 5_500L
+                jdWithCoupon.discountCents shouldBe 500L
+
+                // 1b. Prepaid card ONLY (no real coupon): 100元 + 40元E卡 + 实付60元 -> MUST be 0 (Tier 3 disabled!).
+                val jdPrepaidOnly = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("京东自营店", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("$grossLabel ¥100.00", 120, 380, 460, 40),
+                        SyntheticArbs.ocrLine(prepaidLine, 120, 440, 460, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥60.00", 120, 520, 440, 48),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.JD}",
+                ).shouldNotBeNull()
+                jdPrepaidOnly.amountCents shouldBe 6_000L
+                jdPrepaidOnly.discountCents shouldBe 0L
+
+                // 2. Delivery 30元 + 红包减5元 + 配送费/打包费/运费 3元 + 实付28元 -> MUST be 500 (NEVER 200!).
+                val waimaiWithFee = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("商家已接单", 120, 200, 320, 50),
+                        SyntheticArbs.ocrLine("老王牛肉面", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("$grossLabel ¥30.00", 120, 370, 420, 40),
+                        SyntheticArbs.ocrLine("红包减5元", 120, 430, 420, 40),
+                        SyntheticArbs.ocrLine("$feeLabel ¥3.00", 120, 490, 420, 40),
+                        SyntheticArbs.ocrLine("实付 ¥28.00", 120, 570, 420, 48),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.MEITUAN_WAIMAI}",
+                ).shouldNotBeNull()
+                waimaiWithFee.amountCents shouldBe 2_800L
+                waimaiWithFee.discountCents shouldBe 500L
+
+                // 3a. Leading minus before currency symbol: -¥1.06 / −￥1.06 in inline summary, payment-side & 优惠说明 prose.
+                val inlineLeadingMinus = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("订单支付成功", 320, 200, 340, 50),
+                        SyntheticArbs.ocrLine("青禾旗舰店", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("已优惠 ${minusSign}${currency}1.06 实付 ¥13.94", 120, 420, 720, 48),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.TAOBAO}",
+                ).shouldNotBeNull()
+                inlineLeadingMinus.amountCents shouldBe 1_394L
+                inlineLeadingMinus.discountCents shouldBe 106L
+
+                val alipayTrailingNoteMinus = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("碰一下支付成功", 320, 200, 360, 50),
+                        SyntheticArbs.ocrLine("星巴克咖啡", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("¥13.94", 320, 380, 320, 80),
+                        SyntheticArbs.ocrLine("碰一下立减 ${minusSign}${currency}1.06（已抵扣）", 120, 500, 720, 40),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.ALIPAY}",
+                ).shouldNotBeNull()
+                alipayTrailingNoteMinus.amountCents shouldBe 1_394L
+                alipayTrailingNoteMinus.discountCents shouldBe 106L
+
+                val noteLeadingMinus = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("星巴克咖啡", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("¥13.94", 320, 380, 320, 80),
+                        SyntheticArbs.ocrLine("优惠说明：微信支付立减${minusSign}${currency}1.06", 120, 500, 720, 40),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.WECHAT}",
+                ).shouldNotBeNull()
+                noteLeadingMinus.amountCents shouldBe 1_394L
+                noteLeadingMinus.discountCents shouldBe 106L
+
+                // 3b. Multi-line combined discounts (店铺满减 + 平台红包) accumulate accurately (incl. equal amounts!).
+                val multiLineCombined = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("青禾旗舰店", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("店铺满减 ${minusSign}${currency}5.00", 120, 380, 460, 40),
+                        SyntheticArbs.ocrLine("平台红包 ${minusSign}${currency}3.00", 120, 440, 460, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥42.00", 120, 520, 440, 48),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.TAOBAO}",
+                ).shouldNotBeNull()
+                multiLineCombined.amountCents shouldBe 4_200L
+                multiLineCombined.discountCents shouldBe 800L
+
+                // 3c. Mixed Tier-1B + Tier-2 lines (店铺满减 + 红包抵扣) & same-line pair MUST NOT drop either item!
+                val mixedTierCombined = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("青禾旗舰店", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("店铺满减 ${minusSign}${currency}5.00", 120, 380, 460, 40),
+                        SyntheticArbs.ocrLine("红包抵扣 ${minusSign}${currency}5.00", 120, 440, 460, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥40.00", 120, 520, 440, 48),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.TAOBAO}",
+                ).shouldNotBeNull()
+                mixedTierCombined.amountCents shouldBe 4_000L
+                mixedTierCombined.discountCents shouldBe 1_000L
+
+                val sameLineCombined = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("青禾旗舰店", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("店铺满减 ${minusSign}${currency}5.00 平台红包 ${minusSign}${currency}3.00", 120, 380, 760, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥42.00", 120, 520, 440, 48),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.TAOBAO}",
+                ).shouldNotBeNull()
+                sameLineCombined.amountCents shouldBe 4_200L
+                sameLineCombined.discountCents shouldBe 800L
+
+                // 4. Clean "商品总额 50.00 / 实付款 42.00" (no E-card, no delivery fee) -> Tier 3 STILL derives 800!
+                val pureTier3 = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("青禾旗舰店", 120, 290, 360, 44),
+                        SyntheticArbs.ocrLine("商品总额 ¥50.00", 120, 380, 460, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥42.00", 120, 480, 440, 48),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.TAOBAO}",
+                ).shouldNotBeNull()
+                pureTier3.amountCents shouldBe 4_200L
+                pureTier3.discountCents shouldBe 800L
+            }
+        }
 }
