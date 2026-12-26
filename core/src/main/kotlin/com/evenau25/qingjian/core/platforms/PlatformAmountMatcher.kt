@@ -22,11 +22,16 @@ internal object PlatformAmountMatcher {
         "交易流水号", "转账流水号", "业务流水号", "流水号",
     )
 
-    val actualAmountLabels = listOf(
-        "实付款", "实付金额", "合计实付", "实付合计", "订单实付", "实际付款", "实际支付", "已付金额",
-        "支付金额", "付款金额", "转账金额", "汇款金额", "交易金额", "缴费金额", "还款金额",
-        "收款金额", "到账金额", "入账金额", "实付", "已支付", "已付款",
+    val strictActualPaidLabels = listOf(
+        "实付款", "实付金额", "合计实付", "实付合计", "订单实付", "实际付款", "实际支付", "实际扣款", "已付金额", "实付",
     )
+
+    val genericAmountLabels = listOf(
+        "支付金额", "付款金额", "转账金额", "汇款金额", "交易金额", "缴费金额", "还款金额",
+        "收款金额", "到账金额", "入账金额", "已支付", "已付款",
+    )
+
+    val actualAmountLabels = strictActualPaidLabels + genericAmountLabels
 
     val promotionLabels = listOf(
         "领取", "领券", "优惠券", "代金券", "抵扣券", "消费券", "立减金", "红包", "积分", "返现", "立减", "满减",
@@ -36,6 +41,7 @@ internal object PlatformAmountMatcher {
         "免息", "集分宝", "笔笔攒", "余额宝收益", "余额宝体验金",
         "手续费", "服务费", "卡内余额", "可用余额", "账户余额", "限额", "日限额",
         "余额", "剩余", "可用额度", "额度", "零钱通", "收益率", "年化", "收益", "每日", "每天",
+        "奖励", "最多", "最高", "订单金额",
         "今日收款", "共计", "累计", "共收款", "今日合计", "总计", "累计收款",
         "配送费", "打包费", "包装费", "餐盒费", "餐具费", "冷链费", "保温袋", "运费险",
         "商品总价", "商品金额", "商品小计", "已减", "共减", "减免", "神券", "美团神券", "超级吃货卡", "吃货卡", "吃货豆",
@@ -48,6 +54,7 @@ internal object PlatformAmountMatcher {
 
     val nonTransactionPrecedingCues = listOf(
         "余额", "剩余", "可用额度", "零钱通", "年化", "收益", "手续费", "服务费", "限额", "日限额",
+        "奖励", "最多", "最高", "订单金额",
         "优惠金额", "已优惠", "商户优惠", "立减", "满减", "随机减", "随机立减", "红包", "抵扣", "消费金",
         "碰一下立减", "碰一下红包", "碰一下优惠", "碰一下立免", "碰一下随机减", "碰一下免单",
         "集分宝", "原价", "已省", "共省", "笔笔攒", "花呗额度", "余额宝收益",
@@ -80,23 +87,30 @@ internal object PlatformAmountMatcher {
         "(?:[（(](?:免运费|含配送费|免配送费|含打包费|含餐盒费|含运费|已含配送费|已含运费)[）)]|" +
             "(?:价格|优惠|费用|账单|查看)?明细[>〉›》→]?|[>〉›》＞»→⟩?？~^vV∨⌄])+$",
     )
-    private val inlineActualAmountRegex = Regex(
-        "(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|支付金额|付款金额|转账金额|汇款金额|交易金额|缴费金额|还款金额|收款金额|到账金额|入账金额|实付(?![价满])|已支付|已付款|在线支付)[：:]?(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|Y[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})元?|[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元)(?![0-9.])",
+    private const val INLINE_AMT_BODY = "(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|Y[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})元?|[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元)(?![0-9.])"
+    private val inlineStrictActualAmountRegex = Regex(
+        "(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满]))[：:]?$INLINE_AMT_BODY",
     )
-    private val trailingActualLabelRegex = Regex(
-        "(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|支付金额|付款金额|转账金额|汇款金额|交易金额|缴费金额|还款金额|收款金额|到账金额|入账金额|实付(?![价满])|已支付|已付款)[：:]?$",
+    private val trailingStrictActualLabelRegex = Regex(
+        "(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满]))[：:]?$",
+    )
+    private val inlineGenericAmountRegex = Regex(
+        "(?:支付金额|付款金额|转账金额|汇款金额|交易金额|缴费金额|还款金额|收款金额|到账金额|入账金额|已支付|已付款|在线支付)[：:]?$INLINE_AMT_BODY",
+    )
+    private val trailingGenericAmountLabelRegex = Regex(
+        "(?:支付金额|付款金额|转账金额|汇款金额|交易金额|缴费金额|还款金额|收款金额|到账金额|入账金额|已支付|已付款)[：:]?$",
     )
     private val ecommerceSummaryPrefix = Regex(
         "^(?:(?<!商品)(?<!今日)(?<!优惠)(?<!红包)(?<!补贴)(?<!满减)(?<!立减)(?<!减免)(?<!退款)(?:合计|小计))[：:]?",
     )
     private val inlineEcommerceSummaryRegex = Regex(
-        "(?<!商品)(?<!今日)(?<!优惠)(?<!红包)(?<!补贴)(?<!满减)(?<!立减)(?<!减免)(?<!退款)(?:合计|小计)[：:]?(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|Y[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})元?|[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元)(?![0-9.])",
+        "(?<!商品)(?<!今日)(?<!优惠)(?<!红包)(?<!补贴)(?<!满减)(?<!立减)(?<!减免)(?<!退款)(?:合计|小计)[：:]?$INLINE_AMT_BODY",
     )
     private val trailingEcommerceSummaryRegex = Regex(
         "(?<!商品)(?<!今日)(?<!优惠)(?<!红包)(?<!补贴)(?<!满减)(?<!立减)(?<!减免)(?<!退款)(?:合计|小计)[：:]?$",
     )
     private val qrArrivalInlineAmount = Regex(
-        "(?:(?:微信|支付宝|二维码)?(?:收款|收钱)?到账|(?:你?[已己]|成功)收[款钱]|向你付款)[：:]?[¥+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?(?![0-9.])",
+        "(?:(?:微信|支付宝|二维码|收钱码|商家)?(?:收款|收钱)?到账|(?:你?[已己]|成功)收[款钱]|向你付款)[：:]?[¥+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?(?![0-9.])",
     )
     private val inlineSuccessAnchoredAmount = Regex(
         "(?:订单支付成功|订单已支付|付款已成功|支付成功|付款成功|支付完成|付款完成|交易成功|购买成功|下单成功)[：:]?(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|Y[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})元?|([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?元)(?![0-9.])",
@@ -106,12 +120,14 @@ internal object PlatformAmountMatcher {
     )
     private val paymentMethodLabels = setOf("支付方式", "付款方式")
 
-    fun matchingActualAmountLabel(text: String): String? {
+    fun matchingLabelFrom(text: String, labels: List<String>): String? {
         if (text.startsWith("实付价") || text.startsWith("实付满")) return null
-        return actualAmountLabels.firstOrNull { label ->
+        return labels.firstOrNull { label ->
             text.startsWith(label) && !(label == "实付" && (text.startsWith("实付价") || text.startsWith("实付满")))
         }
     }
+
+    fun matchingActualAmountLabel(text: String): String? = matchingLabelFrom(text, actualAmountLabels)
 
     fun containsActualAmountLabel(text: String): Boolean {
         val scrubbed = text.replace("实付价", "").replace("实付满", "")
@@ -134,9 +150,38 @@ internal object PlatformAmountMatcher {
         return listOfNotNull(Money.parseCents(bare))
     }
 
-    fun extractActualAmounts(texts: List<String>): List<Long> = texts.flatMapIndexed { index, text ->
+    /**
+     * Strictly two-tiered amount extraction:
+     * - Tier 1: explicit actual-paid labels (`实付款`/`实付金额`/`实际支付`/`实付` etc.).
+     * - Tier 2: fallback general labels (`付款金额`/`交易金额`/`支付金额` etc.) only when Tier 1 is empty.
+     */
+    fun extractActualAmounts(texts: List<String>): List<Long> {
+        val tier1 = extractByLabelTier(
+            texts = texts,
+            labels = strictActualPaidLabels,
+            inlineRegex = inlineStrictActualAmountRegex,
+            trailingRegex = trailingStrictActualLabelRegex,
+            includeOnlinePay = false,
+        )
+        if (tier1.isNotEmpty()) return tier1
+        return extractByLabelTier(
+            texts = texts,
+            labels = genericAmountLabels,
+            inlineRegex = inlineGenericAmountRegex,
+            trailingRegex = trailingGenericAmountLabelRegex,
+            includeOnlinePay = true,
+        )
+    }
+
+    private fun extractByLabelTier(
+        texts: List<String>,
+        labels: List<String>,
+        inlineRegex: Regex,
+        trailingRegex: Regex,
+        includeOnlinePay: Boolean,
+    ): List<Long> = texts.flatMapIndexed { index, text ->
         val found = mutableListOf<Long>()
-        val prefixLabel = matchingActualAmountLabel(text)
+        val prefixLabel = matchingLabelFrom(text, labels)
         if (prefixLabel != null) {
             val remainder = text.removePrefix(prefixLabel).trimStart(':', '：')
             val own = parseLabeledAmount(remainder)
@@ -147,7 +192,7 @@ internal object PlatformAmountMatcher {
                     if (!isPromotionOrFeeLine(next)) found += parseLabeledAmount(next)
                 }
             }
-        } else if (text.trimEnd(':', '：') == "在线支付") {
+        } else if (includeOnlinePay && text.trimEnd(':', '：') == "在线支付") {
             val prev = if (index > 0) texts[index - 1].trimEnd(':', '：') else ""
             if (prev !in paymentMethodLabels) {
                 val next = texts.getOrNull(index + 1).orEmpty()
@@ -155,12 +200,12 @@ internal object PlatformAmountMatcher {
             }
         }
         if (found.isEmpty()) {
-            inlineActualAmountRegex.findAll(text).forEach { match ->
+            inlineRegex.findAll(text).forEach { match ->
                 val raw = match.groupValues[1].ifBlank { match.groupValues[2] }.ifBlank { match.groupValues[3] }
                 Money.parseCents(raw)?.let { found += it }
             }
         }
-        if (found.isEmpty() && trailingActualLabelRegex.containsMatchIn(text)) {
+        if (found.isEmpty() && trailingRegex.containsMatchIn(text)) {
             val next = texts.getOrNull(index + 1).orEmpty()
             if (!isPromotionOrFeeLine(next)) found += parseLabeledAmount(next)
         }

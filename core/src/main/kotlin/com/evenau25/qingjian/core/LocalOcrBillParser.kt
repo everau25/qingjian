@@ -12,6 +12,7 @@ package com.evenau25.qingjian.core
 
 import com.evenau25.qingjian.core.platforms.ParseContext
 import com.evenau25.qingjian.core.platforms.PaymentPlatformRegistry
+import com.evenau25.qingjian.core.platforms.PlatformAmountMatcher
 import com.evenau25.qingjian.core.platforms.TaobaoPlatformRule
 
 /** Conservative, entirely offline extraction of a single completed transaction. */
@@ -27,23 +28,26 @@ object LocalOcrBillParser {
     private val pending = Regex(
         "请输入.*密码|输入支付密码|指纹验证|面容验证|待付款|待支付|未支付|未付款|支付中|付款中|交易关闭|支付失败|付款失败|转账失败|汇款失败|交易失败|已取消|转账中|正在付款",
     )
+    private val genericAmountLabel = Regex(
+        "^(?:付款金额|支付金额|已支付|已付款|转账金额|汇款金额|交易金额|缴费金额|还款金额|支出金额|收款金额|到账金额|入账金额|收入金额|金额)[：:]?",
+    )
     private val amountLabel = Regex(
-        "^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|付款金额|支付金额|已支付|已付款|转账金额|汇款金额|交易金额|缴费金额|还款金额|支出金额|收款金额|到账金额|入账金额|收入金额|实付(?![价满])|金额)[：:]?",
+        "^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|付款金额|支付金额|已支付|已付款|转账金额|汇款金额|交易金额|缴费金额|还款金额|支出金额|收款金额|到账金额|入账金额|收入金额|实付(?![价满])|金额)[：:]?",
     )
     private val incomeAmountLabel = Regex(
-        "^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|付款金额|支付金额|转账金额|汇款金额|交易金额|支出金额|收款金额|到账金额|入账金额|收入金额|实付(?![价满])|金额|(?:微信|支付宝|二维码)?(?:收款|收钱)?到账|(?:你?[已己]|成功)收[款钱]|向你付款)[：:]?",
+        "^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|付款金额|支付金额|转账金额|汇款金额|交易金额|支出金额|收款金额|到账金额|入账金额|收入金额|实付(?![价满])|金额|(?:微信|支付宝|二维码|收钱码|商家)?(?:收款|收钱)?到账|(?:你?[已己]|成功)收[款钱]|向你付款)[：:]?",
     )
-    private val explicitPaidTotal = Regex("^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|实付(?![价满]))[：:]?")
-    private val orderPaidTotal = Regex("^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|实付(?![价满])|已支付|已付款)[：:]?")
-    private val manualTotal = Regex("^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|实付(?![价满])|合计|成交价(?:[（(]已到达卖家账[户戶][）)])?)[：:]?")
+    private val explicitPaidTotal = Regex("^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满]))[：:]?")
+    private val orderPaidTotal = Regex("^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满])|已支付|已付款)[：:]?")
+    private val manualTotal = Regex("^(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满])|合计|成交价(?:[（(]已到达卖家账[户戶][）)])?)[：:]?")
     private val inlineExplicitPaidTotal = Regex(
-        "(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|实付(?![价满]))[：:]?([¥￥Y]?[+\\-−]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]{1,2})?0*元?)(?![0-9.A-Za-z])",
+        "(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满]))[：:]?([¥￥Y]?[+\\-−]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]{1,2})?0*元?)(?![0-9.A-Za-z])",
     )
     private val inlineOrderPaidTotal = Regex(
-        "(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|实付(?![价满])|已支付|已付款|在线支付)[：:]?([¥￥Y]?[+\\-−]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]{1,2})?0*元?)(?![0-9.A-Za-z])",
+        "(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满])|已支付|已付款|在线支付)[：:]?([¥￥Y]?[+\\-−]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]{1,2})?0*元?)(?![0-9.A-Za-z])",
     )
-    private val trailingExplicitPaidLabel = Regex("(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|实付(?![价满]))[：:]?$")
-    private val trailingOrderPaidLabel = Regex("(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|已付金额|实付(?![价满])|已支付|已付款)[：:]?$")
+    private val trailingExplicitPaidLabel = Regex("(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满]))[：:]?$")
+    private val trailingOrderPaidLabel = Regex("(?:实付款|实付金额|合计实付|实付合计|订单实付|实际付款|实际支付|实际扣款|已付金额|实付(?![价满])|已支付|已付款)[：:]?$")
     private val ecommerceSummaryLabel = Regex("^(?:(?<!商品)(?<!今日)(?<!优惠)(?<!红包)(?<!补贴)(?<!满减)(?<!立减)(?<!减免)(?<!退款)(?:合计|小计))[：:]?")
     private val inlineEcommerceSummaryTotal = Regex(
         "(?<!商品)(?<!今日)(?<!优惠)(?<!红包)(?<!补贴)(?<!满减)(?<!立减)(?<!减免)(?<!退款)(?:合计|小计)[：:]?([¥￥Y]?[+\\-−]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]{1,2})?0*元?)(?![0-9.A-Za-z])",
@@ -66,7 +70,11 @@ object LocalOcrBillParser {
     private val paymentTimeLabel = Regex("^(?:原(?:支付|付款|交易|转账)时间|支付时间|付款时间|交易时间|转账时间|汇款时间|记账时间|受理时间)[：:]?")
     private val receivedTimeLabel = Regex("^(?:收钱时间|收款时间|到账时间|入账时间)[：:]?")
     private val idLabel = Regex("^(?:(?:原)?(?:微信|支付宝)?(?:支付|付款|交易|转账|汇款|订单|业务))(?:编号|单号|流水号|号)[：:]?")
-    private val qrReceiveContext = Regex("扫一扫向我付钱|无需加好友|向我付钱|个人收款码|收款小账本|保存收款码|收款语音提醒|微信收款到账|二维码收款到账|支付宝到账|支付宝收款到账|收钱码|商家收款|向你付款")
+    private val qrHostOnlyContext = Regex("扫一扫向我付钱|无需加好友|向我付钱|个人收款码|收款小账本|保存收款码|收款语音提醒")
+    private val qrExplicitArrival = Regex("微信收款到账|二维码收款到账|支付宝到账|支付宝收款到账|收款到账|收钱到账|向你付款|向您付款")
+    private val qrReceiveContext = Regex("扫一扫向我付钱|无需加好友|向我付钱|个人收款码|收款小账本|保存收款码|收款语音提醒|微信收款到账|二维码收款到账|支付宝到账|支付宝收款到账|收款到账|收钱到账|收钱码|商家收款|向你付款|向您付款")
+    private val qrExplicitDeposit = Regex("存入零钱|存入你的零钱|进入零钱|存入余额|转入余额")
+    private val payerSuccessStatus = Regex("支付成功|付款成功|碰一下支付成功|碰一下付款成功|碰一下支付完成|支付完成|付款完成")
     private val scanPayExpenseCue = Regex("扫二维码付款|二维码付款|扫码付款")
     private val qrReceivePayerPaid = Regex("已付款|已支付|付款成功|支付成功|向你付款")
     private val wechatIncomeLine = Regex("^[✓√✔☑✅\\s]*(?:你?[已己]收[钱款]|收[钱款]成功)(?:[，,。.:：!！].*)?$")
@@ -142,7 +150,17 @@ object LocalOcrBillParser {
             TaobaoPlatformRule.alipayBannerExpenseAmount.findAll(compact).mapNotNull { Money.parseCents(it.groupValues[1]) }
                 .filter { it > 0L }.distinct().singleOrNull()
         } else null
-        val total = explicitTotal ?: orderTotal ?: summaryTotal ?: bannerTotal ?: platformHints?.preferredAmountCents
+        val hasConflictingHeaderAmounts = header == null &&
+            OcrFieldExtractor.hasConflictingProminentHeaderAmounts(clean, width, height)
+        val successAnchoredTotal = if (explicitTotal == null && orderTotal == null && summaryTotal == null &&
+            bannerTotal == null && platformHints?.preferredAmountCents == null &&
+            (originPkg in ecommerceApps || !hasConflictingHeaderAmounts)
+        ) {
+            PlatformAmountMatcher.extractSuccessAnchoredAmounts(clean.map { it.text.replace(" ", "") }).singleOrNull()
+        } else {
+            null
+        }
+        val total = explicitTotal ?: orderTotal ?: summaryTotal ?: bannerTotal ?: platformHints?.preferredAmountCents ?: successAnchoredTotal
 
         val itemPrice = OcrFieldExtractor.uniqueLabeledAmount(
             clean.map { it.copy(text = it.text.replace(priceDetails, "")) }, itemPriceLabel, ::fieldLabel,
@@ -161,24 +179,34 @@ object LocalOcrBillParser {
             } else if (originPkg in meituanApps && platformHints?.preferredAmountCents != null) {
                 platformHints.preferredAmountCents
             } else {
-                OcrFieldExtractor.agreedAmount(clean, amountLabel, header?.second, ::fieldLabel)
+                OcrFieldExtractor.agreedAmount(clean, explicitPaidTotal, genericAmountLabel, header?.second, ::fieldLabel)
+                    ?: successAnchoredTotal
             }
         val manualExpense = manualCapture && !expenseOnly && livePaymentAt == null && !isRefund &&
             manualAmount?.let { it > 0 } == true &&
             (hasManualTotal || payLaterPrice != null || !unpaidOrder.containsMatchIn(compact))
 
-        val liveLabeledAmount = total ?: OcrFieldExtractor.uniqueLabeledAmount(clean, amountLabel, ::fieldLabel)
+        val liveLabeledAmount = total ?: OcrFieldExtractor.uniqueLabeledAmount(clean, genericAmountLabel, ::fieldLabel)
         val verifiedLiveExpense = expenseOnly && PaymentApps.supported(originPkg) &&
             livePaymentAt?.let { it in OcrTextLexicon.MIN_VALID_EPOCH_MS..capturedAt } == true &&
             (header?.second?.let { it > 0 } == true || liveLabeledAmount?.let { it > 0 } == true)
         val outgoingWechatAwaiting = expenseOnly && originPkg == PaymentApps.WECHAT &&
             clean.any { OcrTextLexicon.OUTGOING_AWAITING_RECIPIENT_CAPTURE.matches(it.text.replace(" ", "")) }
         val platformExtraExpense = platformHints?.extraAcceptedExpense == true
+        val hasReceiveArrivalSignal = received.containsMatchIn(compact) ||
+            qrExplicitArrival.containsMatchIn(compact) ||
+            qrExplicitDeposit.containsMatchIn(compact)
+        val isExplicitPayerSuccess = payerSuccessStatus.containsMatchIn(compact) &&
+            !qrExplicitArrival.containsMatchIn(compact) &&
+            !received.containsMatchIn(compact)
         val qrReceiveIncome = !scanPayExpenseCue.containsMatchIn(compact) &&
+            !isExplicitPayerSuccess &&
             header?.first?.text?.trim()?.startsWith('-') != true &&
             header?.first?.text?.trim()?.startsWith('−') != true &&
-            qrReceiveContext.containsMatchIn(compact) &&
-            (received.containsMatchIn(compact) || qrReceivePayerPaid.containsMatchIn(compact))
+            (
+                (qrReceiveContext.containsMatchIn(compact) && hasReceiveArrivalSignal) ||
+                    (qrHostOnlyContext.containsMatchIn(compact) && qrReceivePayerPaid.containsMatchIn(compact))
+                )
 
         if (!isRefund && pending.containsMatchIn(compact)) return null
         if (!isRefund && !manualExpense && !verifiedLiveExpense && !outgoingWechatAwaiting &&
@@ -289,7 +317,8 @@ object LocalOcrBillParser {
                 direction == Direction.INCOME -> OcrFieldExtractor.agreedAmount(clean, incomeAmountLabel, header?.second, ::fieldLabel)
                 !expenseOnly && livePaymentAt == null -> manualAmount
                 originPkg in ecommerceApps && total != null && total > 0 -> total
-                else -> OcrFieldExtractor.agreedAmount(clean, amountLabel, header?.second, ::fieldLabel)
+                else -> OcrFieldExtractor.agreedAmount(clean, explicitPaidTotal, genericAmountLabel, header?.second, ::fieldLabel)
+                    ?: successAnchoredTotal
             }
             if (amount == null || amount <= 0) reasons += "付款金额不明确"
         }

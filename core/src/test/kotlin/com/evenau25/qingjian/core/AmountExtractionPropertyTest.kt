@@ -220,4 +220,200 @@ class AmountExtractionPropertyTest {
             }
         }
     }
+
+    @Test
+    fun `P0-4 promo ad filtering actual-over-gross tiering and merchant QR expense-vs-income direction`() = runBugProperty(
+        bugId = "P0-4",
+        testName = "ocr_promo_ssot_actual_tiering_and_qr_direction",
+    ) { config ->
+        val promoHeadlineArb = Arb.of(
+            "免费领无门槛现金券",
+            "全额返无门槛券",
+            "拼单返现奖励",
+            "下单返无门槛现金券",
+        )
+        val grossLabelArb = Arb.of("付款金额", "交易金额", "支付金额")
+        val actualLabelArb = Arb.of("实付金额", "实付款", "实际支付")
+        val qrMerchantTagArb = Arb.of("商家收款", "收钱码", "李记早餐铺(收钱码)")
+
+        checkAll(
+            config,
+            SyntheticArbs.realisticBillCents().withEdgecases(2_990L, 1_200L),
+            promoHeadlineArb,
+            grossLabelArb,
+            actualLabelArb,
+            qrMerchantTagArb,
+        ) { paidCents, promoHeadline, grossLabel, actualLabel, qrMerchantTag ->
+            val adCents = paidCents + 2_010L
+            val grossCents = paidCents + 700L
+
+            // 1a. PDD payment success + promo ad line -> extracts exact paidCents (e.g. 2990) in both detector & parser.
+            val pddPopupTexts = listOf(
+                "支付成功",
+                "¥${Money.format(paidCents)}",
+                "免费领 ¥${Money.format(adCents)} 无门槛现金券",
+                "完成",
+            )
+            val pddDiag = PaymentPageDetector.diagnose(
+                PaymentPage(
+                    packageName = PaymentApps.PINDUODUO,
+                    windowId = 81,
+                    activity = "com.xunmeng.pinduoduo.activity.NewPageMaskActivity",
+                    texts = pddPopupTexts,
+                ),
+            )
+            pddDiag.reason shouldBe "matched_expense"
+            pddDiag.match.shouldNotBeNull().amountCents shouldBe paidCents
+
+            val pddInlineLines = listOf(
+                SyntheticArbs.ocrLine("支付成功 ¥${Money.format(paidCents)}", 240, 260, 560, 64),
+                SyntheticArbs.ocrLine("免费领 ¥${Money.format(adCents)} 无门槛现金券", 180, 720, 720, 56),
+                SyntheticArbs.ocrLine("完成", 440, 1880, 200, 60),
+            )
+            val pddInlineParsed = LocalOcrBillParser.parse(
+                lines = pddInlineLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.PINDUODUO}",
+            )
+            pddInlineParsed.shouldNotBeNull()
+            pddInlineParsed.amountCents shouldBe paidCents
+            pddInlineParsed.direction shouldBe Direction.EXPENSE
+            pddInlineParsed.reliable.shouldBeTrue()
+
+            // 1b. PDD split-box popup where ad coupon amount is rendered in a larger font below promo headline -> still paidCents!
+            val pddSplitLines = listOf(
+                SyntheticArbs.ocrLine("支付成功", 360, 220, 260, 52),
+                SyntheticArbs.ocrLine("¥${Money.format(paidCents)}", 340, 300, 320, 72),
+                SyntheticArbs.ocrLine(promoHeadline, 240, 760, 560, 44),
+                SyntheticArbs.ocrLine("¥${Money.format(adCents)}", 320, 820, 400, 96),
+                SyntheticArbs.ocrLine("完成", 440, 1880, 200, 60),
+            )
+            val pddSplitParsed = LocalOcrBillParser.parse(
+                lines = pddSplitLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.PINDUODUO}",
+            )
+            pddSplitParsed.shouldNotBeNull()
+            pddSplitParsed.amountCents shouldBe paidCents
+            pddSplitParsed.reliable.shouldBeTrue()
+
+            // 2a. Receipt with BOTH gross label (付款金额 35.00) and actual label (实付金额 28.00) -> actual wins, no amounts_count:2!
+            val tieredPage = PaymentPage(
+                packageName = PaymentApps.WECHAT,
+                windowId = 82,
+                activity = PaymentActivityRegistry.WECHAT_FRAMEWORK_RESULT,
+                texts = listOf(
+                    "支付成功",
+                    "星巴克咖啡",
+                    "$grossLabel ${Money.format(grossCents)}",
+                    "$actualLabel ${Money.format(paidCents)}",
+                    "完成",
+                ),
+            )
+            val tieredDiag = PaymentPageDetector.diagnose(tieredPage)
+            tieredDiag.reason shouldBe "matched_expense"
+            tieredDiag.match.shouldNotBeNull().amountCents shouldBe paidCents
+
+            val tieredLines = listOf(
+                SyntheticArbs.ocrLine("支付成功", 360, 220, 260, 52),
+                SyntheticArbs.ocrLine("星巴克咖啡", 340, 310, 300, 44),
+                SyntheticArbs.ocrLine("$grossLabel ${Money.format(grossCents)}", 160, 460, 680, 44),
+                SyntheticArbs.ocrLine("$actualLabel ${Money.format(paidCents)}", 160, 540, 680, 44),
+                SyntheticArbs.ocrLine("完成", 440, 1880, 200, 60),
+            )
+            val tieredParsed = LocalOcrBillParser.parse(
+                lines = tieredLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.WECHAT}",
+            )
+            tieredParsed.shouldNotBeNull()
+            tieredParsed.amountCents shouldBe paidCents
+            tieredParsed.reliable.shouldBeTrue()
+
+            // 2b. Receipt with ONLY gross label (付款金额) and no 实付 line still falls back cleanly.
+            val fallbackOnlyLines = listOf(
+                SyntheticArbs.ocrLine("支付成功", 360, 220, 260, 52),
+                SyntheticArbs.ocrLine("星巴克咖啡", 340, 310, 300, 44),
+                SyntheticArbs.ocrLine("$grossLabel ${Money.format(grossCents)}", 160, 460, 680, 44),
+                SyntheticArbs.ocrLine("完成", 440, 1880, 200, 60),
+            )
+            val fallbackParsed = LocalOcrBillParser.parse(
+                lines = fallbackOnlyLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.WECHAT}",
+            )
+            fallbackParsed.shouldNotBeNull()
+            fallbackParsed.amountCents shouldBe grossCents
+            fallbackParsed.reliable.shouldBeTrue()
+
+            // 3a. Customer scanning 商家收款/收钱码 showing 支付成功 ¥12.00 -> EXPENSE (never INCOME or dropped!).
+            val customerQrLines = listOf(
+                SyntheticArbs.ocrLine("支付成功", 360, 220, 260, 52),
+                SyntheticArbs.ocrLine(qrMerchantTag, 320, 320, 360, 44),
+                SyntheticArbs.ocrLine("¥${Money.format(paidCents)}", 340, 420, 340, 84),
+                SyntheticArbs.ocrLine("完成", 440, 1880, 200, 60),
+            )
+            val customerQrBoth = LocalOcrBillParser.parse(
+                lines = customerQrLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = false,
+                origin = "payment_auto:${PaymentApps.WECHAT}",
+            )
+            customerQrBoth.shouldNotBeNull()
+            customerQrBoth.direction shouldBe Direction.EXPENSE
+            customerQrBoth.amountCents shouldBe paidCents
+            customerQrBoth.reliable.shouldBeTrue()
+
+            val customerQrAuto = LocalOcrBillParser.parse(
+                lines = customerQrLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.WECHAT}",
+            )
+            customerQrAuto.shouldNotBeNull()
+            customerQrAuto.direction shouldBe Direction.EXPENSE
+            customerQrAuto.amountCents shouldBe paidCents
+
+            // 3b. Merchant receiving on own 收钱码 ("收钱码收款到账 ¥12.00" + "已存入零钱") -> STILL INCOME!
+            val merchantQrLines = listOf(
+                SyntheticArbs.ocrLine("收钱码收款到账 ¥${Money.format(paidCents)}", 200, 360, 660, 64),
+                SyntheticArbs.ocrLine("已存入零钱", 380, 460, 240, 42),
+            )
+            val merchantQrParsed = LocalOcrBillParser.parse(
+                lines = merchantQrLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = false,
+                origin = "payment_auto:${PaymentApps.WECHAT}",
+            )
+            merchantQrParsed.shouldNotBeNull()
+            merchantQrParsed.direction shouldBe Direction.INCOME
+            merchantQrParsed.amountCents shouldBe paidCents
+            merchantQrParsed.reliable.shouldBeTrue()
+        }
+    }
 }

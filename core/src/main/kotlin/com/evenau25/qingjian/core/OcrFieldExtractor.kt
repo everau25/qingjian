@@ -10,6 +10,7 @@
  */
 package com.evenau25.qingjian.core
 
+import com.evenau25.qingjian.core.platforms.PlatformAmountMatcher
 import kotlin.math.abs
 
 /**
@@ -25,14 +26,10 @@ internal object OcrFieldExtractor {
     )
     private val trailingFractionZeros = Regex("(\\.[0-9]{2})0+(?![0-9])")
     private val currencyDecoration = Regex("^[+−-]|[¥元]")
-    private val ignoredMoney = Regex(
-        "优惠|已优惠|碰一下立减|碰一下红包|碰一下优惠|碰一下立免|碰一下随机减|碰一下免单|红包|立减|满减|满[0-9.,]+减|随机减|随机立减|" +
-            "折扣|优惠券|消费金|抵扣|积分|余额|零钱余额|卡内余额|可用余额|账户余额|限额|日限额|零钱通|年化|收益|手续费|服务费|奖励|最多|最高|" +
-            "原价|已省|共省|免单|金币|膨胀|花呗额度|花呗立减|花呗分期|每期|免息|集分宝|笔笔攒|余额宝收益|剩余|可用额度|今日收款|共计|累计|" +
-            "共收款|今日合计|总计|累计收款|订单金额|配送费|打包费|包装费|餐盒费|餐具费|冷链费|保温袋|运费险|(?<!免)运费|商品总价|商品金额|" +
-            "商品小计|已减|共减|减免|神券|美团神券|超级吃货卡|吃货卡|吃货豆|准时宝|慢必赔|食安险|放心吃|起送|预计省|约省|立省|可省|再省|" +
-            "换购|加价购|凑单|券后|到手价|划线价|参考价|预估|津贴|预计送达|退款|已退",
-    )
+    private val extraHeaderIgnoredMoney = Regex("零钱余额|退款|已退")
+
+    private fun isIgnoredHeaderMoneyLine(text: String): Boolean =
+        PlatformAmountMatcher.isPromotionOrFeeLine(text) || extraHeaderIgnoredMoney.containsMatchIn(text)
 
     fun mergeSplitCurrencyLines(lines: List<LocalOcrLine>, imageWidth: Int): List<LocalOcrLine> =
         OcrLineGeometry.mergeSplitCurrencyLines(
@@ -110,8 +107,21 @@ internal object OcrFieldExtractor {
         label: Regex,
         header: Long?,
         isFieldLabel: (String) -> Boolean,
+    ): Long? = agreedAmount(lines, label, null, header, isFieldLabel)
+
+    fun agreedAmount(
+        lines: List<LocalOcrLine>,
+        primaryLabel: Regex,
+        fallbackLabel: Regex?,
+        header: Long?,
+        isFieldLabel: (String) -> Boolean,
     ): Long? {
-        val labeled = labeledValues(lines, label, isFieldLabel).mapNotNull(::readMoney).distinct()
+        val primary = labeledValues(lines, primaryLabel, isFieldLabel).mapNotNull(::readMoney).distinct()
+        val labeled = if (primary.isNotEmpty() || fallbackLabel == null) {
+            primary
+        } else {
+            labeledValues(lines, fallbackLabel, isFieldLabel).mapNotNull(::readMoney).distinct()
+        }
         if (labeled.size > 1) return null
         val value = labeled.singleOrNull()
         return if (value != null && header != null && value != header) null else value ?: header
@@ -159,20 +169,46 @@ internal object OcrFieldExtractor {
     }
 
     fun headerAmount(lines: List<LocalOcrLine>, width: Int, height: Int): Pair<LocalOcrLine, Long>? {
+        val prominent = prominentHeaderCandidates(lines, width, height)
+        if (prominent.map { it.second }.distinct().size != 1) return null
+        return prominent.maxWith(
+            compareBy<Triple<LocalOcrLine, Long, Int>> { it.third }
+                .thenByDescending { it.first.top }
+                .thenByDescending { it.first.left },
+        ).let { it.first to it.second }
+    }
+
+    fun hasConflictingProminentHeaderAmounts(lines: List<LocalOcrLine>, width: Int, height: Int): Boolean =
+        prominentHeaderCandidates(lines, width, height).map { it.second }.distinct().size > 1
+
+    private fun prominentHeaderCandidates(
+        lines: List<LocalOcrLine>,
+        width: Int,
+        height: Int,
+    ): List<Triple<LocalOcrLine, Long, Int>> {
         val candidates = lines.mapIndexedNotNull { index, line ->
-            if (ignoredMoney.containsMatchIn(line.text)) return@mapIndexedNotNull null
+            if (isIgnoredHeaderMoneyLine(line.text)) return@mapIndexedNotNull null
             fun isDepositCopy(t: String) =
                 t.contains("存入余额") || t.contains("转入余额") || t.contains("存入零钱") || t.contains("存入你的零钱")
             if (line.bottom > line.top) {
                 val cy = (line.top + line.bottom) / 2.0
+                val lineH = (line.bottom - line.top).coerceAtLeast(1)
                 val excludedLabel = lines.any { other ->
-                    other !== line && other.right <= line.left + 12 &&
-                        ignoredMoney.containsMatchIn(other.text) &&
-                        !isDepositCopy(other.text) &&
-                        abs((other.top + other.bottom) / 2.0 - cy) <= maxOf(line.bottom - line.top, other.bottom - other.top) * 0.65
+                    if (other === line || isDepositCopy(other.text) || !isIgnoredHeaderMoneyLine(other.text)) {
+                        return@any false
+                    }
+                    val otherH = (other.bottom - other.top).coerceAtLeast(1)
+                    val sameRowLeft = other.right <= line.left + 12 &&
+                        abs((other.top + other.bottom) / 2.0 - cy) <= maxOf(lineH, otherH) * 0.65
+                    val directlyAboveLabel = other.bottom <= line.top + 8 &&
+                        (line.top - other.bottom) <= maxOf(lineH, otherH) * 1.4 &&
+                        minOf(other.right, line.right) >= maxOf(other.left, line.left) - maxOf(lineH, otherH) &&
+                        PlatformAmountMatcher.amounts(other.text).isEmpty() &&
+                        readMoney(other.text) == null
+                    sameRowLeft || directlyAboveLabel
                 }
                 if (excludedLabel) return@mapIndexedNotNull null
-            } else if (index > 0 && ignoredMoney.containsMatchIn(lines[index - 1].text) &&
+            } else if (index > 0 && isIgnoredHeaderMoneyLine(lines[index - 1].text) &&
                 !isDepositCopy(lines[index - 1].text) &&
                 readMoney(lines[index - 1].text) == null
             ) {
@@ -189,14 +225,8 @@ internal object OcrFieldExtractor {
             }
             Triple(line, cents, size)
         }
-        if (candidates.isEmpty()) return null
+        if (candidates.isEmpty()) return emptyList()
         val maxHeight = candidates.maxOf { it.third }
-        val prominent = if (maxHeight > 0) candidates.filter { it.third >= maxHeight * 0.8 } else candidates
-        if (prominent.map { it.second }.distinct().size != 1) return null
-        return prominent.maxWith(
-            compareBy<Triple<LocalOcrLine, Long, Int>> { it.third }
-                .thenByDescending { it.first.top }
-                .thenByDescending { it.first.left },
-        ).let { it.first to it.second }
+        return if (maxHeight > 0) candidates.filter { it.third >= maxHeight * 0.8 } else candidates
     }
 }
