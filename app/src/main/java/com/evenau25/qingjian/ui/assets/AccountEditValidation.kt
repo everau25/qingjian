@@ -9,17 +9,8 @@ package com.evenau25.qingjian.ui.assets
 import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
 import com.evenau25.qingjian.domain.model.Account
-import com.evenau25.qingjian.domain.model.ChannelDefaultAccount
 import com.evenau25.qingjian.domain.model.normalizeAccountName
-import com.evenau25.qingjian.domain.usecase.LedgerManagementUseCase
 import com.evenau25.qingjian.ui.state.parseSignedCentsInput
-import java.util.Locale
-
-private val ORDERED_EDITABLE_CHANNELS: List<String> = listOf(
-    LedgerManagementUseCase.CHANNEL_WECHAT,
-    LedgerManagementUseCase.CHANNEL_ALIPAY,
-    LedgerManagementUseCase.CHANNEL_ABC,
-)
 
 internal data class AccountEditFormInput(
     val name: String,
@@ -147,65 +138,6 @@ internal fun validateAccountEdit(input: AccountEditFormInput): AccountEditValida
     )
 }
 
-internal fun normalizeConfigurableChannels(channels: Collection<String>): Set<String> =
-    channels
-        .asSequence()
-        .map { it.trim().lowercase(Locale.ROOT) }
-        .filter { it in LedgerManagementUseCase.CONFIGURABLE_CHANNELS }
-        .toSet()
-
-internal fun boundConfigurableChannelsForAccount(
-    accountId: Long?,
-    channelDefaults: List<ChannelDefaultAccount>,
-): Set<String> {
-    if (accountId == null || accountId <= 0L) return emptySet()
-    return normalizeConfigurableChannels(
-        channelDefaults
-            .asSequence()
-            .filter { it.accountId == accountId }
-            .map { it.channel }
-            .toList(),
-    )
-}
-
-internal fun formatAccountEditAutoDefaultValue(selectedChannels: Collection<String>): String =
-    formatAccountAutoDefaultBadge(normalizeConfigurableChannels(selectedChannels)) ?: "未设置"
-
-internal fun computeChannelDefaultUpdates(
-    originalChannels: Set<String>,
-    targetChannels: Set<String>,
-    savedAccountId: Long,
-): List<Pair<String, Long?>> {
-    if (savedAccountId <= 0L) return emptyList()
-    val orig = normalizeConfigurableChannels(originalChannels)
-    val target = normalizeConfigurableChannels(targetChannels)
-    return buildList {
-        for (channel in ORDERED_EDITABLE_CHANNELS) {
-            val wasBound = channel in orig
-            val nowBound = channel in target
-            if (!wasBound && nowBound) {
-                add(channel to savedAccountId)
-            } else if (wasBound && !nowBound) {
-                add(channel to null)
-            }
-        }
-    }
-}
-
-internal fun currentOtherOwnerNameForChannel(
-    channel: String,
-    currentAccountId: Long?,
-    accounts: List<Account>,
-    channelDefaults: List<ChannelDefaultAccount>,
-): String? {
-    val boundId = channelDefaults
-        .firstOrNull { it.channel.trim().equals(channel, ignoreCase = true) }
-        ?.accountId
-        ?: return null
-    if (currentAccountId != null && boundId == currentAccountId) return null
-    return accounts.firstOrNull { it.id == boundId && !it.isArchived }?.name
-}
-
 internal fun hasEffectiveAccountEditChanges(
     name: String,
     origName: String,
@@ -229,8 +161,6 @@ internal fun hasEffectiveAccountEditChanges(
     origInclude: Boolean,
     note: String,
     origNote: String,
-    selectedChannels: Set<String> = emptySet(),
-    origBoundChannels: Set<String> = emptySet(),
 ): Boolean {
     val effectiveLimit = if (accountType == AccountType.LIABILITY) limitText else ""
     val origEffectiveLimit = if (origType == AccountType.LIABILITY) origLimitStr else ""
@@ -248,6 +178,5 @@ internal fun hasEffectiveAccountEditChanges(
         effectiveBill != origEffectiveBill ||
         effectiveRepay != origEffectiveRepay ||
         includeInNetWorth != origInclude ||
-        note != origNote ||
-        normalizeConfigurableChannels(selectedChannels) != normalizeConfigurableChannels(origBoundChannels)
+        note != origNote
 }

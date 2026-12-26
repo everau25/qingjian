@@ -144,14 +144,6 @@ fun sourceBadgeLabel(source: TransactionSource): String? = when (source) {
     TransactionSource.MANUAL -> null
 }
 
-fun channelDisplayLabel(channel: String): String = when (channel.lowercase(Locale.ROOT)) {
-    "wechat" -> "微信"
-    "alipay" -> "支付宝"
-    "abc", "abc_bank" -> "农行"
-    "default" -> "默认"
-    else -> channel
-}
-
 fun accountKindGroupKey(account: Account): String {
     if (account.accountType == AccountType.LIABILITY || account.kind.contains("credit")) return "liability"
     return when {

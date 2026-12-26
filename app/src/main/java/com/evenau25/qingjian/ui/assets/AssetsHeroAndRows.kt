@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.Icon
@@ -275,7 +274,6 @@ private fun HeroQuickActionChip(
 internal fun AccountGroupCard(
     group: AccountGroup,
     privacyMask: Boolean,
-    channelsByAccountId: Map<Long, String>,
     onOpenAccount: (Long) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -284,7 +282,6 @@ internal fun AccountGroupCard(
             group.accounts.forEachIndexed { index, account ->
                 AccountListRow(
                     account = account,
-                    channelText = channelsByAccountId[account.id],
                     privacyMask = privacyMask,
                     onClick = { onOpenAccount(account.id) },
                 )
@@ -300,7 +297,6 @@ internal fun AccountGroupCard(
 @Composable
 internal fun AccountListRow(
     account: Account,
-    channelText: String?,
     privacyMask: Boolean,
     onClick: () -> Unit,
 ) {
@@ -327,15 +323,12 @@ internal fun AccountListRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (!channelText.isNullOrBlank() || !account.includeInNetWorth || cycleSubtitle != null) {
+            if (!account.includeInNetWorth || cycleSubtitle != null) {
                 Spacer(modifier = Modifier.height(3.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (!channelText.isNullOrBlank()) {
-                        ChannelMicroBadge(channelText)
-                    }
                     if (cycleSubtitle != null) {
                         Text(
                             text = cycleSubtitle,
@@ -373,32 +366,6 @@ internal fun AccountListRow(
             contentDescription = null,
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
             modifier = Modifier.size(18.dp),
-        )
-    }
-}
-
-@Composable
-private fun ChannelMicroBadge(channelText: String) {
-    Row(
-        modifier = Modifier
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.Bolt,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(11.dp),
-        )
-        Spacer(modifier = Modifier.width(2.dp))
-        Text(
-            text = channelText,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-            color = MaterialTheme.colorScheme.onPrimaryContainer,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }

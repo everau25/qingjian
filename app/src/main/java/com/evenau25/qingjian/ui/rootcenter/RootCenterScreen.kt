@@ -273,16 +273,6 @@ fun RootCenterScreen(
                 )
             }
 
-            item(key = "channel_defaults") {
-                RootCenterChannelDefaultCard(
-                    accounts = state.accounts,
-                    channelDefaults = state.channelDefaults,
-                    onSetChannelDefault = { channel, accountId ->
-                        applyRootCenterChannelDefault(app, scope, snackbar, state.accounts, channel, accountId)
-                    },
-                )
-            }
-
             item(key = "manual_debug_recorder") {
                 ManualDebugRecorderCard(
                     debugState = debugState,

@@ -25,6 +25,12 @@ import com.evenau25.qingjian.domain.port.ChannelDefaultRepositoryPort
  */
 object AccountChannelResolver {
     const val CHANNEL_DEFAULT: String = "default"
+    private const val CHANNEL_WECHAT: String = "wechat"
+    private const val CHANNEL_ALIPAY: String = "alipay"
+    private val WECHAT_NAME_KEYWORDS: List<String> = listOf("微信", "零钱")
+    private val WECHAT_SUBCHANNEL_EXCLUDES: List<String> = listOf("零钱通", "分付")
+    private val ALIPAY_NAME_KEYWORDS: List<String> = listOf("支付宝")
+    private val ALIPAY_SUBCHANNEL_EXCLUDES: List<String> = listOf("花呗", "余额宝")
 
     data class ResolvedChannelAccount(
         val channel: String?,
@@ -123,6 +129,23 @@ object AccountChannelResolver {
                     )
                 }
             }
+            val walletChannel = bankKey?.takeIf { it == CHANNEL_WECHAT || it == CHANNEL_ALIPAY }
+                ?: originCarrier?.takeIf { it.isWalletNotify }?.channelKey
+            if (walletChannel != null) {
+                val walletFallback = matchAccountByWalletChannel(
+                    accounts = accountRepo.getAll(includeArchived = false),
+                    channel = walletChannel,
+                )
+                if (walletFallback != null) {
+                    return ResolvedChannelAccount(
+                        channel = bankKey ?: walletChannel,
+                        account = walletFallback,
+                        matchedByCardTail = false,
+                        unmatchedCardTail = unmatchedTail,
+                        isSpecificBankCard = false,
+                    )
+                }
+            }
             val fallbackDefault = channelMap[CHANNEL_DEFAULT]?.let { accountRepo.getById(it) }?.takeUnless { it.isArchived }
             return ResolvedChannelAccount(
                 channel = bankKey,
@@ -151,9 +174,21 @@ object AccountChannelResolver {
         } else {
             null
         }
+        val walletFallbackAccount = if (
+            mappedAccount == null &&
+            (resolvedChannel == CHANNEL_WECHAT || resolvedChannel == CHANNEL_ALIPAY)
+        ) {
+            matchAccountByWalletChannel(
+                accounts = accountRepo.getAll(includeArchived = false),
+                channel = resolvedChannel,
+            )
+        } else {
+            null
+        }
         val matchedSpecificAbc = resolvedChannel == "abc" && (mappedAccount != null || abcFallbackAccount != null)
         val account = mappedAccount
             ?: abcFallbackAccount
+            ?: walletFallbackAccount
             ?: channelMap[CHANNEL_DEFAULT]?.let { accountRepo.getById(it) }?.takeUnless { it.isArchived }
         return ResolvedChannelAccount(
             channel = resolvedChannel,
@@ -162,6 +197,37 @@ object AccountChannelResolver {
             unmatchedCardTail = unmatchedTail,
             isSpecificBankCard = matchedSpecificAbc,
         )
+    }
+
+    private fun matchAccountByWalletChannel(
+        accounts: List<Account>,
+        channel: String,
+    ): Account? {
+        val active = accounts.filterNot { it.isArchived }
+        if (active.isEmpty()) return null
+
+        val byKind = active.filter { it.kind.trim().equals(channel, ignoreCase = true) }
+        if (byKind.isNotEmpty()) {
+            return byKind.minWithOrNull(
+                compareBy<Account>(
+                    { if (it.accountType == AccountType.ASSET) 0 else 1 },
+                    { it.sortOrder },
+                    { it.id },
+                ),
+            )
+        }
+
+        val (keywords, excludedSubTokens) = when (channel) {
+            CHANNEL_WECHAT -> WECHAT_NAME_KEYWORDS to WECHAT_SUBCHANNEL_EXCLUDES
+            CHANNEL_ALIPAY -> ALIPAY_NAME_KEYWORDS to ALIPAY_SUBCHANNEL_EXCLUDES
+            else -> return null
+        }
+        val byName = active.filter { acc ->
+            acc.accountType == AccountType.ASSET &&
+                keywords.any { kw -> acc.name.contains(kw) } &&
+                excludedSubTokens.none { sub -> acc.name.contains(sub) }
+        }
+        return byName.minWithOrNull(compareBy<Account> { it.sortOrder }.thenBy { it.id })
     }
 
     private fun matchAccountBySubChannel(

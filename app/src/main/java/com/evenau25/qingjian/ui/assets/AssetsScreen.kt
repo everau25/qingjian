@@ -36,8 +36,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.R
 import com.evenau25.qingjian.domain.model.Account
-import com.evenau25.qingjian.domain.model.ChannelDefaultAccount
-import com.evenau25.qingjian.domain.usecase.AccountChannelResolver
 import com.evenau25.qingjian.ui.components.DayGroupSkeletonCard
 import com.evenau25.qingjian.ui.components.EmptyStateCard
 import com.evenau25.qingjian.ui.components.ErrorRetryCard
@@ -45,9 +43,7 @@ import com.evenau25.qingjian.ui.components.PrimaryTabTrailingActions
 import com.evenau25.qingjian.ui.components.SummarySkeletonCard
 import com.evenau25.qingjian.ui.state.LedgerViewModel
 import com.evenau25.qingjian.ui.state.MainUiState
-import com.evenau25.qingjian.ui.state.channelDisplayLabel
 import com.evenau25.qingjian.ui.theme.JadeSpacing
-import java.util.Locale
 
 /** Primary 资产 tab displaying the Deep Jade net-worth hero card and grouped account cards. */
 @Composable
@@ -63,9 +59,6 @@ fun AssetsScreen(
     onOpenAccount: (Long) -> Unit,
 ) {
     val privacyMask = state.prefs.privacyMaskEnabled
-    val channelsByAccountId = remember(state.channelDefaults, state.allAccounts) {
-        buildAccountChannelBadges(state.channelDefaults, state.allAccounts)
-    }
     val archivedAccounts = remember(state.allAccounts) {
         state.allAccounts
             .filter { it.isArchived }
@@ -142,7 +135,6 @@ fun AssetsScreen(
                     AccountGroupCard(
                         group = group,
                         privacyMask = privacyMask,
-                        channelsByAccountId = channelsByAccountId,
                         onOpenAccount = onOpenAccount,
                     )
                 }
@@ -206,54 +198,4 @@ private fun AssetsTopBar(
             onOpenMine = onOpenMine,
         )
     }
-}
-
-private val CHANNEL_BADGE_ORDER: Map<String, Int> = mapOf(
-    "wechat" to 0,
-    "alipay" to 1,
-    "abc" to 2,
-    "abc_bank" to 2,
-)
-
-/** Formats plain-language auto-default badge text for an account's bound channels (excluding `"default"`). */
-internal fun formatAccountAutoDefaultBadge(channels: Collection<String>): String? {
-    val labels = channels
-        .asSequence()
-        .map { it.trim().lowercase(Locale.ROOT) }
-        .filter { it.isNotEmpty() && it != AccountChannelResolver.CHANNEL_DEFAULT }
-        .sortedWith(compareBy<String>({ CHANNEL_BADGE_ORDER[it] ?: Int.MAX_VALUE }, { it }))
-        .map { channel ->
-            when (channel) {
-                "wechat" -> "微信"
-                "alipay" -> "支付宝"
-                "abc", "abc_bank" -> "农行"
-                else -> channelDisplayLabel(channel)
-            }
-        }
-        .distinct()
-        .toList()
-    if (labels.isEmpty()) return null
-    return "${labels.joinToString("/")}自动默认"
-}
-
-/** Builds active-account ID -> plain-language auto-default badge map, ignoring archived/dangling/default rows. */
-internal fun buildAccountChannelBadges(
-    channelDefaults: List<ChannelDefaultAccount>,
-    accounts: List<Account>,
-): Map<Long, String> {
-    if (channelDefaults.isEmpty() || accounts.isEmpty()) return emptyMap()
-    val activeAccountIds = accounts
-        .asSequence()
-        .filter { !it.isArchived && it.id > 0L }
-        .map { it.id }
-        .toHashSet()
-    if (activeAccountIds.isEmpty()) return emptyMap()
-    return channelDefaults
-        .asSequence()
-        .filter { it.accountId in activeAccountIds }
-        .groupBy({ it.accountId }, { it.channel })
-        .mapNotNull { (accountId, channels) ->
-            formatAccountAutoDefaultBadge(channels)?.let { badge -> accountId to badge }
-        }
-        .toMap()
 }

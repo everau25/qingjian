@@ -11,7 +11,6 @@ import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
-import com.evenau25.qingjian.domain.model.ChannelDefaultAccount
 import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
@@ -20,8 +19,6 @@ import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
-import com.evenau25.qingjian.domain.usecase.AccountChannelResolver
-import com.evenau25.qingjian.domain.usecase.LedgerManagementUseCase
 import com.evenau25.qingjian.pbt.runBugProperty
 import com.evenau25.qingjian.ui.components.AllAccountBrandSpecs
 import com.evenau25.qingjian.ui.components.resolveAccountBrandSpec
@@ -46,7 +43,6 @@ import io.kotest.property.Exhaustive
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.element
 import io.kotest.property.arbitrary.enum
-import io.kotest.property.arbitrary.list
 import io.kotest.property.arbitrary.long
 import io.kotest.property.checkAll
 import io.kotest.property.exhaustive.boolean
@@ -512,125 +508,79 @@ class AccountAndCategoryLifecyclePropertyTest {
         }
 
     @Test
-    fun `T3 hasEffectiveAccountEditChanges and channel default diff handle icon type and channel updates accurately`() =
-        runBugProperty(
-            bugId = "T3",
-            testName = "effectiveEditChangesAndChannelDefaultUpdates",
-            iterations = 80,
-        ) { config ->
-            // Unchanged baseline (including case-only color/channel differences and hidden asset liability fields) -> false.
-            hasEffectiveAccountEditChanges(
-                name = "招行卡", origName = "招行卡",
-                accountType = AccountType.ASSET, origType = AccountType.ASSET,
-                kind = "bank", origKind = "bank",
-                iconKey = "account_bank_cmb", origIcon = "account_bank_cmb",
-                colorHex = "#c8161d", origColor = "#C8161D",
-                initialText = "100.00", origInitialStr = "100.00",
-                limitText = "9999", origLimitStr = "",
-                billDayText = "15", origBillStr = "",
-                repayDayText = "25", origRepayStr = "",
-                includeInNetWorth = true, origInclude = true,
-                note = "尾号8888", origNote = "尾号8888",
-                selectedChannels = setOf("WECHAT"), origBoundChannels = setOf("wechat"),
-            ).shouldBeFalse()
+    fun `T3 hasEffectiveAccountEditChanges handles icon color type and hidden liability fields accurately`() {
+        // Unchanged baseline (including case-only color differences and hidden asset liability fields) -> false.
+        hasEffectiveAccountEditChanges(
+            name = "招行卡", origName = "招行卡",
+            accountType = AccountType.ASSET, origType = AccountType.ASSET,
+            kind = "bank", origKind = "bank",
+            iconKey = "account_bank_cmb", origIcon = "account_bank_cmb",
+            colorHex = "#c8161d", origColor = "#C8161D",
+            initialText = "100.00", origInitialStr = "100.00",
+            limitText = "9999", origLimitStr = "",
+            billDayText = "15", origBillStr = "",
+            repayDayText = "25", origRepayStr = "",
+            includeInNetWorth = true, origInclude = true,
+            note = "尾号8888", origNote = "尾号8888",
+        ).shouldBeFalse()
 
-            // Changing icon/brand color, account type, or bound channels -> true.
-            hasEffectiveAccountEditChanges(
-                name = "招行卡", origName = "招行卡",
-                accountType = AccountType.ASSET, origType = AccountType.ASSET,
-                kind = "bank", origKind = "bank",
-                iconKey = "account_bank_icbc", origIcon = "account_bank_cmb",
-                colorHex = "#C7000B", origColor = "#C8161D",
-                initialText = "100.00", origInitialStr = "100.00",
-                limitText = "", origLimitStr = "",
-                billDayText = "", origBillStr = "",
-                repayDayText = "", origRepayStr = "",
-                includeInNetWorth = true, origInclude = true,
-                note = "", origNote = "",
-            ).shouldBeTrue()
+        // Changing icon/brand color -> true.
+        hasEffectiveAccountEditChanges(
+            name = "招行卡", origName = "招行卡",
+            accountType = AccountType.ASSET, origType = AccountType.ASSET,
+            kind = "bank", origKind = "bank",
+            iconKey = "account_bank_icbc", origIcon = "account_bank_cmb",
+            colorHex = "#C7000B", origColor = "#C8161D",
+            initialText = "100.00", origInitialStr = "100.00",
+            limitText = "", origLimitStr = "",
+            billDayText = "", origBillStr = "",
+            repayDayText = "", origRepayStr = "",
+            includeInNetWorth = true, origInclude = true,
+            note = "", origNote = "",
+        ).shouldBeTrue()
 
-            hasEffectiveAccountEditChanges(
-                name = "招行卡", origName = "招行卡",
-                accountType = AccountType.ASSET, origType = AccountType.ASSET,
-                kind = "bank", origKind = "bank",
-                iconKey = "account_bank_cmb", origIcon = "account_bank_cmb",
-                colorHex = "#C8161D", origColor = "#C8161D",
-                initialText = "100.00", origInitialStr = "100.00",
-                limitText = "", origLimitStr = "",
-                billDayText = "", origBillStr = "",
-                repayDayText = "", origRepayStr = "",
-                includeInNetWorth = true, origInclude = true,
-                note = "", origNote = "",
-                selectedChannels = setOf(LedgerManagementUseCase.CHANNEL_WECHAT),
-                origBoundChannels = emptySet(),
-            ).shouldBeTrue()
-
-            formatAccountEditAutoDefaultValue(emptyList()) shouldBe "未设置"
-            formatAccountEditAutoDefaultValue(listOf(AccountChannelResolver.CHANNEL_DEFAULT)) shouldBe "未设置"
-            formatAccountEditAutoDefaultValue(listOf("wechat")) shouldBe "微信自动默认"
-            formatAccountEditAutoDefaultValue(listOf("alipay", "wechat")) shouldBe "微信/支付宝自动默认"
-
-            val channelTokenArb = Arb.element(
-                LedgerManagementUseCase.CHANNEL_WECHAT,
-                LedgerManagementUseCase.CHANNEL_ALIPAY,
-                LedgerManagementUseCase.CHANNEL_ABC,
-                AccountChannelResolver.CHANNEL_DEFAULT,
-                "invalid",
-            )
-            checkAll(
-                config,
-                Arb.list(channelTokenArb, 0..5),
-                Arb.list(channelTokenArb, 0..5),
-                Arb.long(1L..1_000L),
-            ) { origList, targetList, savedId ->
-                val origSet = origList.toSet()
-                val targetSet = targetList.toSet()
-                val updates = computeChannelDefaultUpdates(origSet, targetSet, savedId)
-                val normOrig = normalizeConfigurableChannels(origSet)
-                val normTarget = normalizeConfigurableChannels(targetSet)
-
-                // Every added channel maps to savedId; every removed channel maps to null; unchanged omitted.
-                for (ch in LedgerManagementUseCase.CONFIGURABLE_CHANNELS) {
-                    val found = updates.firstOrNull { it.first == ch }
-                    when {
-                        ch !in normOrig && ch in normTarget -> found shouldBe (ch to savedId)
-                        ch in normOrig && ch !in normTarget -> found shouldBe (ch to null)
-                        else -> found.shouldBeNull()
-                    }
-                }
-                updates.all { it.first in LedgerManagementUseCase.CONFIGURABLE_CHANNELS }.shouldBeTrue()
-
-                val otherAccounts = listOf(
-                    sampleAccount(id = savedId, name = "当前账户"),
-                    sampleAccount(id = savedId + 1L, name = "微信零钱"),
-                    sampleAccount(id = savedId + 2L, name = "已归档旧卡", isArchived = true),
-                )
-                val defaults = listOf(
-                    ChannelDefaultAccount(LedgerManagementUseCase.CHANNEL_WECHAT, savedId + 1L),
-                    ChannelDefaultAccount(LedgerManagementUseCase.CHANNEL_ALIPAY, savedId + 2L),
-                    ChannelDefaultAccount(LedgerManagementUseCase.CHANNEL_ABC, savedId),
-                )
-                currentOtherOwnerNameForChannel(LedgerManagementUseCase.CHANNEL_WECHAT, savedId, otherAccounts, defaults) shouldBe "微信零钱"
-                currentOtherOwnerNameForChannel(LedgerManagementUseCase.CHANNEL_ALIPAY, savedId, otherAccounts, defaults).shouldBeNull()
-                currentOtherOwnerNameForChannel(LedgerManagementUseCase.CHANNEL_ABC, savedId, otherAccounts, defaults).shouldBeNull()
-            }
-        }
+        // Changing includeInNetWorth or note -> true.
+        hasEffectiveAccountEditChanges(
+            name = "招行卡", origName = "招行卡",
+            accountType = AccountType.ASSET, origType = AccountType.ASSET,
+            kind = "bank", origKind = "bank",
+            iconKey = "account_bank_cmb", origIcon = "account_bank_cmb",
+            colorHex = "#C8161D", origColor = "#C8161D",
+            initialText = "100.00", origInitialStr = "100.00",
+            limitText = "", origLimitStr = "",
+            billDayText = "", origBillStr = "",
+            repayDayText = "", origRepayStr = "",
+            includeInNetWorth = false, origInclude = true,
+            note = "", origNote = "",
+        ).shouldBeTrue()
+    }
 
     @Test
-    fun `T3 account edit UI removes preview card accent swatches and filter chips while gating all modals on LocalAppLocked`() {
+    fun `T3 account edit UI removes preview card accent swatches channel defaults and filter chips while gating modals`() {
         val repoRoot = locateRepoRoot()
         val assetsDir = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/assets")
+        val rootCenterDir = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/rootcenter")
         val presetFile = File(assetsDir, "AccountTypePresetPicker.kt")
         val iconPickerFile = File(assetsDir, "AccountEditIconPicker.kt")
         val editScreenFile = File(assetsDir, "AccountEditScreen.kt")
+        val assetsScreenFile = File(assetsDir, "AssetsScreen.kt")
+        val assetsRowsFile = File(assetsDir, "AssetsHeroAndRows.kt")
+        val rootCenterScreenFile = File(rootCenterDir, "RootCenterScreen.kt")
 
         presetFile.isFile.shouldBeTrue()
         iconPickerFile.isFile.shouldBeTrue()
         editScreenFile.isFile.shouldBeTrue()
+        assetsScreenFile.isFile.shouldBeTrue()
+        assetsRowsFile.isFile.shouldBeTrue()
+        rootCenterScreenFile.isFile.shouldBeTrue()
+        File(rootCenterDir, "RootCenterChannelDefaultCard.kt").exists().shouldBeFalse()
 
         val presetText = presetFile.readText(Charsets.UTF_8)
         val iconPickerText = iconPickerFile.readText(Charsets.UTF_8)
         val editScreenText = editScreenFile.readText(Charsets.UTF_8)
+        val assetsScreenText = assetsScreenFile.readText(Charsets.UTF_8)
+        val assetsRowsText = assetsRowsFile.readText(Charsets.UTF_8)
+        val rootCenterText = rootCenterScreenFile.readText(Charsets.UTF_8)
 
         presetText shouldContain "ModalBottomSheet("
         presetText shouldContain "LocalAppLocked.current"
@@ -641,6 +591,7 @@ class AccountAndCategoryLifecyclePropertyTest {
         iconPickerText shouldNotContain "AccountEditIconAndColorCard"
         iconPickerText shouldNotContain "SelectableAccentColors"
         iconPickerText shouldNotContain "主题色"
+        iconPickerText shouldNotContain "AccountChannelDefaultDialog"
 
         editScreenText shouldContain "AccountTypePresetStep("
         editScreenText shouldContain "AccountTypePresetSheet("
@@ -650,6 +601,15 @@ class AccountAndCategoryLifecyclePropertyTest {
         editScreenText shouldNotContain "AccountEditIconAndColorCard"
         editScreenText shouldNotContain "SelectableAccentColors"
         editScreenText shouldNotContain "FilterChip("
+        editScreenText shouldNotContain "AccountChannelDefaultDialog"
+        editScreenText shouldNotContain "自动记账默认渠道"
+
+        assetsScreenText shouldNotContain "buildAccountChannelBadges"
+        assetsScreenText shouldNotContain "formatAccountAutoDefaultBadge"
+        assetsRowsText shouldNotContain "ChannelMicroBadge"
+
+        rootCenterText shouldNotContain "RootCenterChannelDefaultCard"
+        rootCenterText shouldContain "自动记账默认账本"
     }
 
     private fun locateRepoRoot(): File {

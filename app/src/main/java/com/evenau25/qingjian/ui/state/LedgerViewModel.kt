@@ -144,19 +144,17 @@ class LedgerViewModel(
             ::Triple,
         ),
         combine(
-            data.channelDefaultRepository.observeAll(),
             data.recurringRepository.observeAll(),
             data.importBatchRepository.observeAll(),
-            ::Triple,
+            ::Pair,
         ),
     ) { core, support ->
         GlobalSnapshot(
             ledgers = core.first,
             allAccounts = core.second,
             allCategories = core.third,
-            channelDefaults = support.first,
-            recurringRules = support.second,
-            importBatches = support.third,
+            recurringRules = support.first,
+            importBatches = support.second,
         )
     }
 
@@ -364,7 +362,6 @@ class LedgerViewModel(
     fun saveAccount(account: Account, onResult: (Result<Long>) -> Unit = {}) = runMutation(onResult) { mutations.saveAccount(account) }
     fun restoreAccount(accountId: Long, onResult: (Result<Account>) -> Unit = {}) = runMutation(onResult) { mutations.restoreAccount(accountId) }
     fun deleteOrArchiveAccount(accountId: Long, onResult: (Result<Boolean>) -> Unit = {}) = runMutation(onResult) { mutations.deleteOrArchiveAccount(accountId) }
-    fun setChannelDefault(channel: String, accountId: Long?, onDone: (Result<Unit>) -> Unit = {}) = runMutation(onDone) { mutations.setChannelDefault(channel, accountId) }
     fun saveCategory(category: Category, onResult: (Result<Long>) -> Unit = {}) = runMutation(onResult) { mutations.saveCategory(category) }
     fun restoreCategory(categoryId: Long, onResult: (Result<Category>) -> Unit = {}) = runMutation(onResult) { mutations.restoreCategory(categoryId) }
     fun deleteCategory(categoryId: Long, onResult: (Result<Boolean>) -> Unit = {}) = runMutation(onResult) { mutations.deleteCategory(categoryId) }

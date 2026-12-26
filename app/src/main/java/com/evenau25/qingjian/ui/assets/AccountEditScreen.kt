@@ -32,7 +32,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,7 +56,7 @@ import com.evenau25.qingjian.ui.theme.JadeSpacing
 import com.evenau25.qingjian.ui.theme.LocalJadeColors
 import kotlinx.coroutines.flow.flowOf
 
-/** Streamlined create/edit account screen with preset step, modal icon picker, and auto-default channel binding. */
+/** Streamlined create/edit account screen with preset step and modal icon picker. */
 @Composable
 fun AccountEditScreen(
     accountId: Long?,
@@ -86,9 +85,6 @@ fun AccountEditScreen(
     val origRepayStr = existing?.repayDay?.toString().orEmpty()
     val origInclude = existing?.includeInNetWorth ?: true
     val origNote = existing?.note.orEmpty()
-    val origBoundChannels = remember(existing?.id, state.channelDefaults) {
-        boundConfigurableChannelsForAccount(existing?.id, state.channelDefaults)
-    }
 
     var name by remember(existing?.id) { mutableStateOf(origName) }
     var accountType by remember(existing?.id) { mutableStateOf(origType) }
@@ -101,19 +97,12 @@ fun AccountEditScreen(
     var repayDayText by remember(existing?.id) { mutableStateOf(origRepayStr) }
     var includeInNetWorth by remember(existing?.id) { mutableStateOf(origInclude) }
     var note by remember(existing?.id) { mutableStateOf(origNote) }
-    var selectedChannels by remember(existing?.id) { mutableStateOf(origBoundChannels) }
-    var channelEditsDirty by remember(existing?.id) { mutableStateOf(false) }
 
     var showIconPicker by remember { mutableStateOf(false) }
     var showTypePicker by remember { mutableStateOf(false) }
-    var showChannelDialog by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
-
-    LaunchedEffect(origBoundChannels) {
-        if (!channelEditsDirty) selectedChannels = origBoundChannels
-    }
 
     if (accountId == null && !pickedPresetInCreate) {
         AccountTypePresetStep(
@@ -154,10 +143,8 @@ fun AccountEditScreen(
         limitText = limitText, origLimitStr = origLimitStr, billDayText = billDayText, origBillStr = origBillStr,
         repayDayText = repayDayText, origRepayStr = origRepayStr, includeInNetWorth = includeInNetWorth,
         origInclude = origInclude, note = note, origNote = origNote,
-        selectedChannels = selectedChannels, origBoundChannels = origBoundChannels,
     )
     val canSave = validation.canSave
-    val canConfigureAutoDefault = existing?.isArchived != true
 
     fun requestBack() {
         when {
@@ -185,33 +172,8 @@ fun AccountEditScreen(
             includeInNetWorth = includeInNetWorth, note = note.trim(),
         )
         viewModel.saveAccount(model) { saveResult ->
-            val savedId = saveResult.getOrNull() ?: existing?.id ?: 0L
-            if (saveResult.isFailure || savedId <= 0L) {
-                saving = false
-                return@saveAccount
-            }
-            val updates = if (canConfigureAutoDefault) {
-                computeChannelDefaultUpdates(origBoundChannels, selectedChannels, savedId)
-            } else {
-                emptyList()
-            }
-            if (updates.isEmpty()) {
-                saving = false
-                onBack()
-                return@saveAccount
-            }
-            fun applyNext(index: Int) {
-                if (index >= updates.size) {
-                    saving = false
-                    onBack()
-                    return
-                }
-                val (ch, targetId) = updates[index]
-                viewModel.setChannelDefault(ch, targetId) { chResult ->
-                    if (chResult.isSuccess) applyNext(index + 1) else saving = false
-                }
-            }
-            applyNext(0)
+            saving = false
+            if (saveResult.isSuccess) onBack()
         }
     }
 
@@ -344,18 +306,6 @@ fun AccountEditScreen(
                         Switch(checked = includeInNetWorth, onCheckedChange = { includeInNetWorth = it })
                     }
 
-                    if (canConfigureAutoDefault) {
-                        PaperHairlineDivider()
-                        CompactFormPickerRow(
-                            title = "自动记账默认渠道",
-                            subtitle = "未识别到卡尾号或子渠道时默认落账",
-                            subtitleIsError = false,
-                            valueText = formatAccountEditAutoDefaultValue(selectedChannels),
-                            emphasizeValue = selectedChannels.isNotEmpty(),
-                            onClick = { showChannelDialog = true },
-                        )
-                    }
-
                     PaperHairlineDivider()
 
                     OutlinedTextField(
@@ -425,16 +375,6 @@ fun AccountEditScreen(
     }
 
     val appLocked = LocalAppLocked.current
-    if (!appLocked && showChannelDialog && canConfigureAutoDefault) {
-        AccountChannelDefaultDialog(
-            currentAccountId = existing?.id, initialChannels = selectedChannels,
-            origBoundChannels = origBoundChannels, allAccounts = state.allAccounts,
-            channelDefaults = state.channelDefaults,
-            onConfirm = { next -> selectedChannels = next; channelEditsDirty = true; showChannelDialog = false },
-            onDismiss = { showChannelDialog = false },
-        )
-    }
-
     if (!appLocked && showDiscardDialog) {
         AlertDialog(
             onDismissRequest = { showDiscardDialog = false },

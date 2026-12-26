@@ -62,9 +62,6 @@ internal class LedgerMutations(
     suspend fun deleteOrArchiveAccount(accountId: Long): Boolean =
         data.ledgerManagementUseCase.deleteOrArchiveAccount(accountId)
 
-    suspend fun setChannelDefault(channel: String, accountId: Long?) =
-        data.ledgerManagementUseCase.setChannelDefault(channel, accountId)
-
     suspend fun saveCategory(category: Category): Long =
         data.ledgerManagementUseCase.saveCategory(category)
 

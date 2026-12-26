@@ -29,15 +29,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -52,9 +49,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.evenau25.qingjian.domain.model.Account
-import com.evenau25.qingjian.domain.model.ChannelDefaultAccount
-import com.evenau25.qingjian.domain.usecase.LedgerManagementUseCase
 import com.evenau25.qingjian.ui.components.AccountBadge
 import com.evenau25.qingjian.ui.components.AccountBrandSpec
 import com.evenau25.qingjian.ui.components.AccountIconCategory
@@ -119,7 +113,7 @@ internal fun AccountEditableAvatar(
     }
 }
 
-/** Compact single-line form row with trailing value and chevron used by type & auto-default pickers. */
+/** Compact single-line form row with trailing value and chevron used by the account type picker. */
 @Composable
 internal fun CompactFormPickerRow(
     title: String,
@@ -343,75 +337,4 @@ private fun AccountIconGridTile(
             )
         }
     }
-}
-
-/** Lightweight multi-select dialog for binding/unbinding auto-bookkeeping default channels. */
-@Composable
-internal fun AccountChannelDefaultDialog(
-    currentAccountId: Long?,
-    initialChannels: Set<String>,
-    origBoundChannels: Set<String>,
-    allAccounts: List<Account>,
-    channelDefaults: List<ChannelDefaultAccount>,
-    onConfirm: (Set<String>) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    if (LocalAppLocked.current) return
-    var draft by remember { mutableStateOf(normalizeConfigurableChannels(initialChannels)) }
-    val options = remember(origBoundChannels, initialChannels) {
-        buildList {
-            add(LedgerManagementUseCase.CHANNEL_WECHAT to "微信支付默认账户")
-            add(LedgerManagementUseCase.CHANNEL_ALIPAY to "支付宝默认账户")
-            if (LedgerManagementUseCase.CHANNEL_ABC in origBoundChannels ||
-                LedgerManagementUseCase.CHANNEL_ABC in initialChannels
-            ) {
-                add(LedgerManagementUseCase.CHANNEL_ABC to "农行默认账户")
-            }
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("自动记账默认渠道") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(JadeSpacing.xs)) {
-                Text(
-                    text = "勾选后，对应渠道未识别到具体银行卡或子渠道时将自动落账至此账户。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(JadeSpacing.xs))
-                options.forEach { (channel, label) ->
-                    val checked = channel in draft
-                    val otherOwner = currentOtherOwnerNameForChannel(channel, currentAccountId, allAccounts, channelDefaults)
-                    val toggle = { draft = if (checked) draft - channel else draft + channel }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(JadeRadii.input))
-                            .clickable(onClick = toggle)
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(checked = checked, onCheckedChange = { toggle() })
-                        Spacer(modifier = Modifier.width(JadeSpacing.xs))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
-                            if (!otherOwner.isNullOrBlank()) {
-                                Text(
-                                    text = if (checked) "保存后将从「$otherOwner」切换至此账户" else "当前默认：$otherOwner",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        confirmButton = { TextButton(onClick = { onConfirm(draft) }) { Text("确定") } },
-    )
 }

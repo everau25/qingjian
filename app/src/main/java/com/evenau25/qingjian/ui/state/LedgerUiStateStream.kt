@@ -11,7 +11,6 @@ import com.evenau25.qingjian.data.prefs.AppPreferences
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Budget
 import com.evenau25.qingjian.domain.model.Category
-import com.evenau25.qingjian.domain.model.ChannelDefaultAccount
 import com.evenau25.qingjian.domain.model.ImportBatch
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.RecurringRule
@@ -54,7 +53,6 @@ internal data class GlobalSnapshot(
     val ledgers: List<Ledger>,
     val allAccounts: List<Account>,
     val allCategories: List<Category>,
-    val channelDefaults: List<ChannelDefaultAccount>,
     val recurringRules: List<RecurringRule>,
     val importBatches: List<ImportBatch>,
     val isLoaded: Boolean = true,
@@ -190,7 +188,6 @@ internal fun buildMainUiState(
         allAccounts = global.allAccounts,
         categories = activeCategories,
         allCategories = global.allCategories,
-        channelDefaults = global.channelDefaults,
         budgets = ledgerBudgets,
         recurringRules = global.recurringRules,
         importBatches = global.importBatches,

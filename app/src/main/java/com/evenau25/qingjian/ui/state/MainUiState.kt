@@ -13,7 +13,6 @@ import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Budget
 import com.evenau25.qingjian.domain.model.BudgetStatusItem
 import com.evenau25.qingjian.domain.model.Category
-import com.evenau25.qingjian.domain.model.ChannelDefaultAccount
 import com.evenau25.qingjian.domain.model.ImportBatch
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.PeriodStatsSummary
@@ -102,7 +101,6 @@ data class MainUiState(
     val allAccounts: List<Account> = emptyList(),
     val categories: List<Category> = emptyList(),
     val allCategories: List<Category> = emptyList(),
-    val channelDefaults: List<ChannelDefaultAccount> = emptyList(),
     val budgets: List<Budget> = emptyList(),
     val recurringRules: List<RecurringRule> = emptyList(),
     val importBatches: List<ImportBatch> = emptyList(),
