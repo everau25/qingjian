@@ -1,0 +1,568 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.core.bookkeeping
+
+import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.core.TransactionIdentity
+import com.evenau25.qingjian.pbt.SyntheticArbs
+import com.evenau25.qingjian.pbt.runBugProperty
+import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.ints.shouldBeLessThan
+import io.kotest.matchers.longs.shouldBeGreaterThan
+import io.kotest.matchers.longs.shouldBeLessThanOrEqual
+import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.property.Arb
+import io.kotest.property.arbitrary.boolean
+import io.kotest.property.arbitrary.int
+import io.kotest.property.arbitrary.of
+import io.kotest.property.arbitrary.string
+import io.kotest.property.arbitrary.withEdgecases
+import io.kotest.property.checkAll
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.util.UUID
+
+class PlainBackupCodecPropertyTest {
+
+    private class CloseTrackingInputStream(bytes: ByteArray) : ByteArrayInputStream(bytes) {
+        var closed: Boolean = false
+            private set
+
+        override fun close() {
+            closed = true
+            super.close()
+        }
+    }
+
+    /**
+     * Generative streaming [InputStream] that emits a large QingJian backup JSON payload on the fly
+     * in small chunks without ever materializing the entire file in memory.
+     */
+    private class StreamingLargeBackupInputStream(
+        private val txCount: Int,
+        prependBom: Boolean = false,
+        private val trailingSpacesAfterClose: Long = 0L,
+    ) : InputStream() {
+        var totalBytesEmitted: Long = 0L
+            private set
+        var closed: Boolean = false
+            private set
+
+        private val headerBytes: ByteArray = buildString {
+            if (prependBom) append(CsvCodecSupport.UTF8_BOM)
+            append(
+                """{"format":"qingjian-ledger","schemaVersion":1,"exportedAtMs":1750000000000,"appVersion":"1.1.0",""" +
+                    """"ledgers":[{"id":"l1","name":"日常账本","isDefault":true}],""" +
+                    """"accounts":[{"id":"a1","name":"微信零钱","type":"ASSET","balanceCents":500000,"isArchived":false},""" +
+                    """{"id":"a2","name":"旧归档卡","type":"ASSET","balanceCents":1000,"isArchived":true,"creditLimitCents":null}],""" +
+                    """"categories":[{"id":"c1","name":"餐饮美食","direction":"EXPENSE","isArchived":false}],""" +
+                    """"transactions":[""",
+            )
+        }.toByteArray(Charsets.UTF_8)
+        private val footerBytes: ByteArray = "]}".toByteArray(Charsets.UTF_8)
+
+        private var stage = 0 // 0=header, 1=txs, 2=footer, 3=trailingSpaces, 4=eof
+        private var txIndex = 0
+        private var currentChunk: ByteArray = headerBytes
+        private var chunkPos = 0
+        private var trailingRemaining = trailingSpacesAfterClose
+
+        private fun refillChunk(): Boolean {
+            if (chunkPos < currentChunk.size) return true
+            while (true) {
+                when (stage) {
+                    0 -> {
+                        stage = if (txCount > 0) 1 else 2
+                    }
+                    1 -> {
+                        if (txIndex >= txCount) {
+                            stage = 2
+                            continue
+                        }
+                        val sb = StringBuilder(4096)
+                        val batchEnd = minOf(txCount, txIndex + 16)
+                        while (txIndex < batchEnd) {
+                            if (txIndex > 0) sb.append(',')
+                            val isReview = (txIndex % 10 == 0)
+                            val reviewState = if (isReview) "REVIEW" else "POSTED"
+                            val effect = if (isReview) 0L else -(100L + (txIndex % 500))
+                            sb.append(
+                                """{"uid":"tx-stream-$txIndex","ledgerId":"l1","kind":"EXPENSE",""" +
+                                    """"amountCents":${100L + (txIndex % 500)},"occurredAtMs":${1750000000000L + txIndex * 1000L},""" +
+                                    """"recordedAtMs":${1750000000000L + txIndex * 1000L},"categoryId":"c1","categoryName":"餐饮美食",""" +
+                                    """"accountId":"a1","accountEffectCents":$effect,"merchant":"流式测试商户_$txIndex",""" +
+                                    """"note":"大备份流式校验备注内容_$txIndex","reviewState":"$reviewState"}""",
+                            )
+                            txIndex += 1
+                        }
+                        currentChunk = sb.toString().toByteArray(Charsets.UTF_8)
+                        chunkPos = 0
+                        return true
+                    }
+                    2 -> {
+                        currentChunk = footerBytes
+                        chunkPos = 0
+                        stage = 3
+                        return true
+                    }
+                    3 -> {
+                        if (trailingRemaining <= 0L) {
+                            stage = 4
+                            return false
+                        }
+                        val n = minOf(trailingRemaining, 8192L).toInt()
+                        currentChunk = ByteArray(n) { ' '.code.toByte() }
+                        chunkPos = 0
+                        trailingRemaining -= n.toLong()
+                        return true
+                    }
+                    else -> return false
+                }
+            }
+        }
+
+        override fun read(): Int {
+            if (!refillChunk()) return -1
+            totalBytesEmitted += 1L
+            return currentChunk[chunkPos++].toInt() and 0xFF
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            if (!refillChunk()) return -1
+            val n = minOf(len, currentChunk.size - chunkPos)
+            currentChunk.copyInto(b, destinationOffset = off, startIndex = chunkPos, endIndex = chunkPos + n)
+            chunkPos += n
+            totalBytesEmitted += n.toLong()
+            return n
+        }
+
+        override fun close() {
+            closed = true
+        }
+    }
+
+    @Test
+    fun `BUG-DOM-09 QingJian plaintext JSON snapshot round-trips losslessly with config-first ordering and BOM safety`() = runBugProperty(
+        bugId = "BUG-DOM-09",
+        testName = "qingjian_plain_json_round_trip_and_bom",
+    ) { config ->
+        checkAll(
+            config,
+            SyntheticArbs.wholeSecondEpochMs(),
+            SyntheticArbs.realisticBillCents(),
+            SyntheticArbs.realisticBillCents(),
+            SyntheticArbs.syntheticMerchant(),
+            SyntheticArbs.syntheticTxId(),
+            Arb.boolean(),
+        ) { ts, expAmt, transferAmt, merchant, txId, prependBom ->
+            val uidExp = UUID.nameUUIDFromBytes("exp-$ts-$expAmt".toByteArray()).toString()
+            val uidTransfer = UUID.nameUUIDFromBytes("tr-$ts-$transferAmt".toByteArray()).toString()
+
+            val accWechat = BackupAccount("acc_wx", "微信零钱", AccountType.ASSET, 100_000L, "wechat", "日常", true)
+            val accCard = BackupAccount("acc_card", "信用花销卡", AccountType.LIABILITY, 20_000L, "card", "账单", true)
+            val expEffect = BookkeepingMath.computeAccountEffect(TransactionKind.EXPENSE, expAmt, AccountType.ASSET)
+            val trEffect = BookkeepingMath.computeAccountEffect(TransactionKind.TRANSFER, transferAmt, AccountType.ASSET, AccountType.LIABILITY)
+
+            val snapshot = QingJianBackupSnapshot(
+                exportedAtMs = ts,
+                appVersion = "1.0.3",
+                ledgers = listOf(BackupLedger("default", "默认账本", isDefault = true)),
+                accounts = listOf(accWechat, accCard),
+                categories = listOf(
+                    BackupCategory("cat_food", "餐饮美食", Direction.EXPENSE, "food", isSystem = true, sortOrder = 1),
+                    BackupCategory("cat_salary", "工资收入", Direction.INCOME, "income", isSystem = true, sortOrder = 1),
+                ),
+                defaultAccountId = "acc_wx",
+                channelDefaults = mapOf("wechat" to "acc_wx", "meituan" to "acc_card"),
+                budgets = listOf(BackupBudget("b1", "default", "cat_food", 200_000L)),
+                recurringRules = listOf(
+                    BackupRecurringRule("r1", "default", TransactionKind.EXPENSE, 30_000L, "cat_food", "acc_wx", null, "房租", "", RecurrenceFrequency.MONTHLY, 1, 31, "2026-07-31", true),
+                ),
+                transactions = listOf(
+                    BackupTransaction(
+                        uid = uidExp,
+                        ledgerId = "default",
+                        kind = TransactionKind.EXPENSE,
+                        amountCents = expAmt,
+                        occurredAtMs = ts,
+                        recordedAtMs = ts,
+                        categoryId = "cat_food",
+                        categoryName = "餐饮美食",
+                        accountId = "acc_wx",
+                        accountEffectCents = expEffect.fromAccountDeltaCents,
+                        merchant = merchant,
+                        note = "明文JSON备份校验",
+                        source = Source.OCR,
+                        origin = "payment_auto:com.tencent.mm",
+                        transactionId = txId,
+                        timeExplicit = true,
+                    ),
+                    BackupTransaction(
+                        uid = uidTransfer,
+                        ledgerId = "default",
+                        kind = TransactionKind.TRANSFER,
+                        amountCents = transferAmt,
+                        occurredAtMs = ts,
+                        recordedAtMs = ts,
+                        categoryName = "转账",
+                        accountId = "acc_wx",
+                        toAccountId = "acc_card",
+                        accountEffectCents = trEffect.fromAccountDeltaCents,
+                        toAccountEffectCents = trEffect.toAccountDeltaCents,
+                        merchant = "账户转账",
+                    ),
+                ),
+                transactionIdentities = mapOf(
+                    uidExp to listOf(TransactionIdentity("wechat", txId)),
+                ),
+            )
+
+            val encoded = PlainBackupCodec.encode(snapshot)
+            // Config sections serialized strictly before transactions.
+            encoded.indexOf("\"ledgers\"") shouldBeLessThan encoded.indexOf("\"transactions\"")
+            encoded.indexOf("\"accounts\"") shouldBeLessThan encoded.indexOf("\"transactions\"")
+            encoded.indexOf("\"categories\"") shouldBeLessThan encoded.indexOf("\"transactions\"")
+
+            val payload = if (prependBom) CsvCodecSupport.UTF8_BOM + encoded else encoded
+            val decoded = PlainBackupCodec.decode(payload).shouldBeInstanceOf<DecodedBackup.QingJian>()
+            decoded.snapshot shouldBe snapshot
+
+            // decodeStream leaves caller InputStream open and returns identical snapshot.
+            val stream = CloseTrackingInputStream(payload.toByteArray(Charsets.UTF_8))
+            val streamDecoded = PlainBackupCodec.decodeStream(stream).shouldBeInstanceOf<DecodedBackup.QingJian>()
+            stream.closed.shouldBeFalse()
+            streamDecoded.snapshot shouldBe snapshot
+        }
+    }
+
+    @Test
+    fun `BUG-DOM-09 earlier QingJian v1 backups carrying removed fields still decode cleanly`() {
+        val compatJson = buildJsonObject {
+            put("format", PlainBackupCodec.QINGJIAN_FORMAT)
+            put("schemaVersion", 1)
+            put("exportedAtMs", 1_750_000_000_000L)
+            put("appVersion", "1.0.2")
+            put("templates", JsonArray(emptyList()))
+            put("platformSwitches", buildJsonObject { put("wechat", true) })
+        }
+        val decoded = PlainBackupCodec.decode(compatJson.toString()).shouldBeInstanceOf<DecodedBackup.QingJian>()
+        decoded.snapshot.appVersion shouldBe "1.0.2"
+    }
+
+    @Test
+    fun `BUG-001a legacy v1_0 and v1_1_0 JSON without newly added fields decodes with safe backward-compatible defaults`() {
+        val legacyJson = """
+            {
+              "format": "qingjian-ledger",
+              "schemaVersion": 1,
+              "exportedAtMs": 1750000000000,
+              "appVersion": "1.1.0",
+              "ledgers": [{"id": "l1", "name": "日常账本", "isDefault": true}],
+              "accounts": [{"id": "a1", "name": "微信零钱", "type": "ASSET", "balanceCents": 50000}],
+              "categories": [{"id": "c1", "name": "餐饮美食", "direction": "EXPENSE"}],
+              "budgets": [{"id": "b1", "ledgerId": "l1", "categoryId": "c1", "limitCents": 100000}],
+              "recurringRules": [{
+                "id": "r1", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": 20000,
+                "categoryId": "c1", "accountId": "a1", "merchant": "房租",
+                "frequency": "MONTHLY", "interval": 1, "anchorDay": 15, "nextDueDateIso": "2026-08-15"
+              }],
+              "transactions": [{
+                "uid": "legacy-tx-1", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": 1200,
+                "occurredAtMs": 1750000000000, "recordedAtMs": 1750000000000,
+                "categoryId": "c1", "accountId": "a1", "accountEffectCents": -1200
+              }]
+            }
+        """.trimIndent()
+        val decoded = PlainBackupCodec.decode(legacyJson).shouldBeInstanceOf<DecodedBackup.QingJian>().snapshot
+        decoded.accounts.single().isArchived shouldBe false
+        decoded.accounts.single().creditLimitCents shouldBe null
+        decoded.accounts.single().billDay shouldBe null
+        decoded.accounts.single().repayDay shouldBe null
+        decoded.categories.single().isArchived shouldBe false
+        decoded.categories.single().parentId shouldBe null
+        decoded.budgets.single().yearMonth shouldBe 0
+        decoded.budgets.single().alertThresholdPct shouldBe 80
+        decoded.recurringRules.single().autoPost shouldBe true
+        decoded.recurringRules.single().timeOfDayMinutes shouldBe 540
+        decoded.recurringRules.single().endEpochDay shouldBe null
+        decoded.transactions.single().reviewState shouldBe "POSTED"
+        decoded.transactions.single().externalRefundId shouldBe null
+        decoded.transactions.single().recurringRuleUid shouldBe null
+    }
+
+    @Test
+    fun `BUG-DOM-09 invalid format version dangling references or malformed JSON are always rejected`() = runBugProperty(
+        bugId = "BUG-DOM-09",
+        testName = "invalid_backup_snapshots_rejected",
+    ) { config ->
+        val badVersions = Arb.of(0, -1, 2, 99, 999)
+        checkAll(config, badVersions) { ver ->
+            val badSnapshot = QingJianBackupSnapshot(schemaVersion = ver, exportedAtMs = 1_700_000_000_000L)
+            shouldThrow<IllegalArgumentException> { PlainBackupCodec.encode(badSnapshot) }
+        }
+
+        // Dangling defaultAccountId rejected.
+        shouldThrow<IllegalArgumentException> {
+            PlainBackupCodec.validateSnapshot(
+                QingJianBackupSnapshot(
+                    exportedAtMs = 1_700_000_000_000L,
+                    accounts = listOf(BackupAccount("a1", "现金", AccountType.ASSET, 0L)),
+                    defaultAccountId = "missing_acc",
+                ),
+            )
+        }
+
+        // Unsupported format & tampered/truncated JSON rejected cleanly.
+        val malformedJson = Arb.of(
+            "",
+            "   ",
+            "[]",
+            "{}",
+            "{\"format\":\"unknown-format\",\"schemaVersion\":1}",
+            "{\"format\":\"simple-ledger\",\"version\":8,\"records\":[]}",
+            "{\"format\":\"qingjian-ledger\",\"schemaVersion\":1", // truncated
+        )
+        checkAll(config, malformedJson) { raw ->
+            shouldThrow<IllegalArgumentException> { PlainBackupCodec.decode(raw) }
+        }
+
+        checkAll(config, Arb.string(0..40)) { fuzz ->
+            if (!fuzz.trimStart().startsWith("{")) {
+                shouldThrow<IllegalArgumentException> { PlainBackupCodec.decode(fuzz) }
+            }
+        }
+    }
+
+    @Test
+    fun `BUG-001b validateSnapshot rejects duplicate normalized account names, self-transfer, invalid refund parent, bad dates, and huge intervals`() = runBugProperty(
+        bugId = "BUG-001b",
+        testName = "pre_transaction_snapshot_validation_rejects_malformed_constraints",
+        iterations = 40,
+    ) { config ->
+        val badDates = Arb.of("", "2026-02-30", "2026/07/01", "not-a-date", "1800-01-01", "2200-01-01")
+        val badIntervals = Arb.of(0, -1, PlainBackupCodec.MAX_RECURRING_INTERVAL + 1, 9_999, Int.MAX_VALUE)
+        checkAll(config, badDates, badIntervals) { badDate, badInterval ->
+            val baseLedgers = listOf(BackupLedger("l1", "日常", isDefault = true))
+            val baseAccounts = listOf(
+                BackupAccount("a1", "Wallet A", AccountType.ASSET, 0L),
+                BackupAccount("a2", "Wallet B", AccountType.ASSET, 0L),
+            )
+
+            // 1. Duplicate normalized account name (case & whitespace insensitive)
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    QingJianBackupSnapshot(
+                        exportedAtMs = 1_750_000_000_000L,
+                        ledgers = baseLedgers,
+                        accounts = listOf(
+                            BackupAccount("a1", "  MyCard ", AccountType.ASSET, 0L),
+                            BackupAccount("a2", "mycard", AccountType.LIABILITY, 0L),
+                        ),
+                    ),
+                )
+            }
+
+            // 2. TRANSFER with identical from/to account or missing toAccountId
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    QingJianBackupSnapshot(
+                        exportedAtMs = 1_750_000_000_000L,
+                        ledgers = baseLedgers,
+                        accounts = baseAccounts,
+                        transactions = listOf(
+                            BackupTransaction("tr1", "l1", TransactionKind.TRANSFER, 100L, 1_750_000_000_000L, 1_750_000_000_000L, accountId = "a1", toAccountId = "a1"),
+                        ),
+                    ),
+                )
+            }
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    QingJianBackupSnapshot(
+                        exportedAtMs = 1_750_000_000_000L,
+                        ledgers = baseLedgers,
+                        accounts = baseAccounts,
+                        transactions = listOf(
+                            BackupTransaction("tr2", "l1", TransactionKind.TRANSFER, 100L, 1_750_000_000_000L, 1_750_000_000_000L, accountId = "a1", toAccountId = null),
+                        ),
+                    ),
+                )
+            }
+
+            // 3. REFUND referencing missing / non-EXPENSE / self parent UID
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    QingJianBackupSnapshot(
+                        exportedAtMs = 1_750_000_000_000L,
+                        ledgers = baseLedgers,
+                        accounts = baseAccounts,
+                        transactions = listOf(
+                            BackupTransaction("inc1", "l1", TransactionKind.INCOME, 500L, 1_750_000_000_000L, 1_750_000_000_000L, accountId = "a1"),
+                            BackupTransaction("ref1", "l1", TransactionKind.REFUND, 100L, 1_750_000_000_000L, 1_750_000_000_000L, accountId = "a1", refundOfUid = "inc1"),
+                        ),
+                    ),
+                )
+            }
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    QingJianBackupSnapshot(
+                        exportedAtMs = 1_750_000_000_000L,
+                        ledgers = baseLedgers,
+                        accounts = baseAccounts,
+                        transactions = listOf(
+                            BackupTransaction("ref_self", "l1", TransactionKind.REFUND, 100L, 1_750_000_000_000L, 1_750_000_000_000L, accountId = "a1", refundOfUid = "ref_self"),
+                        ),
+                    ),
+                )
+            }
+
+            // 4. Invalid nextDueDateIso
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    QingJianBackupSnapshot(
+                        exportedAtMs = 1_750_000_000_000L,
+                        ledgers = baseLedgers,
+                        accounts = baseAccounts,
+                        recurringRules = listOf(
+                            BackupRecurringRule("r1", "l1", TransactionKind.EXPENSE, 100L, null, "a1", null, "测试", "", RecurrenceFrequency.MONTHLY, 1, 15, badDate, true),
+                        ),
+                    ),
+                )
+            }
+
+            // 5. Interval out of [1..MAX_RECURRING_INTERVAL]
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    QingJianBackupSnapshot(
+                        exportedAtMs = 1_750_000_000_000L,
+                        ledgers = baseLedgers,
+                        accounts = baseAccounts,
+                        recurringRules = listOf(
+                            BackupRecurringRule("r2", "l1", TransactionKind.EXPENSE, 100L, null, "a1", null, "测试", "", RecurrenceFrequency.DAILY, badInterval, 15, "2026-08-15", true),
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `BUG-034a decodeStream handles large 10MB+ JSON payload losslessly with BOM and without closing caller stream`() {
+        val txCount = 34_000
+        val stream = StreamingLargeBackupInputStream(txCount = txCount, prependBom = true)
+        val decoded = PlainBackupCodec.decodeStream(stream).shouldBeInstanceOf<DecodedBackup.QingJian>()
+
+        stream.closed.shouldBeFalse()
+        stream.totalBytesEmitted shouldBeGreaterThan (10L * 1024L * 1024L)
+        stream.totalBytesEmitted shouldBeLessThanOrEqual PlainBackupCodec.MAX_BYTES.toLong()
+
+        val snap = decoded.snapshot
+        snap.transactions.size shouldBe txCount
+        snap.accounts.first { it.id == "a2" }.isArchived shouldBe true
+        snap.transactions.first().uid shouldBe "tx-stream-0"
+        snap.transactions.first().reviewState shouldBe "REVIEW"
+        snap.transactions.first().accountEffectCents shouldBe 0L
+        snap.transactions[1].reviewState shouldBe "POSTED"
+        snap.transactions[1].accountEffectCents shouldBe -101L
+        snap.transactions.last().uid shouldBe "tx-stream-${txCount - 1}"
+    }
+
+    @Test
+    fun `BUG-034a decodeStream rejects truncated JSON, non-object roots, missing format, and trailing garbage without closing stream`() =
+        runBugProperty(
+            bugId = "BUG-034a",
+            testName = "streaming_decode_rejects_truncated_and_malformed_json",
+            iterations = 50,
+        ) { config ->
+            val validPayload = PlainBackupCodec.encode(
+                QingJianBackupSnapshot(
+                    exportedAtMs = 1_750_000_000_000L,
+                    ledgers = listOf(BackupLedger("l1", "日常账本", isDefault = true)),
+                    accounts = listOf(BackupAccount("a1", "现金", AccountType.ASSET, 5000L)),
+                    transactions = listOf(
+                        BackupTransaction("tx1", "l1", TransactionKind.EXPENSE, 1200L, 1_750_000_000_000L, 1_750_000_000_000L, accountId = "a1", accountEffectCents = -1200L),
+                    ),
+                ),
+            ).toByteArray(Charsets.UTF_8)
+
+            // Random truncation cut points (0 until size) must all fail cleanly with IllegalArgumentException.
+            // Pin cut=566/567 (EOF directly at boolean value start, hitting kotlinx.serialization ReaderJsonLexer OOB).
+            val edgeCuts = listOf(0, 1, 566, 567, validPayload.size - 1).filter { it in 0 until validPayload.size }
+            checkAll(config, Arb.int(0 until validPayload.size).withEdgecases(edgeCuts), Arb.boolean()) { cut, addBom ->
+                val raw = if (addBom) CsvCodecSupport.UTF8_BOM.toByteArray(Charsets.UTF_8) + validPayload.copyOf(cut) else validPayload.copyOf(cut)
+                val stream = CloseTrackingInputStream(raw)
+                shouldThrow<IllegalArgumentException> { PlainBackupCodec.decodeStream(stream) }
+                stream.closed.shouldBeFalse()
+            }
+
+            // Malformed roots, missing format key, unsupported format, truncated boolean, and trailing junk.
+            val badCases = listOf(
+                "",
+                "   \r\n\t ",
+                CsvCodecSupport.UTF8_BOM,
+                CsvCodecSupport.UTF8_BOM + "   ",
+                "[]",
+                "\"hello\"",
+                "123",
+                "null",
+                "{}",
+                """{"schemaVersion":1,"exportedAtMs":1750000000000}""",
+                """{"format":null,"schemaVersion":1,"exportedAtMs":1750000000000}""",
+                """{"format":"other-app","schemaVersion":1,"exportedAtMs":1750000000000}""",
+                """{"format":"qingjian-ledger","schemaVersion":1}""",
+                String(validPayload.copyOf(566.coerceAtMost(validPayload.size)), Charsets.UTF_8),
+                String(validPayload, Charsets.UTF_8) + " trailing_garbage",
+            )
+            for (bad in badCases) {
+                val stream = CloseTrackingInputStream(bad.toByteArray(Charsets.UTF_8))
+                shouldThrow<IllegalArgumentException> { PlainBackupCodec.decodeStream(stream) }
+                stream.closed.shouldBeFalse()
+                shouldThrow<IllegalArgumentException> { PlainBackupCodec.decode(bad) }
+            }
+        }
+
+    @Test
+    fun `BUG-034a decodeStream and decode strictly reject payloads over 32MB immediately without reading past cap`() {
+        // 1. Huge transactions stream (~45 MB) must abort immediately upon crossing 32 MB.
+        val overLimitTxStream = StreamingLargeBackupInputStream(txCount = 120_000, prependBom = true)
+        val err1 = shouldThrow<IllegalArgumentException> { PlainBackupCodec.decodeStream(overLimitTxStream) }
+        err1.message.orEmpty() shouldContain "32 MB"
+        overLimitTxStream.closed.shouldBeFalse()
+        overLimitTxStream.totalBytesEmitted shouldBeGreaterThan PlainBackupCodec.MAX_BYTES.toLong()
+        overLimitTxStream.totalBytesEmitted shouldBeLessThanOrEqual (PlainBackupCodec.MAX_BYTES.toLong() + 16_384L)
+
+        // 2. Small valid JSON padded with >32 MB trailing whitespace must also fail immediately at 32 MB.
+        val paddedStream = StreamingLargeBackupInputStream(
+            txCount = 1,
+            trailingSpacesAfterClose = PlainBackupCodec.MAX_BYTES.toLong() + 1024L * 1024L,
+        )
+        val err2 = shouldThrow<IllegalArgumentException> { PlainBackupCodec.decodeStream(paddedStream) }
+        err2.message.orEmpty() shouldContain "32 MB"
+        paddedStream.closed.shouldBeFalse()
+        paddedStream.totalBytesEmitted shouldBeLessThanOrEqual (PlainBackupCodec.MAX_BYTES.toLong() + 16_384L)
+
+        // 3. Zero-allocation UTF-8 length check must match ByteArray UTF-8 size across ASCII, CJK, and emoji surrogates.
+        val mixed = "aé青😀" // 1 + 2 + 3 + 4 = 10 UTF-8 bytes
+        PlainBackupCodec.utf8ByteLengthWithin(mixed, 10).shouldBeTrue()
+        PlainBackupCodec.utf8ByteLengthWithin(mixed, 9).shouldBeFalse()
+
+        // Multibyte string whose Char length (< 12M) is under 32 MiB chars but UTF-8 byte length (> 32 MiB) exceeds MAX_BYTES.
+        val cjkOverLimit = "青".repeat(11_200_000) // 11.2M chars = 33,600,000 UTF-8 bytes > 33,554,432 (32 MiB)
+        PlainBackupCodec.utf8ByteLengthWithin(cjkOverLimit, PlainBackupCodec.MAX_BYTES).shouldBeFalse()
+        val err3 = shouldThrow<IllegalArgumentException> { PlainBackupCodec.decode("{\"a\":\"$cjkOverLimit\"}") }
+        err3.message.orEmpty() shouldContain "32 MB"
+    }
+}

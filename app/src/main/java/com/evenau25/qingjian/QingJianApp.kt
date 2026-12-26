@@ -1,0 +1,473 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian
+
+import android.app.Application
+import android.content.Intent
+import com.evenau25.qingjian.alarm.AlarmScheduler
+import com.evenau25.qingjian.alarm.AlarmServiceHost
+import com.evenau25.qingjian.capture.AlarmRescheduleCallback
+import com.evenau25.qingjian.capture.CaptureDiagnosticSink
+import com.evenau25.qingjian.capture.CaptureRuntimeHost
+import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
+import com.evenau25.qingjian.capture.PaymentRecognitionQueue
+import com.evenau25.qingjian.capture.RecognitionLiveUpdate
+import com.evenau25.qingjian.data.AndroidClockPort
+import com.evenau25.qingjian.data.DataOpenResult
+import com.evenau25.qingjian.data.QingJianDataLayer
+import com.evenau25.qingjian.data.prefs.AppPreferencesRepository
+import com.evenau25.qingjian.data.prefs.FeedbackStyle
+import com.evenau25.qingjian.diag.CrashBlackboxHandler
+import com.evenau25.qingjian.diag.CrashLogStore
+import com.evenau25.qingjian.diag.ManualDebugRecorder
+import com.evenau25.qingjian.diag.ManualDebugSessionBundle
+import com.evenau25.qingjian.diag.ManualDebugSessionController
+import com.evenau25.qingjian.domain.model.DiagnosticEvent
+import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
+import com.evenau25.qingjian.domain.port.CaptureLedgerPort
+import com.evenau25.qingjian.domain.port.CaptureUserOverrides
+import com.evenau25.qingjian.domain.port.ClockPort
+import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
+import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
+import com.evenau25.qingjian.domain.usecase.RunRecurringUseCase
+import com.evenau25.qingjian.ocr.LocalInferenceGate
+import com.evenau25.qingjian.ocr.LocalOcrResultCache
+import com.evenau25.qingjian.ocr.OcrClient
+import com.evenau25.qingjian.root.RootCaptureService
+import com.evenau25.qingjian.root.RootHealthWatchdog
+import com.evenau25.qingjian.root.RootPrivilegeManager
+import com.evenau25.qingjian.ui.overlay.DebugFloatingPillController
+import com.evenau25.qingjian.ui.overlay.OverlayFeedbackController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Application-wide dependency container implementing [CaptureRuntimeHost] and [AlarmServiceHost].
+ * Installs [CrashBlackboxHandler] first, initializes safe host defaults synchronously on the main
+ * thread, and opens Room asynchronously on `Dispatchers.IO` via [QingJianDataLayer.openGuarded]
+ * so cold pre-upgrade snapshots never block app startup or risk ANR.
+ */
+class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
+
+    override val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    override val clock: ClockPort = AndroidClockPort
+    internal val relockTracker: BackgroundRelockTracker = BackgroundRelockTracker()
+
+    lateinit var crashLogStore: CrashLogStore
+        private set
+
+    lateinit var preferencesRepository: AppPreferencesRepository
+        private set
+
+    override lateinit var alarmScheduler: AlarmScheduler
+        private set
+
+    private val _rootHealthy = MutableStateFlow<Boolean?>(null)
+    val rootHealthy: StateFlow<Boolean?> = _rootHealthy.asStateFlow()
+
+    private val _captureRevision = MutableStateFlow(0L)
+    val captureRevision: StateFlow<Long> = _captureRevision.asStateFlow()
+
+    @Volatile
+    private var readyData: QingJianDataLayer? = null
+
+    @Volatile
+    private var activeCaptureLedger: CaptureLedgerPort = DisabledCaptureLedgerPort
+
+    @Volatile
+    private var activeRecognitionTasks: RecognitionTaskPort = DisabledRecognitionTaskPort
+
+    @Volatile
+    private var activeAlarmRescheduler: AlarmRescheduleCallback = AlarmRescheduleCallback {}
+
+    @Volatile
+    private var activeDiagnostics: CaptureDiagnosticSink = CaptureDiagnosticSink.NoOp
+
+    @Volatile
+    private var activeTaskRecovery: Deferred<Unit> = CompletableDeferred(Unit)
+
+    private val dbOpenCoordinator = AsyncDatabaseOpenCoordinator.forDataOpen(
+        openAction = {
+            withContext(Dispatchers.IO) {
+                QingJianDataLayer.openGuarded(this@QingJianApp, preferencesRepository)
+            }
+        },
+        onReady = ::bindReadyDataLayer,
+    )
+
+    val dataOpenResult: StateFlow<DataOpenResult> = dbOpenCoordinator.state
+
+    val dataLayer: QingJianDataLayer?
+        get() = readyData
+
+    override val isDatabaseAvailable: Boolean
+        get() = readyData != null
+
+    override val runRecurringUseCase: RunRecurringUseCase?
+        get() = readyData?.runRecurringUseCase
+
+    override val recurringRepository: RecurringRepositoryPort?
+        get() = readyData?.recurringRepository
+
+    override val captureLedger: CaptureLedgerPort = LiveCaptureLedgerPort { activeCaptureLedger }
+
+    override val recognitionTasks: RecognitionTaskPort = LiveRecognitionTaskPort { activeRecognitionTasks }
+
+    lateinit var overlayController: OverlayFeedbackController
+        private set
+
+    override val captureFeedback: CaptureFeedbackPort
+        get() = overlayController
+
+    override lateinit var ocrClient: OcrClient
+        private set
+
+    override lateinit var liveUpdate: RecognitionLiveUpdate
+        private set
+
+    override lateinit var rootHealthWatchdog: RootHealthWatchdog
+        private set
+
+    override lateinit var captureQueue: PaymentRecognitionQueue
+        private set
+
+    override val alarmRescheduler: AlarmRescheduleCallback = AlarmRescheduleCallback {
+        activeAlarmRescheduler.rescheduleAll()
+    }
+
+    override val diagnostics: CaptureDiagnosticSink = CaptureDiagnosticSink { category, stage, outcome, detailJson ->
+        activeDiagnostics.recordEvent(category, stage, outcome, detailJson)
+    }
+
+    override val taskRecovery: Deferred<Unit>
+        get() = activeTaskRecovery
+
+    override val manualDebugRecorder: ManualDebugRecorder = ManualDebugRecorder(
+        onSessionStopped = {
+            if (::debugSessionController.isInitialized) debugSessionController.onSessionStopped()
+        },
+    )
+
+    private lateinit var debugSessionController: ManualDebugSessionController
+
+    lateinit var debugFloatingPill: DebugFloatingPillController
+        private set
+
+    override val notificationSmallIconRes: Int
+        get() = R.drawable.ic_stat_qingjian
+
+    private val globalAutoGen = AtomicLong(0L)
+    private val pkgAutoGen = ConcurrentHashMap<String, AtomicLong>()
+    private val prefillSeq = AtomicLong(0L)
+    private val pendingPrefill = AtomicReference<Pair<Long, CaptureAddPrefill>?>(null)
+
+    override fun onCreate() {
+        super.onCreate()
+        crashLogStore = CrashBlackboxHandler.install(this)
+        preferencesRepository = AppPreferencesRepository.create(this, applicationScope)
+        debugSessionController = ManualDebugSessionController(
+            recorder = manualDebugRecorder,
+            scope = applicationScope,
+            awaitPrefsLoaded = preferencesRepository::awaitLoaded,
+            readIncludeText = { preferencesRepository.current.debugIncludeSanitizedText },
+            writeIncludeText = preferencesRepository::setDebugIncludeSanitizedText,
+        )
+        debugSessionController.scheduleResetIfIdle()
+        alarmScheduler = AlarmScheduler(this)
+        liveUpdate = RecognitionLiveUpdate(this, privacyMaskProvider = { preferencesRepository.current.privacyMaskEnabled })
+        ocrClient = OcrClient(this)
+        rootHealthWatchdog = RootHealthWatchdog(this)
+        debugFloatingPill = DebugFloatingPillController(
+            context = this,
+            scope = applicationScope,
+            recorder = manualDebugRecorder,
+            onStopRequested = {
+                stopManualDebugSession()
+                runCatching { startActivity(createRootCenterIntent()) }
+            },
+        )
+        overlayController = buildOverlayController()
+        captureQueue = PaymentRecognitionQueue(this) { isDatabaseAvailable && RootPrivilegeManager.isRootEverAuthorized(this) }
+        activeTaskRecovery = CompletableDeferred()
+
+        openDatabaseAsync(forceRetry = false)
+
+        applicationScope.launch {
+            preferencesRepository.state.collect { refreshRootHealth() }
+        }
+    }
+
+    /** Launches or retries guarded database open off the main thread without blocking UI startup. */
+    fun openDatabaseAsync(forceRetry: Boolean = false) {
+        applicationScope.launch(Dispatchers.IO) {
+            val outcome = dbOpenCoordinator.openOrRetry(forceRetry = forceRetry)
+            if (outcome !is DataOpenResult.Ready) {
+                (activeTaskRecovery as? CompletableDeferred<Unit>)?.complete(Unit)
+            }
+        }
+    }
+
+    /** User-triggered retry after a pre-upgrade cold backup failure (e.g. after freeing storage). */
+    fun retryOpenDatabase() = openDatabaseAsync(forceRetry = true)
+
+    suspend fun awaitDatabaseOpen(): DataOpenResult = dbOpenCoordinator.awaitSettled()
+
+    override suspend fun awaitDatabaseReady(): Boolean {
+        awaitDatabaseOpen()
+        return isDatabaseAvailable
+    }
+
+    private fun bindReadyDataLayer(opened: DataOpenResult.Ready) {
+        val data = opened.data
+        readyData = data
+        alarmScheduler = data.alarmScheduler
+        activeCaptureLedger = LedgerOverrideCapturePort(data.capturePipelineUseCase) {
+            val targetId = preferencesRepository.current.autoCaptureLedgerId
+            if (targetId > 0L && data.ledgerRepository.getById(targetId) != null) targetId else null
+        }
+        activeRecognitionTasks = data.recognitionTaskPort
+        activeDiagnostics = CaptureDiagnosticSink { category, stage, outcome, detailJson ->
+            applicationScope.launch(Dispatchers.IO) {
+                try {
+                    data.diagnosticRepository.append(
+                        DiagnosticEvent(
+                            atMs = clock.nowMillis(),
+                            channel = category,
+                            stage = stage,
+                            outcome = outcome,
+                            detailsJson = detailJson,
+                        ),
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    Unit
+                }
+            }
+        }
+        activeAlarmRescheduler = AlarmRescheduleCallback { data.rescheduleAllAlarms() }
+        val pendingSignal = activeTaskRecovery as? CompletableDeferred<Unit>
+        val recoveryJob = applicationScope.async(Dispatchers.IO) {
+            try {
+                try {
+                    preferencesRepository.awaitLoaded()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    Unit
+                }
+                try {
+                    data.runStartupHousekeeping()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    Unit
+                }
+                refreshRootHealth()
+            } finally {
+                pendingSignal?.complete(Unit)
+            }
+            Unit
+        }
+        activeTaskRecovery = recoveryJob
+        applicationScope.launch(Dispatchers.IO) {
+            try {
+                captureQueue.resume(awaitRecovery = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                Unit
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (LocalInferenceGate.shared.onTrimMemory(level)) {
+            LocalOcrResultCache.clear()
+        }
+    }
+
+    override fun settingsSnapshot(): CaptureSettingsSnapshot {
+        if (!isDatabaseAvailable) return CaptureSettingsSnapshot()
+        val prefs = preferencesRepository.current
+        return CaptureSettingsSnapshot(
+            autoBookkeepingEnabled = prefs.autoBookkeepingEnabled,
+            enabledPaymentApps = prefs.enabledPaymentApps,
+            bankNotifyEnabled = prefs.bankNotifyEnabled,
+            enabledBankNotifyIds = prefs.enabledBankNotifyIds,
+            bootAutoRestoreEnabled = prefs.bootAutoRestoreEnabled,
+            overlayEnabled = prefs.feedbackStyle != FeedbackStyle.LIVE_ONLY,
+            overlayCountdownSec = prefs.overlayCountdownSec,
+            liveUpdateEnabled = prefs.feedbackStyle != FeedbackStyle.OVERLAY_ONLY,
+        )
+    }
+
+    override fun setBootAutoRestoreEnabled(enabled: Boolean) {
+        preferencesRepository.setBootAutoRestoreEnabledAsync(enabled)
+    }
+
+    override fun purgeUnusedTaskImages(keepTaskIds: Set<Long>) {
+        readyData?.taskImageStorage?.purgeExcept(keepTaskIds)
+    }
+
+    override suspend fun awaitPreferencesLoaded() {
+        preferencesRepository.awaitLoaded()
+    }
+
+    override fun arePreferencesLoaded(): Boolean = preferencesRepository.isLoaded.value
+
+    override fun setDebugPillTemporarilyHidden(hidden: Boolean) {
+        if (::debugFloatingPill.isInitialized) {
+            debugFloatingPill.setTemporarilyHidden(hidden)
+        }
+    }
+
+    fun setDebugIncludeSanitizedText(enabled: Boolean) {
+        if (::debugSessionController.isInitialized) {
+            debugSessionController.setIncludeSanitizedText(enabled)
+        }
+    }
+
+    fun startManualDebugSession(): Boolean {
+        val prefs = preferencesRepository.current
+        val state = manualDebugRecorder.start(includeSanitizedText = prefs.debugIncludeSanitizedText)
+        if (::debugSessionController.isInitialized) debugSessionController.onSessionStarted(state)
+        return if (prefs.debugShowFloatingPill && ::debugFloatingPill.isInitialized) {
+            debugFloatingPill.showIfAllowed()
+        } else {
+            false
+        }
+    }
+
+    fun stopManualDebugSession(reason: String = "manual_stop"): ManualDebugSessionBundle? {
+        if (::debugFloatingPill.isInitialized) debugFloatingPill.hide()
+        return manualDebugRecorder.stop(reason = reason)
+    }
+
+    override fun autoGeneration(packageName: String): Long =
+        globalAutoGen.get() + (pkgAutoGen[packageName]?.get() ?: 0L)
+
+    override fun onCaptureStateChanged() {
+        _captureRevision.value = _captureRevision.value + 1L
+        refreshRootHealth()
+    }
+
+    override fun createMainActivityIntent(): Intent =
+        CaptureRuntimeHost.defaultMainActivityIntent(this)
+
+    override fun createEditTransactionIntent(transactionId: Long): Intent =
+        CaptureRuntimeHost.defaultEditTransactionIntent(this, transactionId)
+
+    override fun createRootCenterIntent(): Intent =
+        CaptureRuntimeHost.defaultRootCenterIntent(this)
+
+    fun bumpAutoGeneration(packageName: String? = null) {
+        if (packageName == null) {
+            globalAutoGen.incrementAndGet()
+        } else {
+            pkgAutoGen.computeIfAbsent(packageName) { AtomicLong(0L) }.incrementAndGet()
+        }
+    }
+
+    fun setAutoBookkeepingEnabled(enabled: Boolean) {
+        applicationScope.launch(Dispatchers.IO) {
+            if (!enabled) {
+                bumpAutoGeneration()
+                captureQueue.cancelAutomatic()
+            }
+            preferencesRepository.setAutoBookkeepingEnabled(enabled)
+            if (enabled) syncRootService() else stopOrSyncRootService()
+        }
+    }
+
+    fun syncRootService(): Boolean {
+        if (!isDatabaseAvailable) return false
+        val started = RootCaptureService.sync(this)
+        if (settingsSnapshot().anyCaptureEnabled) {
+            alarmScheduler.scheduleRootGuardPiggybackCheck()
+        } else {
+            alarmScheduler.cancelRootGuardPiggybackCheck()
+        }
+        refreshRootHealth()
+        return started
+    }
+
+    fun stopOrSyncRootService() {
+        if (!isDatabaseAvailable) return
+        if (settingsSnapshot().anyCaptureEnabled) {
+            RootCaptureService.sync(this)
+            alarmScheduler.scheduleRootGuardPiggybackCheck()
+        } else {
+            RootCaptureService.stop(this)
+            alarmScheduler.cancelRootGuardPiggybackCheck()
+        }
+        refreshRootHealth()
+    }
+
+    fun refreshRootHealth() {
+        if (!isDatabaseAvailable) {
+            _rootHealthy.value = null
+            return
+        }
+        val settings = settingsSnapshot()
+        if (!settings.anyCaptureEnabled) {
+            _rootHealthy.value = null
+            return
+        }
+        _rootHealthy.value = RootPrivilegeManager.isRootEverAuthorized(this) &&
+            RootCaptureService.running &&
+            RootCaptureService.isStreamConnected()
+    }
+
+    fun consumeCapturePrefill(token: Long): CaptureAddPrefill? {
+        val current = pendingPrefill.get() ?: return null
+        if (current.first != token) return null
+        return if (pendingPrefill.compareAndSet(current, null)) current.second else null
+    }
+
+    private fun openFullEditFromOverlay(candidate: PendingCaptureCandidate, overrides: CaptureUserOverrides?) {
+        val prefill = buildCaptureAddPrefill(candidate, overrides)
+        val token = prefillSeq.incrementAndGet()
+        pendingPrefill.set(token to prefill)
+        val intent = createMainActivityIntent()
+            .putExtra(CaptureRuntimeHost.EXTRA_OPEN_ADD, true)
+            .putExtra(EXTRA_PREFILL_TOKEN, token)
+        runCatching { startActivity(intent) }
+    }
+
+    private fun buildOverlayController(): OverlayFeedbackController =
+        OverlayFeedbackController(
+            context = this,
+            scope = applicationScope,
+            liveUpdate = liveUpdate,
+            themeModeProvider = { preferencesRepository.current.themeMode },
+            feedbackStyleProvider = { preferencesRepository.current.feedbackStyle },
+            privacyMaskProvider = { preferencesRepository.current.privacyMaskEnabled },
+            categoriesProvider = { readyData?.categoryRepository?.getAll(includeArchived = false).orEmpty() },
+            accountsProvider = { readyData?.accountRepository?.getAll(includeArchived = false).orEmpty() },
+            onOpenFullEdit = ::openFullEditFromOverlay,
+        )
+
+    companion object {
+        const val EXTRA_PREFILL_TOKEN = "com.evenau25.qingjian.extra.PREFILL_TOKEN"
+    }
+}

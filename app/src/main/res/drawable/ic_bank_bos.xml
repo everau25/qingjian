@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Bank of Shanghai (#004B97 blue and #F5A623 gold interlocking magnolia coin ring) -->
+    <path
+        android:fillColor="#004B97"
+        android:pathData="M 4.28 18.03 A 9.8 9.8 0 0 1 18.03 4.28 L 15.94 6.96 A 6.4 6.4 0 0 0 6.96 15.94 Z M 16.1 8.8 A 5.2 5.2 0 0 1 8.8 16.1 L 10.34 14.13 A 2.7 2.7 0 0 0 14.13 10.34 Z" />
+    <path
+        android:fillColor="#F5A623"
+        android:pathData="M 19.72 5.97 A 9.8 9.8 0 0 1 5.97 19.72 L 8.06 17.04 A 6.4 6.4 0 0 0 17.04 8.06 Z M 7.9 15.2 A 5.2 5.2 0 0 1 15.2 7.9 L 13.66 9.87 A 2.7 2.7 0 0 0 9.87 13.66 Z" />
+</vector>

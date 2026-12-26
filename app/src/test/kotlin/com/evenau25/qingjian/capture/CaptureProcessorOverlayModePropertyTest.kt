@@ -1,0 +1,415 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.capture
+
+import com.evenau25.qingjian.core.Capture
+import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.ParsedBill
+import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.core.bank.BankCardKind
+import com.evenau25.qingjian.core.bank.ParsedBankNotification
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.data.prefs.AppPreferences
+import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
+import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
+import com.evenau25.qingjian.domain.port.CaptureIngestResult
+import com.evenau25.qingjian.domain.port.CaptureLedgerPort
+import com.evenau25.qingjian.domain.port.CapturePrepOutcome
+import com.evenau25.qingjian.domain.port.CaptureUserOverrides
+import com.evenau25.qingjian.domain.port.CapturedTxSummary
+import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
+import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
+import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.ocr.LocalOcrResultCache
+import com.evenau25.qingjian.ocr.OcrClient
+import com.evenau25.qingjian.ocr.RecognitionBackend
+import com.evenau25.qingjian.ocr.RecognitionResult
+import com.evenau25.qingjian.pbt.runBugProperty
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.shouldBe
+import io.kotest.matchers.types.shouldBeInstanceOf
+import io.kotest.property.Arb
+import io.kotest.property.arbitrary.boolean
+import io.kotest.property.arbitrary.int
+import io.kotest.property.arbitrary.withEdgecases
+import io.kotest.property.checkAll
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withTimeout
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Property-based tests for [CaptureProcessor] overlay dispatch policy covering `BUG-013`:
+ * - Manual mode (`overlayEnabled = true && overlayCountdownSec = 0`) MUST route to
+ *   [CaptureFeedbackPort.showPendingOverlay] with `countdownSec == 0` instead of committing directly.
+ * - Both OCR (`processPrepared`) and bank notification (`processBankNotification`) paths honor this.
+ * - Only explicit user confirmation commits in manual mode; dismiss leaves DB untouched.
+ */
+class CaptureProcessorOverlayModePropertyTest {
+
+    private class RecordingOverlayFeedback : CaptureFeedbackPort {
+        data class OverlayCall(
+            val taskId: Long,
+            val candidate: PendingCaptureCandidate,
+            val countdownSec: Int,
+            val onCommit: (CaptureUserOverrides?) -> Unit,
+            val onDismiss: () -> Unit,
+            val onHandoffToFullEdit: () -> Unit,
+        )
+
+        val overlayCalls = CopyOnWriteArrayList<OverlayCall>()
+        val savedFeedbacks = CopyOnWriteArrayList<CaptureIngestResult.Saved>()
+        val terminalNotices = CopyOnWriteArrayList<String>()
+
+        override fun showLoading(taskId: Long, message: String) = Unit
+
+        override fun showPendingOverlay(
+            taskId: Long,
+            candidate: PendingCaptureCandidate,
+            countdownSec: Int,
+            onCommit: (CaptureUserOverrides?) -> Unit,
+            onDismiss: () -> Unit,
+            onHandoffToFullEdit: () -> Unit,
+        ) {
+            overlayCalls += OverlayCall(taskId, candidate, countdownSec, onCommit, onDismiss, onHandoffToFullEdit)
+        }
+
+        override fun showSavedFeedback(saved: CaptureIngestResult.Saved) {
+            savedFeedbacks += saved
+        }
+
+        override fun showTerminalNotice(message: String) {
+            terminalNotices += message
+        }
+
+        override fun setOverlayHiddenForScreenshot(hidden: Boolean): Boolean = false
+    }
+
+    private class RecordingLedgerPort : CaptureLedgerPort {
+        val commitCount = AtomicInteger(0)
+        val dismissCount = AtomicInteger(0)
+        @Volatile
+        var lastOverrides: CaptureUserOverrides? = null
+
+        override suspend fun hasCaptureEvent(eventKey: String): Boolean = false
+        override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long) = Unit
+        override suspend fun findSummary(transactionId: Long): CapturedTxSummary? = null
+
+        override suspend fun prepareCandidate(
+            capture: Capture,
+            bill: ParsedBill,
+            eventKey: String?,
+            requireReview: Boolean,
+        ): CapturePrepOutcome {
+            val candidate = PendingCaptureCandidate(
+                eventKey = eventKey,
+                capture = capture,
+                bill = bill,
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = bill.amountCents ?: 1880L,
+                categoryId = 1L,
+                categoryName = "餐饮美食",
+                accountId = 1L,
+                accountName = "微信零钱",
+                merchant = bill.merchant.ifBlank { "测试商户" },
+                note = "",
+                occurredAtMs = bill.occurredAt,
+                timeExplicit = bill.timeExplicit,
+                reviewState = if (requireReview) TransactionReviewState.REVIEW else TransactionReviewState.POSTED,
+            )
+            return CapturePrepOutcome.Ready(candidate)
+        }
+
+        override suspend fun commitCandidate(
+            candidate: PendingCaptureCandidate,
+            overrides: CaptureUserOverrides?,
+        ): CaptureIngestResult {
+            commitCount.incrementAndGet()
+            lastOverrides = overrides
+            return CaptureIngestResult.Saved(
+                CapturedTxSummary(
+                    transactionId = 42L,
+                    uid = "tx-42",
+                    type = overrides?.type ?: candidate.type,
+                    amountCents = overrides?.amountCents ?: candidate.amountCents,
+                    merchant = overrides?.merchant ?: candidate.merchant,
+                    categoryName = candidate.categoryName,
+                    accountName = candidate.accountName,
+                    occurredAtMs = candidate.occurredAtMs,
+                    reviewState = if (overrides?.confirmPosted == true) TransactionReviewState.POSTED else candidate.reviewState,
+                    createdAtMs = candidate.occurredAtMs,
+                ),
+            )
+        }
+
+        override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long) {
+            dismissCount.incrementAndGet()
+        }
+
+        override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean = true
+    }
+
+    private class RecordingTaskPort : RecognitionTaskPort {
+        val pendingOverlayTaskIds = CopyOnWriteArrayList<Long>()
+        val terminalStatuses = CopyOnWriteArrayList<Pair<Long, RecognitionTaskStatus>>()
+        val terminalSignal = CompletableDeferred<Pair<Long, RecognitionTaskStatus>>()
+
+        override suspend fun create(
+            source: Source,
+            origin: String,
+            allowIncome: Boolean,
+            paymentIdentity: String?,
+            livePaymentAtMs: Long?,
+        ): Long = 100L
+
+        override suspend fun markQueued(taskId: Long, jpegBytes: ByteArray): Boolean = true
+        override suspend fun markRecognizing(taskId: Long) = Unit
+        override suspend fun markPendingOverlay(taskId: Long, message: String) {
+            pendingOverlayTaskIds += taskId
+        }
+
+        override suspend fun markTerminal(
+            taskId: Long,
+            status: RecognitionTaskStatus,
+            message: String,
+            transactionId: Long?,
+            decisionJson: String?,
+        ) {
+            val entry = taskId to status
+            terminalStatuses += entry
+            terminalSignal.complete(entry)
+        }
+
+        override suspend fun pendingQueued(): List<QueuedTaskDescriptor> = emptyList()
+        override suspend fun readImage(taskId: Long): ByteArray? = null
+        override suspend fun recoverInterrupted(sessionMinTaskId: Long?) = Unit
+    }
+
+    private fun stubOcrClient(): OcrClient {
+        val backend = object : RecognitionBackend {
+            override suspend fun recognize(
+                image: ByteArray,
+                onPrepared: (ByteArray) -> Unit,
+                stillAllowed: () -> Boolean,
+                livePaymentAt: Long?,
+                expenseOnly: Boolean,
+                origin: String,
+            ): RecognitionResult = RecognitionResult(
+                rawText = "支付成功\n¥28.50\n瑞幸咖啡",
+                bill = ParsedBill(
+                    amountCents = 2850L,
+                    direction = Direction.EXPENSE,
+                    merchant = "瑞幸咖啡",
+                    category = "餐饮美食",
+                    occurredAt = 1_760_000_000_000L,
+                    transactionId = null,
+                    reliable = true,
+                    reason = "ok",
+                    timeExplicit = true,
+                ),
+            )
+        }
+        return OcrClient(backend)
+    }
+
+    private fun sampleBankNotification(idSuffix: Int): ParsedBankNotification = ParsedBankNotification(
+        packageName = "cmb.pb",
+        bankId = "cmb",
+        bankName = "招商银行",
+        channelKey = "bank:cmb",
+        cardTail = "1234",
+        cardKind = BankCardKind.DEBIT,
+        direction = Direction.EXPENSE,
+        amountCents = 2850L,
+        merchant = "瑞幸咖啡",
+        occurredAtMs = 1_760_000_000_000L,
+        timeExplicit = true,
+        eventIdentity = "bank-ev-$idSuffix",
+        rawTitle = "招商银行动账通知",
+        rawBody = "尾号1234借记卡支出28.50元",
+    )
+
+    @Test
+    fun `BUG-013 overlayEnabled with zero countdown routes both OCR and bank notifications to manual pending overlay`() = runBugProperty(
+        bugId = "BUG-013",
+        testName = "manual_overlay_mode_routes_to_pending_overlay",
+    ) { config ->
+        val countdownArb = Arb.int(-2..10).withEdgecases(0, 3, 5, 8, -1)
+        val seq = AtomicInteger(0)
+
+        checkAll(config, Arb.boolean(), countdownArb, Arb.boolean()) { overlayEnabled, rawCountdown, useBankPath ->
+            LocalOcrResultCache.clear()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val feedback = RecordingOverlayFeedback()
+            val ledger = RecordingLedgerPort()
+            val tasks = RecordingTaskPort()
+            val settings = CaptureSettingsSnapshot(
+                autoBookkeepingEnabled = true,
+                overlayEnabled = overlayEnabled,
+                overlayCountdownSec = rawCountdown,
+            )
+            val processor = CaptureProcessor(
+                ledger = ledger,
+                tasks = tasks,
+                feedback = feedback,
+                client = stubOcrClient(),
+                settingsProvider = { settings },
+                runtimeScope = scope,
+                nowMs = { 1_760_000_000_000L },
+            )
+            val id = seq.incrementAndGet()
+            try {
+                val outcome = if (useBankPath) {
+                    processor.processBankNotification(sampleBankNotification(id))
+                } else {
+                    val descriptor = QueuedTaskDescriptor(
+                        taskId = id.toLong(),
+                        source = Source.OCR,
+                        origin = "payment_auto:${PaymentApps.WECHAT}",
+                        allowIncome = false,
+                        paymentIdentity = "ocr-ev-$id",
+                        livePaymentAtMs = 1_760_000_000_000L,
+                        createdAtMs = 1_760_000_000_000L,
+                    )
+                    processor.processPrepared(byteArrayOf(1, 2, 3), descriptor, allowed = { true })
+                }
+
+                if (overlayEnabled) {
+                    outcome.shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                    feedback.overlayCalls.size shouldBe 1
+                    feedback.overlayCalls.single().countdownSec shouldBe rawCountdown.coerceAtLeast(0)
+                    // Must NEVER commit directly when overlayEnabled == true (even when countdown == 0)!
+                    ledger.commitCount.get() shouldBe 0
+                    if (!useBankPath) {
+                        tasks.pendingOverlayTaskIds shouldBe listOf(id.toLong())
+                    }
+                } else {
+                    outcome.shouldBeInstanceOf<CaptureProcessOutcome.Finalized>()
+                    feedback.overlayCalls.isEmpty().shouldBeTrue()
+                    ledger.commitCount.get() shouldBe 1
+                }
+            } finally {
+                scope.cancel()
+                LocalOcrResultCache.clear()
+            }
+        }
+    }
+
+    @Test
+    fun `BUG-013 manual mode zero countdown commits only on explicit confirm and leaves DB clean on dismiss`() = runBugProperty(
+        bugId = "BUG-013",
+        testName = "manual_mode_explicit_confirm_vs_dismiss",
+        iterations = 2,
+    ) { _ ->
+        // Verify AppPreferences preserves manual 0-second countdown without coercing to 5.
+        AppPreferences.normalizeCountdownSec(0) shouldBe 0
+
+        for (confirm in listOf(false, true)) {
+            LocalOcrResultCache.clear()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val feedback = RecordingOverlayFeedback()
+            val ledger = RecordingLedgerPort()
+            val tasks = RecordingTaskPort()
+            val settings = CaptureSettingsSnapshot(
+                autoBookkeepingEnabled = true,
+                overlayEnabled = true,
+                overlayCountdownSec = 0,
+            )
+            val stateChangedAfterSettlement = AtomicReference<CompletableDeferred<Unit>?>(null)
+            val processor = CaptureProcessor(
+                ledger = ledger,
+                tasks = tasks,
+                feedback = feedback,
+                client = stubOcrClient(),
+                settingsProvider = { settings },
+                runtimeScope = scope,
+                onStateChanged = { stateChangedAfterSettlement.get()?.complete(Unit) },
+                nowMs = { 1_760_000_000_000L },
+            )
+            try {
+                val descriptor = QueuedTaskDescriptor(
+                    taskId = 7L,
+                    source = Source.OCR,
+                    origin = "payment_auto:${PaymentApps.ALIPAY}",
+                    allowIncome = false,
+                    paymentIdentity = "manual-$confirm",
+                    livePaymentAtMs = 1_760_000_000_000L,
+                    createdAtMs = 1_760_000_000_000L,
+                )
+                val outcome = processor.processPrepared(byteArrayOf(7, 8, 9), descriptor, allowed = { true })
+                outcome.shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                val call = feedback.overlayCalls.single()
+                call.countdownSec shouldBe 0
+                ledger.commitCount.get() shouldBe 0
+
+                val settlementStateChanged = CompletableDeferred<Unit>()
+                stateChangedAfterSettlement.set(settlementStateChanged)
+
+                if (confirm) {
+                    call.onCommit(CaptureUserOverrides(confirmPosted = true))
+                    withTimeout(3_000L) {
+                        tasks.terminalSignal.await()
+                        settlementStateChanged.await()
+                    }
+                    ledger.commitCount.get() shouldBe 1
+                    ledger.dismissCount.get() shouldBe 0
+                    ledger.lastOverrides shouldBe CaptureUserOverrides(confirmPosted = true)
+                    tasks.terminalStatuses.any { it.second == RecognitionTaskStatus.SUCCEEDED }.shouldBeTrue()
+                    feedback.savedFeedbacks.size shouldBe 1
+                    // Subsequent duplicate callback must be ignored by AtomicBoolean guard.
+                    call.onDismiss()
+                    ledger.dismissCount.get() shouldBe 0
+                } else {
+                    call.onDismiss()
+                    withTimeout(3_000L) {
+                        tasks.terminalSignal.await()
+                        settlementStateChanged.await()
+                    }
+                    ledger.commitCount.get() shouldBe 0
+                    ledger.dismissCount.get() shouldBe 1
+                    // Subsequent duplicate commit must be ignored.
+                    call.onCommit(CaptureUserOverrides(confirmPosted = true))
+                    ledger.commitCount.get() shouldBe 0
+                    tasks.terminalStatuses.any { it.second == RecognitionTaskStatus.DISMISSED }.shouldBeTrue()
+                    feedback.terminalNotices.isEmpty().shouldBeFalse()
+                }
+                feedback.overlayCalls.isEmpty().shouldBeFalse()
+            } finally {
+                scope.cancel()
+                LocalOcrResultCache.clear()
+            }
+        }
+    }
+
+    @Test
+    fun `BUG-NFC-DISCOUNT-01 duplicateTaskMessage surfaces explicit discount correction notice without faking fresh save`() {
+        val msg = CaptureProcessor.duplicateTaskMessage(correctedAmountCents = 1394L)
+        msg shouldBe "已按实付修正为 ¥13.94"
+        msg.startsWith("已记账").shouldBeFalse()
+        (msg.length <= 20).shouldBeTrue()
+
+        val discOnly = CaptureProcessor.duplicateTaskMessage(enrichedDiscountCents = 106L)
+        discOnly shouldBe "已补全优惠 ¥1.06"
+        discOnly.startsWith("已记账").shouldBeFalse()
+        (discOnly.length <= 20).shouldBeTrue()
+
+        val both = CaptureProcessor.duplicateTaskMessage(enrichedMerchant = "瑞幸咖啡", enrichedDiscountCents = 106L)
+        both shouldBe "已补全商户与优惠"
+        both.startsWith("已记账").shouldBeFalse()
+        (both.length <= 20).shouldBeTrue()
+    }
+}

@@ -1,0 +1,932 @@
+[
+  {
+    "id": "jd_cashier_pos_flagship",
+    "description": "JD dedicated cashier success with flagship store, order id, and explicit payment time",
+    "packageName": "com.jingdong.app.mall",
+    "activity": "com.jd.lib.cashier.completepay.view.CashierCompleteActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "订单支付成功", "left": 340, "top": 220, "right": 740, "bottom": 290 },
+      { "text": "星河数码官方旗舰店", "left": 120, "top": 360, "right": 660, "bottom": 420 },
+      { "text": "实付款 ¥299.00", "left": 320, "top": 460, "right": 760, "bottom": 550 },
+      { "text": "订单编号 JD2026061500000001", "left": 80, "top": 640, "right": 840, "bottom": 690 },
+      { "text": "支付时间 2026-06-15 12:01:30", "left": 80, "top": 720, "right": 820, "bottom": 770 },
+      { "text": "完成", "left": 440, "top": 1920, "right": 640, "bottom": 2000 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 29900,
+      "direction": "EXPENSE",
+      "merchant": "星河数码官方旗舰店",
+      "category": "购物消费",
+      "reliable": true,
+      "timeExplicit": true,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:01:30",
+      "transactionId": "JD2026061500000001"
+    }
+  },
+  {
+    "id": "jd_web_pos_coupon_date_guard",
+    "description": "JD WebActivity completion ignores stale promo/coupon date >24h away on live auto-capture",
+    "packageName": "com.jingdong.app.mall",
+    "activity": "com.jingdong.app.mall.WebActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 240, "right": 700, "bottom": 300 },
+      { "text": "实付 ¥68.50", "left": 340, "top": 400, "right": 740, "bottom": 500 },
+      { "text": "领券活动 2026-05-01 10:00:00", "left": 120, "top": 640, "right": 860, "bottom": 690 },
+      { "text": "查看订单", "left": 380, "top": 1840, "right": 700, "bottom": 1920 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 6850,
+      "direction": "EXPENSE",
+      "merchant": "京东消费",
+      "category": "购物消费",
+      "reliable": true,
+      "timeExplicit": false,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:02:00"
+    }
+  },
+  {
+    "id": "jd_neg_orderdetail_ineligible",
+    "description": "JD OrderDetailActivity is blocked as ineligible",
+    "packageName": "com.jingdong.app.mall",
+    "activity": "com.jingdong.app.mall.OrderDetailActivity",
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 240, "right": 700, "bottom": 300 },
+      { "text": "实付款 ¥99.00", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "ineligible_activity"
+    }
+  },
+  {
+    "id": "jd_neg_pending_checkout",
+    "description": "JD unpaid checkout screen with 待付款 and 立即支付 is rejected by both detector and parser",
+    "packageName": "com.jingdong.app.mall",
+    "activity": "com.jd.lib.cashier.completepay.view.CashierCompleteActivity",
+    "lines": [
+      { "text": "待付款", "left": 400, "top": 240, "right": 680, "bottom": 300 },
+      { "text": "实付款 ¥159.00", "left": 340, "top": 420, "right": 740, "bottom": 520 },
+      { "text": "立即支付", "left": 340, "top": 1900, "right": 740, "bottom": 1990 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "ecommerce_prohibited:0"
+    },
+    "expectParse": {
+      "parsed": false
+    }
+  },
+  {
+    "id": "jd_neg_product_detail_header",
+    "description": "JD WebActivity showing 商品详情 header is blocked as history/browse header",
+    "packageName": "com.jingdong.app.mall",
+    "activity": "com.jingdong.app.mall.WebActivity",
+    "lines": [
+      { "text": "商品详情", "left": 400, "top": 120, "right": 680, "bottom": 180 },
+      { "text": "支付成功", "left": 380, "top": 300, "right": 700, "bottom": 360 },
+      { "text": "实付款 ¥88.00", "left": 340, "top": 460, "right": 740, "bottom": 550 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "history_header"
+    }
+  },
+  {
+    "id": "pdd_mask_pos_popup_with_promo",
+    "description": "PDD NewPageMaskActivity success popup with prominent header amount and coupon clutter below",
+    "packageName": "com.xunmeng.pinduoduo",
+    "activity": "com.xunmeng.pinduoduo.activity.NewPageMaskActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "支付成功", "left": 390, "top": 300, "right": 690, "bottom": 360 },
+      { "text": "¥29.90", "left": 340, "top": 400, "right": 740, "bottom": 510 },
+      { "text": "拼单返现5元", "left": 240, "top": 720, "right": 840, "bottom": 760 },
+      { "text": "无门槛立减券10元", "left": 220, "top": 800, "right": 860, "bottom": 840 },
+      { "text": "抽免单", "left": 420, "top": 880, "right": 660, "bottom": 920 },
+      { "text": "查看订单", "left": 380, "top": 1040, "right": 700, "bottom": 1100 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 2990,
+      "direction": "EXPENSE",
+      "merchant": "拼多多消费",
+      "category": "购物消费",
+      "reliable": true,
+      "timeExplicit": false,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:02:00"
+    }
+  },
+  {
+    "id": "pdd_cashier_pos_flagship_stationery",
+    "description": "PDD dedicated PayActivity with flagship stationery store and explicit payment timestamp",
+    "packageName": "com.xunmeng.pinduoduo",
+    "activity": "com.xunmeng.pinduoduo.app_pay.core.PayActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "订单支付成功", "left": 340, "top": 220, "right": 740, "bottom": 290 },
+      { "text": "晨光文具官方旗舰店", "left": 120, "top": 350, "right": 680, "bottom": 410 },
+      { "text": "实付款 ¥45.80", "left": 320, "top": 460, "right": 760, "bottom": 550 },
+      { "text": "订单编号 PDD2026061500000001", "left": 80, "top": 640, "right": 860, "bottom": 690 },
+      { "text": "支付时间 2026-06-15 12:01:00", "left": 80, "top": 720, "right": 820, "bottom": 770 },
+      { "text": "完成", "left": 440, "top": 1900, "right": 640, "bottom": 1980 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 4580,
+      "direction": "EXPENSE",
+      "merchant": "晨光文具官方旗舰店",
+      "category": "学习教育",
+      "reliable": true,
+      "timeExplicit": true,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:01:00",
+      "transactionId": "PDD2026061500000001"
+    }
+  },
+  {
+    "id": "pdd_neg_sign_sensitive",
+    "description": "PDD app_pay.sign activity is blocked as sensitive",
+    "packageName": "com.xunmeng.pinduoduo",
+    "activity": "com.xunmeng.pinduoduo.app_pay.sign.SignActivity",
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 240, "right": 700, "bottom": 300 },
+      { "text": "实付 ¥19.90", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "sensitive"
+    }
+  },
+  {
+    "id": "pdd_neg_unpaid_pending",
+    "description": "PDD unpaid checkout screen is rejected",
+    "packageName": "com.xunmeng.pinduoduo",
+    "activity": "com.xunmeng.pinduoduo.activity.NewPageActivity",
+    "lines": [
+      { "text": "待付款", "left": 400, "top": 240, "right": 680, "bottom": 300 },
+      { "text": "去支付", "left": 400, "top": 1880, "right": 680, "bottom": 1960 },
+      { "text": "实付款 ¥39.90", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "ecommerce_prohibited:0"
+    },
+    "expectParse": {
+      "parsed": false
+    }
+  },
+  {
+    "id": "douyin_cashier_pos_expense",
+    "description": "Douyin dedicated ttcjpaysdk cashier payment success",
+    "packageName": "com.ss.android.ugc.aweme",
+    "activity": "com.bytedance.ttcjpaysdk.PayResultActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 240, "right": 700, "bottom": 310 },
+      { "text": "实付金额 ¥79.00", "left": 320, "top": 420, "right": 760, "bottom": 520 },
+      { "text": "完成", "left": 440, "top": 1900, "right": 640, "bottom": 1980 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 7900,
+      "direction": "EXPENSE",
+      "merchant": "抖音商城消费",
+      "category": "购物消费",
+      "reliable": true,
+      "timeExplicit": false,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:02:00"
+    }
+  },
+  {
+    "id": "douyin_qr_pos_income",
+    "description": "Douyin CJSKMPayee QR receive income with fresh receipt timestamp",
+    "packageName": "com.ss.android.ugc.aweme",
+    "activity": "com.ss.android.ugc.aweme.cjpay.CJSKMPayeeActivity",
+    "expenseOnly": false,
+    "automatic": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "收款到账 ¥36.00", "left": 280, "top": 340, "right": 800, "bottom": 440 },
+      { "text": "收款时间 2026-06-15 12:01:20", "left": 120, "top": 560, "right": 840, "bottom": 620 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_qr_income",
+      "direction": "INCOME"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 3600,
+      "direction": "INCOME",
+      "merchant": "抖音收款",
+      "category": "转账收款",
+      "reliable": true,
+      "timeExplicit": true,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:01:20"
+    }
+  },
+  {
+    "id": "douyin_transfer_pos_income",
+    "description": "Douyin TransferReceiveActivity fresh income receipt",
+    "packageName": "com.ss.android.ugc.aweme",
+    "activity": "com.ss.android.ugc.aweme.fund.transfer.TransferReceiveActivity",
+    "expenseOnly": false,
+    "automatic": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "已收款", "left": 410, "top": 260, "right": 670, "bottom": 330 },
+      { "text": "收款金额 ¥150.00", "left": 300, "top": 420, "right": 780, "bottom": 520 },
+      { "text": "收款时间 2026-06-15 12:00:30", "left": 120, "top": 620, "right": 840, "bottom": 680 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_income",
+      "direction": "INCOME"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 15000,
+      "direction": "INCOME",
+      "merchant": "抖音收款",
+      "category": "转账收款",
+      "reliable": true,
+      "timeExplicit": true,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:00:30"
+    }
+  },
+  {
+    "id": "douyin_neg_transfer_stale_income",
+    "description": "Douyin TransferReceiveActivity with stale >10min timestamp is rejected",
+    "packageName": "com.ss.android.ugc.aweme",
+    "activity": "com.ss.android.ugc.aweme.fund.transfer.TransferReceiveActivity",
+    "expenseOnly": false,
+    "lines": [
+      { "text": "已收款", "left": 410, "top": 260, "right": 670, "bottom": 330 },
+      { "text": "收款金额 ¥150.00", "left": 300, "top": 420, "right": 780, "bottom": 520 },
+      { "text": "收款时间 2026-06-15 11:30:00", "left": 120, "top": 620, "right": 840, "bottom": 680 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "stale_income_time"
+    }
+  },
+  {
+    "id": "douyin_neg_card_ocr_sensitive",
+    "description": "Douyin ttcjpaysdk.ocr bank-card scanning screen is sensitive",
+    "packageName": "com.ss.android.ugc.aweme",
+    "activity": "com.android.ttcjpaysdk.ocr.CardOcrActivity",
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 240, "right": 700, "bottom": 300 },
+      { "text": "实付 ¥79.00", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "sensitive"
+    }
+  },
+  {
+    "id": "douyin_neg_live_browse",
+    "description": "Douyin LivePlayActivity browsing feed is ineligible",
+    "packageName": "com.ss.android.ugc.aweme",
+    "activity": "com.ss.android.ugc.aweme.live.LivePlayActivity",
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 240, "right": 700, "bottom": 300 },
+      { "text": "实付 ¥79.00", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "ineligible_activity"
+    }
+  },
+  {
+    "id": "douyin_mall_pos_order",
+    "description": "Douyin Mall MallContainerActivity order completion with specialty store and order id",
+    "packageName": "com.ss.android.ugc.livelite",
+    "activity": "com.ss.android.ugc.aweme.commerce.sdk.mall.wholepage.MallContainerActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "订单支付成功", "left": 340, "top": 220, "right": 740, "bottom": 290 },
+      { "text": "极光数码专卖店", "left": 120, "top": 350, "right": 660, "bottom": 410 },
+      { "text": "实付款 ¥128.00", "left": 320, "top": 460, "right": 760, "bottom": 550 },
+      { "text": "订单编号 DY2026061500000001", "left": 80, "top": 640, "right": 840, "bottom": 690 },
+      { "text": "查看订单", "left": 380, "top": 1860, "right": 700, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 12800,
+      "direction": "EXPENSE",
+      "merchant": "极光数码专卖店",
+      "category": "购物消费",
+      "reliable": true,
+      "timeExplicit": false,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:02:00",
+      "transactionId": "DY2026061500000001"
+    }
+  },
+  {
+    "id": "douyin_mall_neg_pending_checkout",
+    "description": "Douyin Mall pre-payment checkout with 立即支付 is rejected",
+    "packageName": "com.ss.android.ugc.livelite",
+    "activity": "com.ss.android.ugc.aweme.commerce.sdk.mall.wholepage.MallContainerActivity",
+    "lines": [
+      { "text": "立即支付", "left": 380, "top": 1880, "right": 700, "bottom": 1960 },
+      { "text": "实付款 ¥128.00", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "ecommerce_prohibited:3"
+    }
+  },
+  {
+    "id": "dianping_pos_post_cashier_dining",
+    "description": "Dianping post-cashier dining pay-bill isolates dish price and voucher promos",
+    "packageName": "com.dianping.v1",
+    "activity": "com.dianping.v1.DianpingPayResultActivity",
+    "recentCashierTransition": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "买单成功", "left": 380, "top": 220, "right": 700, "bottom": 290 },
+      { "text": "青禾拉面馆(静安寺店)", "left": 140, "top": 350, "right": 760, "bottom": 410 },
+      { "text": "招牌拉面 ¥38.00", "left": 140, "top": 520, "right": 640, "bottom": 570 },
+      { "text": "满30减8", "left": 140, "top": 600, "right": 420, "bottom": 645 },
+      { "text": "美团神券 -¥8.00", "left": 140, "top": 670, "right": 560, "bottom": 715 },
+      { "text": "实付 ¥30.00", "left": 340, "top": 780, "right": 740, "bottom": 870 },
+      { "text": "联系商家", "left": 380, "top": 1860, "right": 700, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 3000,
+      "direction": "EXPENSE",
+      "merchant": "青禾拉面馆(静安寺店)",
+      "category": "餐饮美食",
+      "reliable": true,
+      "timeExplicit": false,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:02:00"
+    }
+  },
+  {
+    "id": "dianping_pos_voucher_in_cashier",
+    "description": "Dianping active MTCashierActivity explicit success works without prior transition flag",
+    "packageName": "com.dianping.v1",
+    "activity": "com.meituan.android.pay.MTCashierActivity",
+    "recentCashierTransition": false,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "代金券购买成功", "left": 320, "top": 240, "right": 760, "bottom": 310 },
+      { "text": "实付金额 ¥58.00", "left": 320, "top": 420, "right": 760, "bottom": 520 },
+      { "text": "查看券码", "left": 380, "top": 1860, "right": 700, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 5800,
+      "direction": "EXPENSE",
+      "merchant": "大众点评",
+      "category": "其他",
+      "reliable": true,
+      "timeExplicit": false
+    }
+  },
+  {
+    "id": "dianping_neg_no_cashier_transition",
+    "description": "Dianping post-cashier result container without 45s cashier transition is rejected",
+    "packageName": "com.dianping.v1",
+    "activity": "com.dianping.v1.DianpingPayResultActivity",
+    "recentCashierTransition": false,
+    "lines": [
+      { "text": "买单成功", "left": 380, "top": 220, "right": 700, "bottom": 290 },
+      { "text": "实付 ¥30.00", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "no_recent_cashier_transition"
+    }
+  },
+  {
+    "id": "dianping_neg_shop_detail_zero_wakeup",
+    "description": "Dianping ShopDetailActivity stays strictly IGNORE even with recentCashierTransition",
+    "packageName": "com.dianping.v1",
+    "activity": "com.dianping.v1.ShopDetailActivity",
+    "recentCashierTransition": true,
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 240, "right": 700, "bottom": 300 },
+      { "text": "实付 ¥30.00", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "ineligible_activity"
+    }
+  },
+  {
+    "id": "meituan_pos_groupbuy_voucher",
+    "description": "Meituan post-cashier group-buy voucher extracts branch store and ignores original price",
+    "packageName": "com.sankuai.meituan",
+    "activity": "com.meituan.android.pay.PayResultActivity",
+    "recentCashierTransition": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "团购券可用", "left": 360, "top": 220, "right": 720, "bottom": 290 },
+      { "text": "青禾火锅(中关村店)", "left": 140, "top": 350, "right": 760, "bottom": 410 },
+      { "text": "原价 ¥168.00", "left": 140, "top": 520, "right": 520, "bottom": 570 },
+      { "text": "实付 ¥98.00", "left": 340, "top": 640, "right": 740, "bottom": 730 },
+      { "text": "查看券码", "left": 380, "top": 1860, "right": 700, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 9800,
+      "direction": "EXPENSE",
+      "merchant": "青禾火锅(中关村店)",
+      "category": "餐饮美食",
+      "reliable": true,
+      "timeExplicit": false
+    }
+  },
+  {
+    "id": "meituan_pos_bike_inline_deduct",
+    "description": "Meituan post-cashier inline bike deduction amount without separate 实付 label",
+    "packageName": "com.sankuai.meituan",
+    "activity": "com.meituan.android.mrn.container.MRNBaseActivity",
+    "recentCashierTransition": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "单车扣款成功 ¥2.50", "left": 240, "top": 260, "right": 840, "bottom": 340 },
+      { "text": "查看订单", "left": 380, "top": 1860, "right": 700, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 250,
+      "direction": "EXPENSE",
+      "merchant": "美团消费",
+      "reliable": true,
+      "timeExplicit": false
+    }
+  },
+  {
+    "id": "meituan_neg_finished_order_review",
+    "description": "Meituan completed historical order showing 订单已完成 and 去评价 is rejected",
+    "packageName": "com.sankuai.meituan",
+    "activity": "com.meituan.android.pay.PayResultActivity",
+    "recentCashierTransition": true,
+    "lines": [
+      { "text": "订单已完成", "left": 360, "top": 220, "right": 720, "bottom": 290 },
+      { "text": "实付 ¥98.00", "left": 340, "top": 420, "right": 740, "bottom": 520 },
+      { "text": "去评价", "left": 380, "top": 1860, "right": 700, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "meituan_prohibited:27"
+    }
+  },
+  {
+    "id": "waimai_pos_post_cashier_fee_isolated",
+    "description": "Meituan Waimai post-cashier live tracking isolates dish, delivery, packing fees, and coupon",
+    "packageName": "com.sankuai.meituan.takeoutnew",
+    "activity": "com.sankuai.waimai.TakeoutOrderActivity",
+    "recentCashierTransition": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "等待商家接单", "left": 340, "top": 220, "right": 740, "bottom": 290 },
+      { "text": "禾香快餐(望京店)", "left": 140, "top": 350, "right": 700, "bottom": 410 },
+      { "text": "招牌套餐 ×1", "left": 140, "top": 480, "right": 520, "bottom": 530 },
+      { "text": "¥32.00", "left": 760, "top": 480, "right": 940, "bottom": 530 },
+      { "text": "配送费 ¥3.50", "left": 140, "top": 560, "right": 520, "bottom": 605 },
+      { "text": "打包费 ¥2.00", "left": 140, "top": 630, "right": 520, "bottom": 675 },
+      { "text": "美团神券 -¥10.00", "left": 140, "top": 700, "right": 580, "bottom": 745 },
+      { "text": "实付 ¥27.50", "left": 340, "top": 820, "right": 740, "bottom": 910 },
+      { "text": "催单", "left": 420, "top": 1860, "right": 660, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 2750,
+      "direction": "EXPENSE",
+      "merchant": "禾香快餐(望京店)",
+      "category": "餐饮美食",
+      "reliable": true,
+      "timeExplicit": false
+    }
+  },
+  {
+    "id": "waimai_neg_menu_browse",
+    "description": "Meituan Waimai FoodPoiActivity menu screen stays strictly IGNORE",
+    "packageName": "com.sankuai.meituan.takeoutnew",
+    "activity": "com.sankuai.waimai.FoodPoiActivity",
+    "recentCashierTransition": true,
+    "lines": [
+      { "text": "等待商家接单", "left": 340, "top": 220, "right": 740, "bottom": 290 },
+      { "text": "实付 ¥27.50", "left": 340, "top": 420, "right": 740, "bottom": 520 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "ineligible_activity"
+    }
+  },
+  {
+    "id": "taobao_pos_flash_live_knight",
+    "description": "Taobao Flash Buy TMSActivity post-cashier live tracking with 骑士 rebrand and fee isolation",
+    "packageName": "com.taobao.taobao",
+    "activity": "com.taobao.themis.container.app.TMSActivity",
+    "recentCashierTransition": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "骑士正在赶往商家", "left": 300, "top": 220, "right": 780, "bottom": 290 },
+      { "text": "星光奶茶(人民广场店)", "left": 140, "top": 350, "right": 760, "bottom": 410 },
+      { "text": "配送费 ¥3.00", "left": 140, "top": 520, "right": 520, "bottom": 565 },
+      { "text": "打包费 ¥1.50", "left": 140, "top": 590, "right": 520, "bottom": 635 },
+      { "text": "实付 ¥21.50", "left": 340, "top": 720, "right": 740, "bottom": 810 },
+      { "text": "联系骑士", "left": 380, "top": 1860, "right": 700, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "flash_live"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 2150,
+      "direction": "EXPENSE",
+      "merchant": "星光奶茶(人民广场店)",
+      "category": "餐饮美食",
+      "reliable": true,
+      "timeExplicit": false
+    }
+  },
+  {
+    "id": "taobao_pos_cashier_flagship",
+    "description": "Taobao dedicated CashierActivity success with flagship store and order id",
+    "packageName": "com.taobao.taobao",
+    "activity": "com.taobao.android.cash.activity.CashierActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 220, "right": 700, "bottom": 290 },
+      { "text": "蓝鲸数码官方旗舰店", "left": 120, "top": 350, "right": 680, "bottom": 410 },
+      { "text": "实付款 ¥189.00", "left": 320, "top": 460, "right": 760, "bottom": 550 },
+      { "text": "订单编号 TB2026061500000001", "left": 80, "top": 640, "right": 840, "bottom": 690 },
+      { "text": "完成", "left": 440, "top": 1900, "right": 640, "bottom": 1980 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 18900,
+      "direction": "EXPENSE",
+      "merchant": "蓝鲸数码官方旗舰店",
+      "category": "购物消费",
+      "reliable": true,
+      "timeExplicit": false,
+      "transactionId": "TB2026061500000001"
+    }
+  },
+  {
+    "id": "taobao_neg_tms_no_transition",
+    "description": "Taobao TMSActivity Flash Buy live status without recentCashierTransition is rejected",
+    "packageName": "com.taobao.taobao",
+    "activity": "com.taobao.themis.container.app.TMSActivity",
+    "recentCashierTransition": false,
+    "lines": [
+      { "text": "骑士正在赶往商家", "left": 300, "top": 220, "right": 780, "bottom": 290 },
+      { "text": "实付 ¥21.50", "left": 340, "top": 460, "right": 740, "bottom": 550 },
+      { "text": "联系骑士", "left": 380, "top": 1860, "right": 700, "bottom": 1940 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "no_expense_status"
+    }
+  },
+  {
+    "id": "wechat_pos_banner_occluded",
+    "description": "WeChat UIPageFragmentActivity with top header occluded by ColorOS heads-up payment banner",
+    "packageName": "com.tencent.mm",
+    "activity": "com.tencent.mm.framework.app.UIPageFragmentActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "[2条]微信支付：已支付¥14.50", "left": 80, "top": 60, "right": 960, "bottom": 115 },
+      { "text": "瑞幸咖啡", "left": 380, "top": 340, "right": 700, "bottom": 400 },
+      { "text": "¥14.50", "left": 340, "top": 430, "right": 740, "bottom": 540 },
+      { "text": "完成", "left": 440, "top": 1900, "right": 640, "bottom": 1980 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "banner_cross_check"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 1450,
+      "direction": "EXPENSE",
+      "merchant": "瑞幸咖啡",
+      "category": "餐饮美食",
+      "reliable": true,
+      "timeExplicit": false
+    }
+  },
+  {
+    "id": "wechat_pos_outgoing_awaiting_recipient",
+    "description": "WeChat outgoing transfer awaiting recipient confirmation extracts recipient name",
+    "packageName": "com.tencent.mm",
+    "activity": "com.tencent.mm.framework.app.UIPageFragmentActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "待林同学确认收款", "left": 310, "top": 340, "right": 770, "bottom": 400 },
+      { "text": "¥200.00", "left": 330, "top": 450, "right": 750, "bottom": 560 },
+      { "text": "1天内朋友未确认，将退还给你", "left": 200, "top": 620, "right": 880, "bottom": 670 },
+      { "text": "完成", "left": 440, "top": 1900, "right": 640, "bottom": 1980 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "awaiting"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 20000,
+      "direction": "EXPENSE",
+      "merchant": "林同学",
+      "category": "其他",
+      "reliable": true,
+      "timeExplicit": false
+    }
+  },
+  {
+    "id": "wechat_pos_transfer_income",
+    "description": "WeChat RemittanceDetailUI accepted incoming transfer deposited to wallet",
+    "packageName": "com.tencent.mm",
+    "activity": "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+    "expenseOnly": false,
+    "automatic": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "已收钱", "left": 410, "top": 280, "right": 670, "bottom": 340 },
+      { "text": "¥88.00", "left": 340, "top": 430, "right": 740, "bottom": 540 },
+      { "text": "已存入零钱", "left": 390, "top": 580, "right": 690, "bottom": 635 },
+      { "text": "收钱时间 2026-06-15 12:01:00", "left": 160, "top": 740, "right": 900, "bottom": 795 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_income",
+      "direction": "INCOME"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 8800,
+      "direction": "INCOME",
+      "merchant": "微信转账收款",
+      "category": "转账收款",
+      "reliable": true,
+      "timeExplicit": true,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:01:00"
+    }
+  },
+  {
+    "id": "wechat_neg_pending_incoming_receipt",
+    "description": "WeChat unaccepted incoming transfer with 待你收款 is rejected",
+    "packageName": "com.tencent.mm",
+    "activity": "com.tencent.mm.plugin.remittance.ui.RemittanceDetailUI",
+    "expenseOnly": false,
+    "lines": [
+      { "text": "待你收款", "left": 400, "top": 280, "right": 680, "bottom": 340 },
+      { "text": "¥88.00", "left": 340, "top": 430, "right": 740, "bottom": 540 },
+      { "text": "1天内未确认，将退还给对方", "left": 200, "top": 600, "right": 880, "bottom": 655 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "income_prohibited:0"
+    }
+  },
+  {
+    "id": "wechat_neg_password_sensitive",
+    "description": "WeChat password prompt is blocked as sensitive before parsing",
+    "packageName": "com.tencent.mm",
+    "activity": "com.tencent.mm.framework.app.UIPageFragmentActivity",
+    "lines": [
+      { "text": "请输入支付密码", "left": 320, "top": 340, "right": 760, "bottom": 400 },
+      { "text": "¥50.00", "left": 340, "top": 450, "right": 740, "bottom": 560 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "sensitive"
+    },
+    "expectParse": {
+      "parsed": false
+    }
+  },
+  {
+    "id": "alipay_pos_nfc_expense",
+    "description": "Alipay NFC NResPageActivity success isolates 碰一下立减 promo line and extracts coffee merchant",
+    "packageName": "com.eg.android.AlipayGphone",
+    "activity": "com.alipay.android.phone.businesscommon.ucdp.nfc.activity.NResPageActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "碰一下支付成功", "left": 320, "top": 240, "right": 760, "bottom": 305 },
+      { "text": "星巴克咖啡", "left": 360, "top": 350, "right": 720, "bottom": 410 },
+      { "text": "¥32.00", "left": 340, "top": 440, "right": 740, "bottom": 550 },
+      { "text": "碰一下立减 ¥2.00", "left": 320, "top": 620, "right": 760, "bottom": 665 },
+      { "text": "完成", "left": 440, "top": 1900, "right": 640, "bottom": 1980 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 3200,
+      "direction": "EXPENSE",
+      "merchant": "星巴克咖啡",
+      "category": "餐饮美食",
+      "reliable": true,
+      "timeExplicit": false
+    }
+  },
+  {
+    "id": "alipay_pos_qr_income",
+    "description": "Alipay PayeeQRActivity QR receive arrival income",
+    "packageName": "com.eg.android.AlipayGphone",
+    "activity": "com.alipay.mobile.payee.ui.PayeeQRActivity",
+    "expenseOnly": false,
+    "automatic": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "支付宝到账26.00元", "left": 260, "top": 340, "right": 820, "bottom": 440 },
+      { "text": "收款时间 2026-06-15 12:01:10", "left": 140, "top": 560, "right": 860, "bottom": 620 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_qr_income",
+      "direction": "INCOME"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 2600,
+      "direction": "INCOME",
+      "merchant": "支付宝收钱码收款",
+      "category": "转账收款",
+      "reliable": true,
+      "timeExplicit": true,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:01:10"
+    }
+  },
+  {
+    "id": "alipay_neg_payform_sensitive",
+    "description": "Alipay pre-payment QR pay form with 立即付款 is blocked as sensitive",
+    "packageName": "com.eg.android.AlipayGphone",
+    "activity": "com.alipay.mobile.payee.ui.PayeeQRPayFormActivity",
+    "lines": [
+      { "text": "付款给", "left": 400, "top": 240, "right": 680, "bottom": 300 },
+      { "text": "示例便利店", "left": 360, "top": 330, "right": 720, "bottom": 390 },
+      { "text": "¥18.00", "left": 340, "top": 440, "right": 740, "bottom": 550 },
+      { "text": "立即付款", "left": 360, "top": 1880, "right": 720, "bottom": 1960 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "sensitive"
+    }
+  },
+  {
+    "id": "abc_pos_transfer_accepted",
+    "description": "ABC Bank WebViewActivity transfer accepted expense with explicit recipient and timestamp",
+    "packageName": "com.android.bankabc",
+    "activity": "com.android.bankabc.WebViewActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "转账已受理", "left": 360, "top": 240, "right": 720, "bottom": 310 },
+      { "text": "转账金额 ¥500.00", "left": 280, "top": 420, "right": 800, "bottom": 520 },
+      { "text": "收款人 示例物业公司", "left": 140, "top": 620, "right": 840, "bottom": 680 },
+      { "text": "交易时间 2026-06-15 12:00:45", "left": 140, "top": 720, "right": 840, "bottom": 780 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 50000,
+      "direction": "EXPENSE",
+      "merchant": "示例物业公司",
+      "category": "居住物业",
+      "reliable": true,
+      "timeExplicit": true,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:00:45"
+    }
+  },
+  {
+    "id": "abc_pos_income_arrival",
+    "description": "ABC Bank WebViewActivity incoming arrival receipt",
+    "packageName": "com.android.bankabc",
+    "activity": "com.android.bankabc.WebViewActivity",
+    "expenseOnly": false,
+    "automatic": true,
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "收款成功", "left": 380, "top": 240, "right": 700, "bottom": 310 },
+      { "text": "到账金额 ¥320.00", "left": 280, "top": 420, "right": 800, "bottom": 520 },
+      { "text": "到账时间 2026-06-15 12:01:15", "left": 140, "top": 640, "right": 840, "bottom": 700 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_income",
+      "direction": "INCOME"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 32000,
+      "direction": "INCOME",
+      "merchant": "农业银行收入",
+      "category": "转账收款",
+      "reliable": true,
+      "timeExplicit": true,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:01:15"
+    }
+  },
+  {
+    "id": "abc_neg_balance_query",
+    "description": "ABC Bank balance query screen is prohibited",
+    "packageName": "com.android.bankabc",
+    "activity": "com.android.bankabc.WebViewActivity",
+    "lines": [
+      { "text": "余额查询", "left": 380, "top": 180, "right": 700, "bottom": 250 },
+      { "text": "当前余额 ¥12880.00", "left": 260, "top": 420, "right": 820, "bottom": 520 },
+      { "text": "转账成功", "left": 380, "top": 620, "right": 700, "bottom": 680 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "bank_prohibited:0"
+    }
+  }
+]

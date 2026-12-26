@@ -1,0 +1,488 @@
+[
+  {
+    "id": "abc_app_credit_expense",
+    "description": "ABC Bank app credit card expense notification with available-limit balance clause stripped",
+    "packageName": "com.android.bankabc",
+    "title": "中国农业银行",
+    "body": "您尾号为1001的农行信用卡于06月15日12:01发生一笔消费16.99元，可用额度48000.00元。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "bank_abc",
+      "bankName": "中国农业银行",
+      "channelKey": "abc",
+      "cardTail": "1001",
+      "cardKind": "CREDIT",
+      "direction": "EXPENSE",
+      "amountCents": 1699,
+      "merchant": "农业银行信用卡消费",
+      "category": "其他",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T12:01:00+08:00"
+    }
+  },
+  {
+    "id": "icbc_app_debit_balance_strip",
+    "description": "ICBC app debit card expense with merchant extraction and trailing balance stripped",
+    "packageName": "com.icbc",
+    "title": "中国工商银行",
+    "body": "您尾号2002的工行储蓄卡06月15日11:45在瑞幸咖啡消费人民币28.50元，当前余额12345.67元。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "bank_icbc",
+      "bankName": "中国工商银行",
+      "channelKey": "icbc",
+      "cardTail": "2002",
+      "cardKind": "DEBIT",
+      "direction": "EXPENSE",
+      "amountCents": 2850,
+      "merchant": "瑞幸咖啡",
+      "category": "餐饮美食",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T11:45:00+08:00"
+    }
+  },
+  {
+    "id": "ccb_sms_debit_salary_income",
+    "description": "CCB SMS salary deposit parses as INCOME and classifies into 工资薪酬",
+    "packageName": "com.android.mms",
+    "title": "95533",
+    "body": "【中国建设银行】您尾号3003的储蓄卡于06月15日09:30代发工资入账8500.00元，账户余额25000.00元。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_income",
+      "bankId": "bank_ccb",
+      "bankName": "中国建设银行",
+      "channelKey": "ccb",
+      "cardTail": "3003",
+      "cardKind": "DEBIT",
+      "direction": "INCOME",
+      "amountCents": 850000,
+      "merchant": "建设银行储蓄卡入账",
+      "category": "工资薪酬",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T09:30:00+08:00"
+    }
+  },
+  {
+    "id": "psbc_sms_no_telecom_misclassification",
+    "description": "PSBC SMS parses cleanly and does not falsely trigger telecom category via 邮政(?!储蓄)",
+    "packageName": "com.oplus.mms",
+    "title": "95580",
+    "body": "【邮储银行】您尾号4004的储蓄卡06月15日10:20快捷支付人民币42.00元，余额9800.00元。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "bank_psbc",
+      "bankName": "中国邮政储蓄银行",
+      "channelKey": "psbc",
+      "cardTail": "4004",
+      "cardKind": "DEBIT",
+      "direction": "EXPENSE",
+      "amountCents": 4200,
+      "merchant": "邮储银行储蓄卡消费",
+      "category": "其他",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T10:20:00+08:00"
+    }
+  },
+  {
+    "id": "cmb_app_credit_merchant",
+    "description": "CMB app credit card notification with explicit coffee merchant",
+    "packageName": "cmb.pb",
+    "title": "招商银行",
+    "body": "您尾号5005的招行信用卡06月15日11:30在星巴克咖啡消费人民币36.00元，可用额度30000.00元。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "bank_cmb",
+      "bankName": "招商银行",
+      "channelKey": "cmb",
+      "cardTail": "5005",
+      "cardKind": "CREDIT",
+      "direction": "EXPENSE",
+      "amountCents": 3600,
+      "merchant": "星巴克咖啡",
+      "category": "餐饮美食",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T11:30:00+08:00"
+    }
+  },
+  {
+    "id": "cmb_sms_shortcode_fallback",
+    "description": "CMB SMS without 【招商银行】 bracket header resolves via sender shortcode 95555",
+    "packageName": "com.coloros.mms",
+    "title": "95555",
+    "body": "您尾号5006的信用卡06月15日11:50消费人民币55.00元，可用额度29000.00元。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "bank_cmb",
+      "bankName": "招商银行",
+      "channelKey": "cmb",
+      "cardTail": "5006",
+      "cardKind": "CREDIT",
+      "direction": "EXPENSE",
+      "amountCents": 5500,
+      "merchant": "招商银行信用卡消费",
+      "category": "其他",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T11:50:00+08:00"
+    }
+  },
+  {
+    "id": "regional_nanjing_bank_sms",
+    "description": "Generic regional 【南京银行】 SMS falls back cleanly to bank_sms_generic",
+    "packageName": "com.oplus.mms",
+    "title": "10690000",
+    "body": "【南京银行】您尾号6006的储蓄卡06月15日10:15快捷支付88.50元，余额15000.00元。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "bank_sms_generic",
+      "bankName": "南京银行",
+      "channelKey": "bank_sms",
+      "cardTail": "6006",
+      "cardKind": "DEBIT",
+      "direction": "EXPENSE",
+      "amountCents": 8850,
+      "merchant": "南京银行储蓄卡消费",
+      "category": "其他",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T10:15:00+08:00"
+    }
+  },
+  {
+    "id": "regional_chengdu_rcb_sms_income",
+    "description": "Generic regional 【成都农商银行】 incoming transfer SMS",
+    "packageName": "com.android.mms",
+    "title": "10690001",
+    "body": "【成都农商银行】您尾号7007的储蓄卡06月15日08:40转入300.00元，当前余额6500.00元。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_income",
+      "bankId": "bank_sms_generic",
+      "bankName": "成都农商银行",
+      "channelKey": "bank_sms",
+      "cardTail": "7007",
+      "cardKind": "DEBIT",
+      "direction": "INCOME",
+      "amountCents": 30000,
+      "merchant": "成都农商银行储蓄卡入账",
+      "category": "转账收款",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T08:40:00+08:00"
+    }
+  },
+  {
+    "id": "unionpay_app_resolves_issuing_bank",
+    "description": "UnionPay carrier resolves issuing CMB card from body text and extracts convenience store merchant",
+    "packageName": "com.unionpay",
+    "title": "云闪付",
+    "body": "您尾号8008的招商银行信用卡06月15日12:00扫码支付19.90元，商户：全家便利店",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "bank_cmb",
+      "bankName": "招商银行",
+      "channelKey": "cmb",
+      "cardTail": "8008",
+      "cardKind": "CREDIT",
+      "direction": "EXPENSE",
+      "amountCents": 1990,
+      "merchant": "全家便利店",
+      "category": "日用购物",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-06-15T12:00:00+08:00"
+    }
+  },
+  {
+    "id": "bank_year_rollover_dec31_to_jan1",
+    "description": "Month-day timestamp on Dec 31 received after midnight on Jan 1 rolls back to prior year",
+    "packageName": "com.android.bankabc",
+    "title": "中国农业银行",
+    "body": "您尾号为1001的农行信用卡于12月31日23:55发生一笔消费66.00元，可用额度40000.00元。",
+    "postedAtIso": "2027-01-01T00:02:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "bank_abc",
+      "bankName": "中国农业银行",
+      "channelKey": "abc",
+      "cardTail": "1001",
+      "cardKind": "CREDIT",
+      "direction": "EXPENSE",
+      "amountCents": 6600,
+      "merchant": "农业银行信用卡消费",
+      "category": "其他",
+      "timeExplicit": true,
+      "occurredAtIso": "2026-12-31T23:55:00+08:00"
+    }
+  },
+  {
+    "id": "alipay_notify_expense_subway",
+    "description": "Alipay payment notification parses transit auto-debit and classifies as 交通出行",
+    "packageName": "com.eg.android.AlipayGphone",
+    "title": "交易提醒",
+    "body": "你有一笔12.00元的支出，付款方式：花呗，商户：上海地铁乘车码",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "notify_alipay",
+      "bankName": "支付宝",
+      "channelKey": "alipay",
+      "cardKind": "UNKNOWN",
+      "direction": "EXPENSE",
+      "amountCents": 1200,
+      "merchant": "上海地铁乘车码",
+      "category": "交通出行",
+      "timeExplicit": false,
+      "occurredAtIso": "2026-06-15T12:05:00+08:00"
+    }
+  },
+  {
+    "id": "alipay_notify_income_arrival",
+    "description": "Alipay receipt arrival notification parses as INCOME",
+    "packageName": "com.eg.android.AlipayGphone",
+    "title": "收款通知",
+    "body": "支付宝到账120.00元，已存入余额",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_income",
+      "bankId": "notify_alipay",
+      "bankName": "支付宝",
+      "channelKey": "alipay",
+      "cardKind": "UNKNOWN",
+      "direction": "INCOME",
+      "amountCents": 12000,
+      "merchant": "支付宝收款",
+      "category": "转账收款",
+      "timeExplicit": false,
+      "occurredAtIso": "2026-06-15T12:05:00+08:00"
+    }
+  },
+  {
+    "id": "wechat_notify_expense_coffee",
+    "description": "WeChat Pay official channel notification parses coffee expense",
+    "packageName": "com.tencent.mm",
+    "title": "微信支付",
+    "body": "微信支付：已支付¥23.50，商户：瑞幸咖啡",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_expense",
+      "bankId": "notify_wechat",
+      "bankName": "微信支付",
+      "channelKey": "wechat",
+      "cardKind": "UNKNOWN",
+      "direction": "EXPENSE",
+      "amountCents": 2350,
+      "merchant": "瑞幸咖啡",
+      "category": "餐饮美食",
+      "timeExplicit": false,
+      "occurredAtIso": "2026-06-15T12:05:00+08:00"
+    }
+  },
+  {
+    "id": "wechat_notify_income_qr",
+    "description": "WeChat Collect Assistant QR receipt notification parses as INCOME",
+    "packageName": "com.tencent.mm",
+    "title": "微信收款助手",
+    "body": "微信收款到账55.00元",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_income",
+      "bankId": "notify_wechat",
+      "bankName": "微信支付",
+      "channelKey": "wechat",
+      "cardKind": "UNKNOWN",
+      "direction": "INCOME",
+      "amountCents": 5500,
+      "merchant": "微信收款",
+      "category": "转账收款",
+      "timeExplicit": false,
+      "occurredAtIso": "2026-06-15T12:05:00+08:00"
+    }
+  },
+  {
+    "id": "neg_bank_otp",
+    "description": "Bank OTP SMS mentioning payment amount must be strictly ignored",
+    "packageName": "com.android.mms",
+    "title": "95599",
+    "body": "【中国农业银行】您的验证码为847291，切勿告知他人，本次支付16.99元验证。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "noise_keyword:验证码"
+    }
+  },
+  {
+    "id": "neg_bank_bill_due",
+    "description": "Monthly credit card statement due notice must be ignored",
+    "packageName": "com.android.bankabc",
+    "title": "中国农业银行",
+    "body": "您的农行信用卡6月账单已出，本期账单应还金额1699.00元，最后还款日7月10日。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "noise_keyword:账单已出"
+    }
+  },
+  {
+    "id": "neg_bank_limit_boost",
+    "description": "Credit limit increase notice must be ignored",
+    "packageName": "cmb.pb",
+    "title": "招商银行",
+    "body": "您的招行信用卡固定额度已提升至50000.00元，点击查看详情。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "noise_keyword:固定额度"
+    }
+  },
+  {
+    "id": "neg_bank_failed_tx",
+    "description": "Insufficient balance / failed transaction alert must be ignored",
+    "packageName": "com.icbc",
+    "title": "中国工商银行",
+    "body": "您尾号2002的卡片余额不足，消费88.00元交易失败。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "noise_keyword:余额不足"
+    }
+  },
+  {
+    "id": "neg_bank_promo_sms",
+    "description": "Bank promotional rebate SMS must be ignored",
+    "packageName": "com.oplus.mms",
+    "title": "95555",
+    "body": "【招商银行】信用卡福利活动：消费满100元免费领5元立减金，回T退订。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "noise_keyword:福利"
+    }
+  },
+  {
+    "id": "neg_sms_no_bank_signature",
+    "description": "Non-bank SMS mentioning payment amount without bank signature or shortcode is rejected",
+    "packageName": "com.oplus.mms",
+    "title": "10698888",
+    "body": "示例快递提醒：您有一笔消费18.00元待查收。",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "sms_no_bank_signature"
+    }
+  },
+  {
+    "id": "neg_unsupported_package",
+    "description": "Unknown app package is rejected at carrier allowlist boundary",
+    "packageName": "com.example.unknown",
+    "title": "银行通知",
+    "body": "您尾号1001的银行卡消费50.00元",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "unsupported_package"
+    }
+  },
+  {
+    "id": "neg_alipay_ant_forest",
+    "description": "Alipay Ant Forest social notification is rejected",
+    "packageName": "com.eg.android.AlipayGphone",
+    "title": "支付宝",
+    "body": "你的蚂蚁森林能量成熟了，快来收取50g能量",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "wallet_noise:蚂蚁森林"
+    }
+  },
+  {
+    "id": "neg_alipay_huabei_bill",
+    "description": "Alipay Huabei monthly bill reminder is rejected",
+    "packageName": "com.eg.android.AlipayGphone",
+    "title": "支付宝",
+    "body": "花呗提醒：本月待还500.00元，点击查看花呗账单",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "wallet_noise:花呗账单"
+    }
+  },
+  {
+    "id": "neg_alipay_yuebao_yield",
+    "description": "Alipay Yuebao daily yield broadcast is rejected",
+    "packageName": "com.eg.android.AlipayGphone",
+    "title": "支付宝",
+    "body": "余额宝昨日收益+1.25元，累计收益120.50元",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "wallet_noise:昨日收益"
+    }
+  },
+  {
+    "id": "neg_alipay_standalone_refund",
+    "description": "Alipay standalone refund arrival must be ignored so it never inflates INCOME",
+    "packageName": "com.eg.android.AlipayGphone",
+    "title": "退款通知",
+    "body": "退款到账28.50元，已原路退回",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "wallet_refund_arrival_ignored"
+    }
+  },
+  {
+    "id": "neg_wechat_friend_chat",
+    "description": "WeChat friend chat mentioning payment verb and amount is strictly rejected",
+    "packageName": "com.tencent.mm",
+    "title": "示例好友",
+    "body": "我刚刚已支付88.00元，一会儿转你",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "wechat_not_payment_sender"
+    }
+  },
+  {
+    "id": "neg_wechat_group_chat_spoof",
+    "description": "WeChat group chat spoofing 微信支付 text in body is strictly rejected",
+    "packageName": "com.tencent.mm",
+    "title": "示例项目群(6)",
+    "body": "微信支付已支付66.00元截图发你了",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "wechat_not_payment_sender"
+    }
+  },
+  {
+    "id": "neg_wechat_standalone_refund",
+    "description": "WeChat standalone refund arrival must be ignored so it never inflates INCOME",
+    "packageName": "com.tencent.mm",
+    "title": "微信支付",
+    "body": "微信支付：退款到账18.80元，已退回零钱",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "wallet_refund_arrival_ignored"
+    }
+  }
+]

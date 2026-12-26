@@ -1,0 +1,225 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.core
+
+import com.evenau25.qingjian.core.bank.BankNotificationApp
+import com.evenau25.qingjian.core.bank.BankNotificationParser
+import com.evenau25.qingjian.pbt.SyntheticArbs
+import com.evenau25.qingjian.pbt.runBugProperty
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
+import io.kotest.matchers.shouldBe
+import io.kotest.property.Arb
+import io.kotest.property.arbitrary.element
+import io.kotest.property.arbitrary.int
+import io.kotest.property.arbitrary.of
+import io.kotest.property.checkAll
+import org.junit.Test
+import java.time.Instant
+import java.time.ZoneId
+
+/**
+ * Property-based tests for M3 expanded notification sources (`BUG-BANK-07`):
+ * - Newly added banks (CGB/HXB/BOB/BOS/NBCB/JSB/CZB/WeBank) & generic `【XX银行】` SMS fallback.
+ * - Alipay payment/receipt notifications (default ON) & noise rejection (Ant Forest/promos).
+ * - Opt-in WeChat payment notifications (default OFF) & strict chat-message rejection.
+ */
+class ExpandedBankAndWalletNotifyPropertyTest {
+    private val zone = ZoneId.of("Asia/Shanghai")
+    private val postedAtMs = Instant.parse("2026-12-24T08:30:00Z").toEpochMilli()
+
+    @Test
+    fun `BUG-BANK-07 defaultEnabledIds includes Alipay and new banks while keeping WeChat opt-in OFF`() {
+        (BankNotificationApp.ALIPAY_NOTIFY.id in BankNotificationApp.defaultEnabledIds).shouldBeTrue()
+        (BankNotificationApp.CGB.id in BankNotificationApp.defaultEnabledIds).shouldBeTrue()
+        (BankNotificationApp.WECHAT_NOTIFY.id in BankNotificationApp.defaultEnabledIds).shouldBeFalse()
+        (BankNotificationApp.WECHAT_NOTIFY.id in BankNotificationApp.v2AddedDefaultIds).shouldBeFalse()
+    }
+
+    @Test
+    fun `BUG-BANK-07 generic regional bank SMS parses cleanly and still blocks OTP and promo SMS`() = runBugProperty(
+        bugId = "BUG-BANK-07",
+        testName = "generic_regional_bank_sms_fallback",
+    ) { config ->
+        val localBankArb = Arb.of("南京银行", "杭州银行", "成都农商银行", "广州农商行", "长沙银行", "苏州银行")
+        checkAll(config, localBankArb, Arb.int(1000..9999), SyntheticArbs.realisticBillCents()) { bankName, tailNum, cents ->
+            val tail = tailNum.toString()
+            val body = "【$bankName】您尾号${tail}的储蓄卡12月24日10:15快捷支付${Money.format(cents)}元，余额12345.67元。"
+            val res = BankNotificationParser.parse("com.oplus.mms", "10690000", body, postedAtMs, zone)
+            res.reason shouldBe "matched_expense"
+            val p = res.parsed.shouldNotBeNull()
+            p.bankName shouldBe bankName
+            p.amountCents shouldBe cents
+            p.cardTail shouldBe tail
+            p.direction shouldBe Direction.EXPENSE
+
+            val otp = "【$bankName】验证码519820，切勿泄露，本次支付${Money.format(cents)}元。"
+            BankNotificationParser.parse("com.oplus.mms", "10690000", otp, postedAtMs, zone).parsed.shouldBeNull()
+        }
+    }
+
+    @Test
+    fun `BUG-BANK-07 Alipay and WeChat wallet notifications parse real bills and strictly reject chat or Ant Forest`() = runBugProperty(
+        bugId = "BUG-BANK-07",
+        testName = "alipay_and_wechat_wallet_notification_parsing_and_chat_rejection",
+    ) { config ->
+        val chatSenderArb = Arb.of("张三", "产品讨论群", "家庭群(5)", "快递小哥", "老板")
+        val alipayNoiseArb = Arb.of(
+            "你的蚂蚁森林能量成熟了，快来收取50g能量",
+            "好友给你浇水了，领10元优惠券即将过期",
+            "支付宝登录提醒：如非本人操作请修改密码",
+        )
+
+        checkAll(config, SyntheticArbs.realisticBillCents(), chatSenderArb, alipayNoiseArb) { cents, sender, alipayNoise ->
+            val amt = Money.format(cents)
+
+            // Alipay expense notification (e.g. subway auto-debit / scan pay / Huabei)
+            val alipayExp = BankNotificationParser.parse(
+                packageName = PaymentApps.ALIPAY,
+                title = "交易提醒",
+                body = "你有一笔${amt}元的支出，付款方式：花呗，商户：上海地铁乘车码",
+                postedAtMs = postedAtMs,
+                zoneId = zone,
+            )
+            alipayExp.reason shouldBe "matched_expense"
+            alipayExp.parsed.shouldNotBeNull().amountCents shouldBe cents
+            alipayExp.parsed!!.direction shouldBe Direction.EXPENSE
+
+            // Alipay income notification
+            val alipayInc = BankNotificationParser.parse(
+                packageName = PaymentApps.ALIPAY,
+                title = "收款通知",
+                body = "支付宝到账${amt}元，已存入余额",
+                postedAtMs = postedAtMs,
+                zoneId = zone,
+            )
+            alipayInc.reason shouldBe "matched_income"
+            alipayInc.parsed.shouldNotBeNull().amountCents shouldBe cents
+            alipayInc.parsed!!.direction shouldBe Direction.INCOME
+
+            // Alipay noise MUST be rejected
+            BankNotificationParser.parse(
+                packageName = PaymentApps.ALIPAY,
+                title = "支付宝",
+                body = alipayNoise,
+                postedAtMs = postedAtMs,
+                zoneId = zone,
+            ).parsed.shouldBeNull()
+
+            // WeChat Pay genuine notification -> parsed cleanly
+            val wechatExp = BankNotificationParser.parse(
+                packageName = PaymentApps.WECHAT,
+                title = "微信支付",
+                body = "微信支付：已支付¥$amt，商户：瑞幸咖啡",
+                postedAtMs = postedAtMs,
+                zoneId = zone,
+            )
+            wechatExp.reason shouldBe "matched_expense"
+            wechatExp.parsed.shouldNotBeNull().amountCents shouldBe cents
+            wechatExp.parsed!!.direction shouldBe Direction.EXPENSE
+
+            val wechatInc = BankNotificationParser.parse(
+                packageName = PaymentApps.WECHAT,
+                title = "微信收款助手",
+                body = "微信收款到账${amt}元",
+                postedAtMs = postedAtMs,
+                zoneId = zone,
+            )
+            wechatInc.reason shouldBe "matched_income"
+            wechatInc.parsed.shouldNotBeNull().amountCents shouldBe cents
+            wechatInc.parsed!!.direction shouldBe Direction.INCOME
+
+            // Ordinary WeChat friend/group chat mentioning payment words MUST be rejected!
+            val chatFake1 = BankNotificationParser.parse(
+                packageName = PaymentApps.WECHAT,
+                title = sender,
+                body = "我刚刚已支付${amt}元，一会儿转你",
+                postedAtMs = postedAtMs,
+                zoneId = zone,
+            )
+            chatFake1.parsed.shouldBeNull()
+            chatFake1.reason shouldBe "wechat_not_payment_sender"
+
+            val chatFake2 = BankNotificationParser.parse(
+                packageName = PaymentApps.WECHAT,
+                title = sender,
+                body = "微信支付已支付${amt}元截图发你了",
+                postedAtMs = postedAtMs,
+                zoneId = zone,
+            )
+            chatFake2.parsed.shouldBeNull()
+            chatFake2.reason shouldBe "wechat_not_payment_sender"
+        }
+    }
+
+    @Test
+    fun `BUG-016 wallet parser rejects Huabei or Yuebao promos and ignores standalone wallet refund arrivals`() =
+        runBugProperty(
+            bugId = "BUG-016",
+            testName = "wallet_huabei_yuebao_noise_and_refund_arrival_handling",
+        ) { config ->
+            val walletPromoArb = Arb.of(
+                "花呗提醒：本月待还500.00元，点击查看花呗账单",
+                "余额宝昨日收益+1.25元，累计收益120.50元",
+                "余额宝七日年化2.15%，体验金1000.00元已到账",
+                "花呗额度已开放申请，免息券等你拿",
+            )
+            val walletRefundArb = Arb.of(
+                PaymentApps.ALIPAY to ("退款通知" to "退款到账28.50元，已原路退回"),
+                PaymentApps.ALIPAY to ("交易提醒" to "商家已退款50.00元，退回花呗"),
+                PaymentApps.WECHAT to ("微信支付" to "微信支付：退款到账18.80元，已退回零钱"),
+                PaymentApps.WECHAT to ("微信支付" to "退款成功：¥36.00已退回银行卡"),
+            )
+
+            checkAll(config, SyntheticArbs.realisticBillCents(), walletPromoArb, walletRefundArb) { cents, promo, (refundPkg, refundPair) ->
+                val amt = Money.format(cents)
+
+                // Promos / bill reminders / yield broadcasts must be rejected
+                BankNotificationParser.parse(
+                    packageName = PaymentApps.ALIPAY,
+                    title = "支付宝",
+                    body = promo,
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                ).parsed.shouldBeNull()
+
+                // Standalone wallet refund arrivals must NOT inflate INCOME
+                val refundRes = BankNotificationParser.parse(
+                    packageName = refundPkg,
+                    title = refundPair.first,
+                    body = refundPair.second,
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                )
+                refundRes.parsed.shouldBeNull()
+                refundRes.reason shouldBe "wallet_refund_arrival_ignored"
+
+                // Signed wallet amounts still parse accurately
+                val signedAlipay = BankNotificationParser.parse(
+                    packageName = PaymentApps.ALIPAY,
+                    title = "交易提醒",
+                    body = "花呗扣款¥-${amt}，商户：瑞幸咖啡",
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                )
+                signedAlipay.reason shouldBe "matched_expense"
+                signedAlipay.parsed.shouldNotBeNull().amountCents shouldBe cents
+
+                val signedWechatInc = BankNotificationParser.parse(
+                    packageName = PaymentApps.WECHAT,
+                    title = "微信收款助手",
+                    body = "微信收款到账+${amt}元",
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                )
+                signedWechatInc.reason shouldBe "matched_income"
+                signedWechatInc.parsed.shouldNotBeNull().amountCents shouldBe cents
+            }
+        }
+}

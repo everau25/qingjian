@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">青笺记</string>
+    <string name="overlay_account_chip_format">%1$s · %2$s ▾</string>
+    <string name="overlay_countdown_format">%1$ds 后保存</string>
+    <string name="overlay_meta_auto_format">%1$s · 自动识别</string>
+    <string name="overlay_meta_preview_format">%1$s · 演示预览（不写库）</string>
+</resources>

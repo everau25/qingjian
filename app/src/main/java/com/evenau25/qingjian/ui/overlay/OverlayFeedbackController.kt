@@ -1,0 +1,362 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.ui.overlay
+
+import android.content.Context
+import android.content.res.Configuration
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.WindowManager
+import com.evenau25.qingjian.capture.RecognitionLiveUpdate
+import com.evenau25.qingjian.core.Capture
+import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.ParsedBill
+import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.data.prefs.FeedbackStyle
+import com.evenau25.qingjian.data.prefs.ThemeMode
+import com.evenau25.qingjian.domain.model.Account
+import com.evenau25.qingjian.domain.model.Category
+import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
+import com.evenau25.qingjian.domain.port.CaptureIngestResult
+import com.evenau25.qingjian.domain.port.CaptureUserOverrides
+import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Coordinates [FloatingConfirmOverlay] (when `SYSTEM_ALERT_WINDOW` is granted) and Android 16
+ * [RecognitionLiveUpdate] notifications, enforcing strict feedback-style preferences and
+ * synchronous pre-screenshot overlay teardown.
+ */
+class OverlayFeedbackController(
+    context: Context,
+    private val scope: CoroutineScope,
+    private val liveUpdate: RecognitionLiveUpdate,
+    private val themeModeProvider: () -> ThemeMode,
+    private val feedbackStyleProvider: () -> FeedbackStyle,
+    private val privacyMaskProvider: () -> Boolean = { false },
+    private val categoriesProvider: suspend () -> List<Category>,
+    private val accountsProvider: suspend () -> List<Account>,
+    private val onOpenFullEdit: (PendingCaptureCandidate, CaptureUserOverrides?) -> Unit,
+) : CaptureFeedbackPort {
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val windowManager: WindowManager? = appContext.getSystemService(WindowManager::class.java)
+
+    private data class OverlayRequest(
+        val wm: WindowManager,
+        val candidate: PendingCaptureCandidate,
+        val countdownSec: Int,
+        val isDryRun: Boolean,
+        val onCommit: (CaptureUserOverrides?) -> Unit,
+        val onDismiss: () -> Unit,
+        val onHandoff: () -> Unit,
+        val onFullEdit: (PendingCaptureCandidate, CaptureUserOverrides?) -> Unit,
+    )
+
+    private val presentation = OverlayPresentationController<OverlayRequest>(
+        isDryRun = { it.isDryRun },
+        isManualMode = { it.countdownSec <= 0 },
+    )
+
+    @Volatile
+    private var activeOverlay: FloatingConfirmOverlay? = null
+
+    override fun showLoading(taskId: Long, message: String) {
+        if (feedbackStyleProvider() != FeedbackStyle.OVERLAY_ONLY) {
+            liveUpdate.showLoading(message, privacyMask = privacyMaskProvider())
+        }
+    }
+
+    override fun showPendingOverlay(
+        taskId: Long,
+        candidate: PendingCaptureCandidate,
+        countdownSec: Int,
+        onCommit: (CaptureUserOverrides?) -> Unit,
+        onDismiss: () -> Unit,
+        onHandoffToFullEdit: () -> Unit,
+    ) {
+        val style = feedbackStyleProvider()
+        val wm = windowManager
+        val canDraw = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
+        if (style == FeedbackStyle.LIVE_ONLY || wm == null || !canDraw) {
+            // Gracefully fall back to immediate commit so Live Update notification owns feedback.
+            onCommit(null)
+            return
+        }
+        presentOverlay(
+            wm = wm,
+            candidate = candidate,
+            countdownSec = countdownSec,
+            isDryRun = false,
+            onCommit = onCommit,
+            onDismiss = onDismiss,
+            onHandoff = onHandoffToFullEdit,
+            onFullEdit = { cand, overrides ->
+                liveUpdate.cancel()
+                onHandoffToFullEdit()
+                onOpenFullEdit(cand, overrides)
+            },
+        )
+    }
+
+    override fun showSavedFeedback(saved: CaptureIngestResult.Saved) {
+        if (feedbackStyleProvider() != FeedbackStyle.OVERLAY_ONLY) {
+            liveUpdate.showSaved(saved.summary, privacyMask = privacyMaskProvider())
+        } else {
+            liveUpdate.cancel()
+        }
+    }
+
+    override fun showTerminalNotice(message: String) {
+        if (feedbackStyleProvider() != FeedbackStyle.OVERLAY_ONLY) {
+            liveUpdate.showNotice(message, privacyMask = privacyMaskProvider())
+        } else {
+            liveUpdate.cancel()
+        }
+    }
+
+    override fun setOverlayHiddenForScreenshot(hidden: Boolean): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return setHiddenOnMain(hidden)
+        }
+        val changed = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                changed.set(setHiddenOnMain(hidden))
+            } finally {
+                latch.countDown()
+            }
+        }
+        runCatching { latch.await(300L, TimeUnit.MILLISECONDS) }
+        return changed.get()
+    }
+
+    /** Synchronously tears down any visible overlay on the main thread (never used for screenshot hide). */
+    fun dismissImmediate(notifyDismiss: Boolean = true): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return dismissOnMainLocked(notifyDismiss)
+        }
+        val wasVisible = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                wasVisible.set(dismissOnMainLocked(notifyDismiss))
+            } finally {
+                latch.countDown()
+            }
+        }
+        runCatching { latch.await(400L, TimeUnit.MILLISECONDS) }
+        return wasVisible.get()
+    }
+
+    /** Shows a non-destructive preview card and optional Live Update notification without writing DB. */
+    fun showDryRunPreview(countdownSec: Int): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper() && presentation.isOccupiedByRealItem()) {
+            return false
+        }
+        val canDraw = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
+        val wm = windowManager
+        val now = System.currentTimeMillis()
+        if (feedbackStyleProvider() != FeedbackStyle.OVERLAY_ONLY) {
+            liveUpdate.showPreview(privacyMask = privacyMaskProvider())
+        }
+        if (!canDraw || wm == null) return false
+        val sample = PendingCaptureCandidate(
+            eventKey = null,
+            capture = Capture(Source.OCR, "payment_auto:${PaymentApps.WECHAT}", "演示预览", now),
+            bill = ParsedBill(
+                amountCents = 2850L,
+                direction = Direction.EXPENSE,
+                merchant = "瑞幸咖啡（演示）",
+                category = "餐饮美食",
+                occurredAt = now,
+                transactionId = null,
+                reliable = true,
+                reason = "dry_run",
+            ),
+            ledgerId = 0L,
+            type = TransactionKind.EXPENSE,
+            amountCents = 2850L,
+            categoryId = null,
+            categoryName = "餐饮美食",
+            accountId = null,
+            accountName = "微信零钱",
+            merchant = "瑞幸咖啡（演示）",
+            note = "演示预览（不会写入账本）",
+            occurredAtMs = now,
+            timeExplicit = true,
+            reviewState = TransactionReviewState.POSTED,
+        )
+        presentOverlay(
+            wm = wm,
+            candidate = sample,
+            countdownSec = countdownSec.coerceAtLeast(0),
+            isDryRun = true,
+            onCommit = { activeOverlay = null },
+            onDismiss = { activeOverlay = null },
+            onHandoff = { activeOverlay = null },
+            onFullEdit = { _, _ -> activeOverlay = null },
+        )
+        return true
+    }
+
+    private fun presentOverlay(
+        wm: WindowManager,
+        candidate: PendingCaptureCandidate,
+        countdownSec: Int,
+        isDryRun: Boolean,
+        onCommit: (CaptureUserOverrides?) -> Unit,
+        onDismiss: () -> Unit,
+        onHandoff: () -> Unit,
+        onFullEdit: (PendingCaptureCandidate, CaptureUserOverrides?) -> Unit,
+    ) {
+        val request = OverlayRequest(wm, candidate, countdownSec.coerceAtLeast(0), isDryRun, onCommit, onDismiss, onHandoff, onFullEdit)
+        mainHandler.post {
+            when (
+                val plan = presentation.onPresent(
+                    request = request,
+                    activeOverlayUserInteracting = activeOverlay?.isUserInteracting == true,
+                )
+            ) {
+                OverlayPresentationController.PresentPlan.IgnoreDryRun -> Unit
+                is OverlayPresentationController.PresentPlan.StartLoad -> {
+                    launchOverlayView(plan.item, plan.loadToken)
+                }
+                is OverlayPresentationController.PresentPlan.CommitActiveAndStartLoad -> {
+                    val prev = activeOverlay
+                    activeOverlay = null
+                    if (plan.toCommitWasDryRun) {
+                        prev?.dismissImmediate(notifyDismiss = false)
+                    } else if (prev != null && !prev.commitImmediate()) {
+                        plan.toCommit.onCommit(null)
+                    } else if (prev == null) {
+                        plan.toCommit.onCommit(null)
+                    }
+                    launchOverlayView(plan.toShow, plan.loadToken)
+                }
+                OverlayPresentationController.PresentPlan.Enqueued -> Unit
+                is OverlayPresentationController.PresentPlan.CommitEvictedAndEnqueue -> {
+                    if (!plan.evictedToCommit.isDryRun) {
+                        plan.evictedToCommit.onCommit(null)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchOverlayView(request: OverlayRequest, loadToken: Long) {
+        scope.launch(Dispatchers.IO) {
+            val cats = runCatching { categoriesProvider() }.getOrDefault(emptyList())
+            val accs = runCatching { accountsProvider() }.getOrDefault(emptyList())
+            val dark = resolveDark()
+            val privacyMask = privacyMaskProvider()
+            mainHandler.post {
+                if (!presentation.isLoadCurrent(request, loadToken)) return@post
+                val overlay = FloatingConfirmOverlay(
+                    context = appContext,
+                    windowManager = request.wm,
+                    candidate = request.candidate,
+                    countdownSec = request.countdownSec,
+                    darkTheme = dark,
+                    privacyMaskEnabled = privacyMask,
+                    isDryRun = request.isDryRun,
+                    categories = cats,
+                    accounts = accs,
+                    onCommit = { overrides ->
+                        activeOverlay = null
+                        request.onCommit(overrides)
+                        showNextQueuedIfAny(request)
+                    },
+                    onDismiss = {
+                        activeOverlay = null
+                        request.onDismiss()
+                        showNextQueuedIfAny(request)
+                    },
+                    onOpenFullEdit = { cand, overrides ->
+                        activeOverlay = null
+                        request.onFullEdit(cand, overrides)
+                        showNextQueuedIfAny(request)
+                    },
+                )
+                val shown = overlay.show()
+                when (val outcome = presentation.onLoadFinished(request, loadToken, showSucceeded = shown)) {
+                    OverlayPresentationController.LoadCompleteAction.StaleIgnored -> {
+                        if (shown) overlay.dismissImmediate(notifyDismiss = false)
+                    }
+                    is OverlayPresentationController.LoadCompleteAction.Mounted -> {
+                        activeOverlay = overlay
+                        if (outcome.hiddenForScreenshot) {
+                            overlay.setTemporarilyHidden(true)
+                        }
+                    }
+                    is OverlayPresentationController.LoadCompleteAction.ShowFailed -> {
+                        if (outcome.commitFallback) request.onCommit(null)
+                        if (outcome.nextToLoad != null && outcome.nextLoadToken != null) {
+                            launchOverlayView(outcome.nextToLoad, outcome.nextLoadToken)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showNextQueuedIfAny(settled: OverlayRequest) {
+        val next = presentation.onActiveSettled(settled) ?: return
+        launchOverlayView(next.item, next.loadToken)
+    }
+
+    private fun setHiddenOnMain(hidden: Boolean): Boolean {
+        val changed = presentation.setHiddenForScreenshot(hidden)
+        val viewChanged = activeOverlay?.setTemporarilyHidden(hidden) == true
+        return changed || viewChanged
+    }
+
+    private fun dismissOnMainLocked(notifyDismiss: Boolean): Boolean {
+        val current = activeOverlay
+        activeOverlay = null
+        val plan = presentation.onDismissAll()
+        val first = plan.drained.firstOrNull()
+        if (current == null) {
+            if (plan.hadLoading && notifyDismiss) {
+                if (first != null && !first.isDryRun) {
+                    liveUpdate.cancel()
+                    first.onHandoff()
+                }
+                plan.drained.drop(1).filterNot { it.isDryRun }.forEach { it.onCommit(null) }
+                return true
+            }
+            plan.drained.filterNot { it.isDryRun }.forEach { it.onCommit(null) }
+            return false
+        }
+        val wasVisible = current.dismissImmediate(notifyDismiss = false)
+        if (wasVisible && notifyDismiss && first != null && !first.isDryRun) {
+            liveUpdate.cancel()
+            first.onHandoff()
+        }
+        plan.drained.drop(1).filterNot { it.isDryRun }.forEach { it.onCommit(null) }
+        return wasVisible
+    }
+
+    private fun resolveDark(): Boolean = when (themeModeProvider()) {
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+        ThemeMode.SYSTEM -> {
+            val night = appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+            night == Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+}

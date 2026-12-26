@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Yuebao brand mark (#FF5A00 rounded badge with golden coin-ingot motif) -->
+    <path
+        android:fillColor="#FF5A00"
+        android:pathData="M 6.6 2 L 17.4 2 A 4.6 4.6 0 0 1 22 6.6 L 22 17.4 A 4.6 4.6 0 0 1 17.4 22 L 6.6 22 A 4.6 4.6 0 0 1 2 17.4 L 2 6.6 A 4.6 4.6 0 0 1 6.6 2 Z" />
+    <path
+        android:fillColor="#FFE066"
+        android:pathData="M 8.2 11.4 C 8.2 8.2 9.8 6.4 12.0 6.4 C 14.2 6.4 15.8 8.2 15.8 11.4 Z" />
+    <path
+        android:fillColor="#FF5A00"
+        android:pathData="M 11.1 8.3 L 12.9 8.3 L 12.9 10.1 L 11.1 10.1 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M 5.0 10.6 C 6.4 10.4 7.7 11.1 9.0 11.7 C 10.8 12.4 13.2 12.4 15.0 11.7 C 16.3 11.1 17.6 10.4 19.0 10.6 C 19.5 10.7 19.7 11.4 19.4 12.1 C 18.4 14.6 16.7 16.9 14.6 17.5 C 13.2 17.9 10.8 17.9 9.4 17.5 C 7.3 16.9 5.6 14.6 4.6 12.1 C 4.3 11.4 4.5 10.7 5.0 10.6 Z" />
+</vector>

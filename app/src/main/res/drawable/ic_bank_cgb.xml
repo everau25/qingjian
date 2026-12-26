@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- China Guangfa Bank (#C8161D crimson three-petal triangular Mobius knot) -->
+    <path
+        android:fillColor="#C8161D"
+        android:pathData="M 9.7 7.6 C 10.6 4.3 11.3 3.1 12.4 3.1 C 13.8 3.1 14.8 4.7 19.6 13.2 C 20.4 14.6 19.8 16.2 18.2 16.2 L 14.2 16.2 L 15.6 13.6 L 12.2 7.4 L 11.1 9.2 Z" />
+    <path
+        android:fillColor="#C8161D"
+        android:pathData="M 17.83 13.71 C 20.23 16.14 20.92 17.34 20.37 18.3 C 19.67 19.51 17.79 19.57 8.03 19.48 C 6.41 19.47 5.33 18.15 6.13 16.77 L 8.13 13.31 L 9.68 15.82 L 16.75 15.97 L 15.74 14.12 Z" />
+    <path
+        android:fillColor="#C8161D"
+        android:pathData="M 8.47 17.69 C 5.17 18.56 3.78 18.56 3.23 17.6 C 2.53 16.39 3.41 14.73 8.37 6.32 C 9.19 4.93 10.87 4.65 11.67 6.03 L 13.67 9.49 L 10.72 9.58 L 7.05 15.63 L 9.16 15.68 Z" />
+</vector>

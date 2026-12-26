@@ -1,0 +1,380 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.core
+
+import com.evenau25.qingjian.core.bank.BankNotificationParser
+import com.evenau25.qingjian.pbt.SyntheticArbs
+import com.evenau25.qingjian.pbt.runBugProperty
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
+import io.kotest.matchers.shouldBe
+import io.kotest.property.Arb
+import io.kotest.property.arbitrary.element
+import io.kotest.property.arbitrary.long
+import io.kotest.property.arbitrary.of
+import io.kotest.property.checkAll
+import org.junit.Test
+import java.time.Instant
+import java.time.ZoneId
+
+/**
+ * Full-channel discount extraction & false-positive rejection tests covering:
+ * - All 11 OCR platforms (Alipay, WeChat, Taobao/Flash Buy, Meituan, Meituan Waimai,
+ *   Dianping, JD, PDD, Douyin, Douyin Mall, ABC Bank).
+ * - Bank & Wallet notifications (applied 立减金/优惠券 vs promo pushes, 实付 priority,
+ *   parenthetical net debit without double-subtraction, transfer/income zero-discount).
+ * - Strict rejection of promo/ad banners, prepaid E-cards, fee lines, transfers, income, refunds.
+ */
+class DiscountExtractionPropertyTest {
+    private val nowMs = Instant.parse("2026-12-26T04:30:00Z").toEpochMilli()
+    private val zone = ZoneId.of("Asia/Shanghai")
+
+    @Test
+    fun `PHASE2-OCR-01 all 11 OCR platforms extract exact applied discountCents without regressing primary amountCents`() =
+        runBugProperty(
+            bugId = "PHASE2-OCR-01",
+            testName = "all_11_platforms_applied_discount_extraction",
+        ) { config ->
+            data class PlatformSample(
+                val pkg: String,
+                val buildLines: (actual: Long, discount: Long) -> List<LocalOcrLine>,
+            )
+
+            val samples = listOf(
+                // 1. Alipay NFC 碰一下立减 + explicit 订单金额 cross-check
+                PlatformSample(PaymentApps.ALIPAY) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("碰一下支付成功", 320, 200, 440, 50),
+                        SyntheticArbs.ocrLine("青禾茶舍", 340, 280, 320, 44),
+                        SyntheticArbs.ocrLine("¥${Money.format(a)}", 300, 370, 360, 84),
+                        SyntheticArbs.ocrLine("碰一下立减 -¥${Money.format(d)}", 240, 490, 520, 40),
+                        SyntheticArbs.ocrLine("订单金额 ¥${Money.format(a + d)}", 240, 560, 520, 40),
+                        SyntheticArbs.ocrLine("完成", 440, 1800, 200, 52),
+                    )
+                },
+                // 2. WeChat 优惠说明 / 立减金抵扣
+                PlatformSample(PaymentApps.WECHAT) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("支付成功", 360, 200, 280, 50),
+                        SyntheticArbs.ocrLine("便利蜂门店", 320, 290, 340, 44),
+                        SyntheticArbs.ocrLine("¥${Money.format(a)}", 300, 380, 360, 84),
+                        SyntheticArbs.ocrLine("优惠说明 微信支付立减金抵扣${Money.format(d)}元", 180, 500, 720, 40),
+                        SyntheticArbs.ocrLine("完成", 440, 1800, 200, 52),
+                    )
+                },
+                // 3. Taobao / Flash Buy inline paired "已优惠¥D 实付¥A"
+                PlatformSample(PaymentApps.TAOBAO) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("订单支付成功", 320, 200, 340, 50),
+                        SyntheticArbs.ocrLine("青禾旗舰店", 120, 300, 360, 44),
+                        SyntheticArbs.ocrLine("商品小计 ¥${Money.format(a + d + 300L)}", 120, 400, 560, 40),
+                        SyntheticArbs.ocrLine("配送费 ¥3.00", 120, 460, 360, 40),
+                        SyntheticArbs.ocrLine("已优惠¥${Money.format(d)} 实付¥${Money.format(a)}", 120, 540, 720, 48),
+                    )
+                },
+                // 4. Meituan itemized 美团神券 -¥D (with bare 满30减8 tag that must NOT double-count)
+                PlatformSample(PaymentApps.MEITUAN) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("老王牛肉面(高新店)", 120, 300, 460, 44),
+                        SyntheticArbs.ocrLine("美团神券 -¥${Money.format(d)}", 120, 420, 500, 40),
+                        SyntheticArbs.ocrLine("满30减8", 120, 470, 240, 36),
+                        SyntheticArbs.ocrLine("实付 ¥${Money.format(a)}", 120, 540, 420, 48),
+                    )
+                },
+                // 5. Meituan Waimai summary 已优惠 overrides itemized children (no double counting)
+                PlatformSample(PaymentApps.MEITUAN_WAIMAI) { a, d ->
+                    val half = (d / 2L).coerceAtLeast(1L)
+                    val rest = (d - half).coerceAtLeast(1L)
+                    listOf(
+                        SyntheticArbs.ocrLine("商家已接单", 120, 200, 320, 50),
+                        SyntheticArbs.ocrLine("味千拉面(软件园店)", 120, 300, 460, 44),
+                        SyntheticArbs.ocrLine("店铺满减 -¥${Money.format(half)}", 120, 400, 460, 40),
+                        SyntheticArbs.ocrLine("美团红包 -¥${Money.format(rest)}", 120, 460, 460, 40),
+                        SyntheticArbs.ocrLine("已优惠 ¥${Money.format(d)}", 120, 540, 420, 42),
+                        SyntheticArbs.ocrLine("实付 ¥${Money.format(a)}", 560, 540, 380, 46),
+                    )
+                },
+                // 6. Dianping 买单立减
+                PlatformSample(PaymentApps.DIANPING) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("买单成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("大龙燚火锅(中心店)", 120, 300, 460, 44),
+                        SyntheticArbs.ocrLine("买单立减 -¥${Money.format(d)}", 120, 420, 500, 40),
+                        SyntheticArbs.ocrLine("实付 ¥${Money.format(a)}", 120, 520, 420, 48),
+                    )
+                },
+                // 7. JD 京东支付立减 / 优惠券 (with E-card ignored)
+                PlatformSample(PaymentApps.JD) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("京东自营官方店", 120, 300, 420, 44),
+                        SyntheticArbs.ocrLine("京东E卡 -¥10.00", 120, 400, 420, 40),
+                        SyntheticArbs.ocrLine("京豆抵扣 -¥${Money.format(d)}", 120, 460, 460, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥${Money.format(a)}", 120, 540, 420, 48),
+                    )
+                },
+                // 8. PDD 多多支付立减 + noisy promo banners ignored
+                PlatformSample(PaymentApps.PINDUODUO) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("青禾果园", 120, 300, 340, 44),
+                        SyntheticArbs.ocrLine("多多支付立减 -¥${Money.format(d)}", 120, 400, 520, 40),
+                        SyntheticArbs.ocrLine("拆红包领50元现金奖励", 120, 480, 560, 40),
+                        SyntheticArbs.ocrLine("实付 ¥${Money.format(a)}", 120, 560, 420, 48),
+                    )
+                },
+                // 9. Douyin 优惠明细 summary
+                PlatformSample(PaymentApps.DOUYIN) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("星辰服饰旗舰店", 120, 300, 420, 44),
+                        SyntheticArbs.ocrLine("优惠明细 -¥${Money.format(d)}", 120, 420, 480, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥${Money.format(a)}", 120, 520, 420, 48),
+                    )
+                },
+                // 10. Douyin Mall 抖音月付立减
+                PlatformSample(PaymentApps.DOUYIN_MALL) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("订单支付成功", 320, 200, 340, 50),
+                        SyntheticArbs.ocrLine("极光数码专营店", 120, 300, 420, 44),
+                        SyntheticArbs.ocrLine("抖音支付立减 -¥${Money.format(d)}", 120, 420, 520, 40),
+                        SyntheticArbs.ocrLine("实付款 ¥${Money.format(a)}", 120, 520, 420, 48),
+                    )
+                },
+                // 11. ABC Bank UnionPay scan payment with 农行立减
+                PlatformSample(PaymentApps.ABC_BANK) { a, d ->
+                    listOf(
+                        SyntheticArbs.ocrLine("支付成功", 320, 200, 280, 50),
+                        SyntheticArbs.ocrLine("星巴克咖啡", 300, 280, 320, 44),
+                        SyntheticArbs.ocrLine("实付金额 ¥${Money.format(a)}", 180, 380, 480, 48),
+                        SyntheticArbs.ocrLine("农行立减 ¥${Money.format(d)}", 180, 460, 460, 40),
+                        SyntheticArbs.ocrLine("订单金额 ¥${Money.format(a + d)}", 180, 530, 480, 40),
+                    )
+                },
+            )
+
+            checkAll(
+                config,
+                Arb.element(samples),
+                Arb.long(100L..80_000L),
+                Arb.long(2L..5_000L),
+            ) { sample, actualCents, discountCents ->
+                val parsed = LocalOcrBillParser.parse(
+                    lines = sample.buildLines(actualCents, discountCents),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${sample.pkg}",
+                ).shouldNotBeNull()
+                parsed.reliable.shouldBeTrue()
+                parsed.direction shouldBe Direction.EXPENSE
+                parsed.amountCents shouldBe actualCents
+                parsed.discountCents shouldBe discountCents
+            }
+        }
+
+    @Test
+    fun `PHASE2-OCR-02 promo banners prepaid cards delivery fees transfers income and refunds yield strictly zero discount`() =
+        runBugProperty(
+            bugId = "PHASE2-OCR-02",
+            testName = "ocr_discount_false_positive_immunity",
+        ) { config ->
+            val fakePromoLines = Arb.of(
+                "花呗立减最高88元",
+                "碰一下随机立减最高88元",
+                "点击领取随机红包 3.88元",
+                "下笔满10减2",
+                "满100减20",
+                "5元立减券 (10张0.5元)",
+                "限时奖励 下次支付可抵扣0.01元",
+                "开通美团月付立减5元",
+                "开通京东白条立减20元",
+                "开通抖音月付立减10元",
+                "拼单返现 ¥12.00",
+                "全额返 ¥35.00",
+                "拆红包领50元",
+                "抽免单最高100元",
+                "券后价 ¥19.90",
+                "预估到手价 ¥18.00",
+                "京东E卡 -¥20.00",
+                "礼品卡抵扣 -¥15.00",
+                "猫超卡 -¥10.00",
+                "储值卡 -¥25.00",
+                "余额抵扣 -¥10.00",
+                "手续费优惠 -¥2.00",
+                "商品总价 ¥50.00",
+                "商品小计 ¥45.00",
+                "零钱通收益 1.25元",
+                "已存入零钱，可用于发红包",
+            )
+
+            checkAll(config, fakePromoLines, Arb.long(500L..20_000L)) { fakeLine, actualCents ->
+                val lines = listOf(
+                    SyntheticArbs.ocrLine("支付成功", 360, 200, 280, 50),
+                    SyntheticArbs.ocrLine("青禾茶舍", 320, 290, 320, 44),
+                    SyntheticArbs.ocrLine("实付款 ¥${Money.format(actualCents)}", 240, 390, 480, 52),
+                    SyntheticArbs.ocrLine(fakeLine, 120, 520, 760, 40),
+                )
+                val parsed = LocalOcrBillParser.parse(
+                    lines = lines,
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.TAOBAO}",
+                ).shouldNotBeNull()
+                parsed.amountCents shouldBe actualCents
+                parsed.discountCents shouldBe 0L
+            }
+
+            // Transfer screen with fee waiver MUST yield discountCents == 0L.
+            val transferParsed = LocalOcrBillParser.parse(
+                lines = listOf(
+                    SyntheticArbs.ocrLine("转账成功", 360, 200, 280, 50),
+                    SyntheticArbs.ocrLine("转账金额 ¥500.00", 200, 340, 500, 50),
+                    SyntheticArbs.ocrLine("手续费优惠 -¥2.00", 200, 430, 500, 40),
+                    SyntheticArbs.ocrLine("已优惠 ¥2.00", 200, 500, 500, 40),
+                ),
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.ABC_BANK}",
+            ).shouldNotBeNull()
+            transferParsed.amountCents shouldBe 50_000L
+            transferParsed.discountCents shouldBe 0L
+
+            // Income screen MUST yield discountCents == 0L.
+            val incomeParsed = LocalOcrBillParser.parse(
+                lines = listOf(
+                    SyntheticArbs.ocrLine("已收钱", 360, 200, 260, 50),
+                    SyntheticArbs.ocrLine("¥128.00", 320, 320, 360, 80),
+                    SyntheticArbs.ocrLine("已存入零钱，可用于发红包", 200, 430, 680, 40),
+                    SyntheticArbs.ocrLine("已优惠 ¥5.00", 200, 510, 400, 40),
+                ),
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = false,
+                origin = "payment_auto:${PaymentApps.WECHAT}",
+            ).shouldNotBeNull()
+            incomeParsed.direction shouldBe Direction.INCOME
+            incomeParsed.discountCents shouldBe 0L
+
+            // Partial refund screen MUST yield discountCents == 0L.
+            val refundParsed = LocalOcrBillParser.parse(
+                lines = listOf(
+                    SyntheticArbs.ocrLine("已部分退款", 320, 200, 320, 50),
+                    SyntheticArbs.ocrLine("原付款金额 ¥100.00", 180, 320, 520, 44),
+                    SyntheticArbs.ocrLine("累计退款 ¥20.00", 180, 400, 480, 44),
+                    SyntheticArbs.ocrLine("已优惠 ¥5.00", 180, 480, 420, 40),
+                    SyntheticArbs.ocrLine("交易单号 42000012345678901234", 180, 560, 680, 40),
+                    SyntheticArbs.ocrLine("支付时间 2026-12-26 12:00:00", 180, 640, 640, 40),
+                ),
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = null,
+                expenseOnly = false,
+                origin = "manual:${PaymentApps.WECHAT}",
+                automatic = false,
+            ).shouldNotBeNull()
+            refundParsed.refund.shouldNotBeNull()
+            refundParsed.discountCents shouldBe 0L
+        }
+
+    @Test
+    fun `PHASE2-NOTIFY-01 bank and wallet notifications extract discounts prioritize 实付 never double-subtract and reject promo pushes`() =
+        runBugProperty(
+            bugId = "PHASE2-NOTIFY-01",
+            testName = "notification_discount_extraction_and_promo_guards",
+        ) { config ->
+            checkAll(config, Arb.long(500L..50_000L), Arb.long(1L..400L)) { actualCents, discountCents ->
+                val grossCents = actualCents + discountCents
+
+                // 1. Bank push with explicit 消费 gross + 优惠 + 实付 actual -> prioritizes 实付!
+                val bankExplicit = BankNotificationParser.parse(
+                    packageName = "com.android.bankabc",
+                    title = "中国农业银行",
+                    body = "您尾号为1375的农行信用卡于12月26日12:26消费${Money.format(grossCents)}元，立减金抵扣${Money.format(discountCents)}元，实付${Money.format(actualCents)}元。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                bankExplicit.amountCents shouldBe actualCents
+                bankExplicit.discountCents shouldBe discountCents
+                bankExplicit.toParsedBill().discountCents shouldBe discountCents
+
+                // 2. Bank push with net debit + parenthetical discount (NO 实付) -> NEVER subtract again!
+                val bankParenthetical = BankNotificationParser.parse(
+                    packageName = "com.icbc",
+                    title = "中国工商银行",
+                    body = "您尾号为8812的工行信用卡于12月26日12:26消费${Money.format(actualCents)}元（已使用优惠券抵扣${Money.format(discountCents)}元），当前余额5000.00元。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                bankParenthetical.amountCents shouldBe actualCents
+                bankParenthetical.discountCents shouldBe discountCents
+
+                // 3. WeChat Pay push mentioning applied 立减金 -> accepted (no longer falsely blocked by noise!)
+                val wechatApplied = BankNotificationParser.parse(
+                    packageName = PaymentApps.WECHAT,
+                    title = "微信支付",
+                    body = "微信支付：已支付¥${Money.format(actualCents)}（微信支付立减金抵扣${Money.format(discountCents)}元）",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                wechatApplied.amountCents shouldBe actualCents
+                wechatApplied.discountCents shouldBe discountCents
+
+                // 4. Alipay push with 实付 + 碰一下立减
+                val alipayApplied = BankNotificationParser.parse(
+                    packageName = PaymentApps.ALIPAY,
+                    title = "交易提醒",
+                    body = "你有一笔实付${Money.format(actualCents)}元的支出，碰一下立减${Money.format(discountCents)}元",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                alipayApplied.amountCents shouldBe actualCents
+                alipayApplied.discountCents shouldBe discountCents
+
+                // 5. Promo pushes mentioning 立减金 / 优惠券 MUST still be rejected!
+                BankNotificationParser.parse(
+                    packageName = "com.android.bankabc",
+                    title = "中国农业银行",
+                    body = "农行信用卡福利活动：消费满100元免费领5元立减金，回T退订。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldBeNull()
+
+                BankNotificationParser.parse(
+                    packageName = PaymentApps.WECHAT,
+                    title = "微信支付",
+                    body = "微信支付：您有2.00元立减金待领取，下次支付可抵扣。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldBeNull()
+
+                // 6. Transfer / Repayment bank notification NEVER gets a discount.
+                val transferNotify = BankNotificationParser.parse(
+                    packageName = "com.icbc",
+                    title = "中国工商银行",
+                    body = "您尾号为8812的储蓄卡转出${Money.format(actualCents)}元，优惠手续费2.00元。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                transferNotify.amountCents shouldBe actualCents
+                transferNotify.discountCents shouldBe 0L
+            }
+        }
+}

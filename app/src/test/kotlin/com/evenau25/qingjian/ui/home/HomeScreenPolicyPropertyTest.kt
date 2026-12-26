@@ -1,0 +1,264 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.ui.home
+
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Budget
+import com.evenau25.qingjian.domain.model.BudgetPeriodType
+import com.evenau25.qingjian.domain.model.Ledger
+import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.model.TransactionSource
+import com.evenau25.qingjian.domain.usecase.BudgetCycleCalculator
+import com.evenau25.qingjian.pbt.runBugProperty
+import com.evenau25.qingjian.ui.state.MainUiState
+import com.evenau25.qingjian.ui.state.TransactionFilter
+import com.evenau25.qingjian.ui.state.computeHomeSummary
+import io.kotest.common.ExperimentalKotest
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
+import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import io.kotest.property.Arb
+import io.kotest.property.Exhaustive
+import io.kotest.property.arbitrary.enum
+import io.kotest.property.arbitrary.int
+import io.kotest.property.arbitrary.long
+import io.kotest.property.arbitrary.set
+import io.kotest.property.checkAll
+import io.kotest.property.exhaustive.boolean
+import io.kotest.property.exhaustive.enum
+import org.junit.Test
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
+
+/**
+ * Property-based & unit tests for `BUG-029` HomeScreen interaction invariants:
+ * - Multi-select (`selectedIds`) clears immediately whenever active ledger, selected month, or
+ *   active filter changes, and stays intact when the scope is unchanged.
+ * - Top-bar search / `X` toggle visual and click semantics stay 100% consistent across all 4
+ *   `(searchExpanded, hasActiveFilter)` states, specifically guaranteeing that after tab switches
+ *   (`searchExpanded == false && hasActiveFilter == true`), clicking `X` clears filters and
+ *   collapses in a single click instead of expanding the search bar.
+ */
+@OptIn(ExperimentalKotest::class)
+class HomeScreenPolicyPropertyTest {
+
+    @Test
+    fun `BUG-029 multi-select clears whenever active ledger, month, or any filter facet changes`() = runBugProperty(
+        bugId = "BUG-029",
+        testName = "home_multiselect_auto_clears_on_scope_change",
+    ) { config ->
+        checkAll(
+            config,
+            Arb.long(1L..10L),
+            Arb.int(2020..2028),
+            Arb.int(1..12),
+            Arb.enum<TransactionKind>(),
+            Arb.set(Arb.long(1L..500L), 1..8),
+        ) { ledgerId, year, month, kind, selected ->
+            val baseMonth = YearMonth.of(year, month)
+            val baseState = MainUiState(
+                activeLedger = Ledger(id = ledgerId, uid = "l-$ledgerId", name = "账本$ledgerId"),
+                selectedMonth = baseMonth,
+                searchQuery = "咖啡",
+                filterKind = kind,
+            )
+            val baseScope = selectionScopeOf(baseState)
+
+            // Same ledger + month + filter keeps current selection intact.
+            reconcileSelectionOnScopeChange(baseScope, baseScope, selected) shouldBe selected
+
+            // Switching active ledger clears selectedIds.
+            val nextLedgerScope = selectionScopeOf(
+                baseState.copy(activeLedger = Ledger(id = ledgerId + 1L, uid = "l-next", name = "另一个账本")),
+            )
+            reconcileSelectionOnScopeChange(baseScope, nextLedgerScope, selected).shouldBeEmpty()
+
+            // Switching selected month clears selectedIds.
+            val nextMonthScope = selectionScopeOf(baseState.copy(selectedMonth = baseMonth.plusMonths(1)))
+            reconcileSelectionOnScopeChange(baseScope, nextMonthScope, selected).shouldBeEmpty()
+
+            // Changing ANY filter facet clears selectedIds.
+            val filterVariants = listOf(
+                baseState.copy(searchQuery = "奶茶"),
+                baseState.copy(searchQuery = ""),
+                baseState.copy(filterKind = null),
+                baseState.copy(filterAccountId = 42L),
+                baseState.copy(filterCategoryId = 7L),
+                baseState.copy(filterMinCents = 1000L),
+                baseState.copy(filterMaxCents = 9000L),
+            )
+            filterVariants.forEach { mutatedState ->
+                val mutatedScope = selectionScopeOf(mutatedState)
+                reconcileSelectionOnScopeChange(baseScope, mutatedScope, selected).shouldBeEmpty()
+            }
+
+            // Clearing active ledger to null also clears selectedIds.
+            val nullLedgerScope = HomeSelectionScope(null, baseMonth, TransactionFilter(searchQuery = "咖啡", kind = kind))
+            reconcileSelectionOnScopeChange(baseScope, nullLedgerScope, selected).shouldBeEmpty()
+        }
+    }
+
+    @Test
+    fun `BUG-029 search toggle X button is 100 percent consistent across all states including tab-return`() = runBugProperty(
+        bugId = "BUG-029",
+        testName = "home_search_toggle_icon_and_action_consistency",
+    ) { config ->
+        val visited = mutableSetOf<Pair<Boolean, Boolean>>()
+
+        checkAll(
+            config.copy(iterations = 4),
+            Exhaustive.boolean(),
+            Exhaustive.boolean(),
+        ) { searchExpanded, hasActiveFilter ->
+            visited += searchExpanded to hasActiveFilter
+
+            val showsCloseIcon = isHomeSearchActive(searchExpanded, hasActiveFilter)
+            val result = resolveHomeSearchToggle(searchExpanded, hasActiveFilter)
+
+            if (showsCloseIcon) {
+                // Clicking `X` MUST ALWAYS collapse (never expand) and clear active filters if present.
+                result.nextSearchExpanded.shouldBeFalse()
+                result.shouldClearFilters shouldBe hasActiveFilter
+
+                // After applying the click action, search is inactive in a single tap.
+                val nextFilterActive = if (result.shouldClearFilters) false else hasActiveFilter
+                isHomeSearchActive(result.nextSearchExpanded, nextFilterActive).shouldBeFalse()
+            } else {
+                // Clicking `Search` MUST expand the search bar and leave filters untouched.
+                result.nextSearchExpanded.shouldBeTrue()
+                result.shouldClearFilters.shouldBeFalse()
+                isHomeSearchActive(result.nextSearchExpanded, hasActiveFilter).shouldBeTrue()
+            }
+        }
+
+        visited.size shouldBe 4
+
+        // Explicit regression check for tab-switch return: searchExpanded=false while filter is active.
+        isHomeSearchActive(searchExpanded = false, hasActiveFilter = true).shouldBeTrue()
+        val tabReturnClick = resolveHomeSearchToggle(searchExpanded = false, hasActiveFilter = true)
+        tabReturnClick shouldBe HomeSearchToggleResult(nextSearchExpanded = false, shouldClearFilters = true)
+    }
+
+    @Test
+    fun `T4-HOME-BUDGET HomeSummaryCard displays weekly-only, monthly-only, or toggleable dual budgets and custom start day`() =
+        runBugProperty(
+            bugId = "T4-HOME-BUDGET",
+            testName = "home_budget_display_mode_weekly_only_and_custom_start_day",
+        ) { config ->
+            val zone = ZoneId.of("Asia/Shanghai")
+            val today = LocalDate.of(2026, 12, 10)
+            val customWindow = BudgetCycleCalculator.resolveMonthlyCycle(today, 15)
+            val naturalWindow = BudgetCycleCalculator.resolveMonthlyCycle(today, 1)
+            val weekWindow = BudgetCycleCalculator.resolveWeeklyCycle(today, DayOfWeek.MONDAY)
+
+            val monthlyItem = BudgetCycleCalculator.evaluateBudget(
+                budget = Budget(id = 1L, ledgerId = 1L, periodType = BudgetPeriodType.MONTHLY, limitCents = 200_000L),
+                spentCents = 50_000L,
+                cycleWindow = customWindow,
+                today = today,
+            )
+            val naturalMonthlyItem = BudgetCycleCalculator.evaluateBudget(
+                budget = Budget(id = 1L, ledgerId = 1L, periodType = BudgetPeriodType.MONTHLY, limitCents = 200_000L),
+                spentCents = 50_000L,
+                cycleWindow = naturalWindow,
+                today = today,
+            )
+            val weeklyItem = BudgetCycleCalculator.evaluateBudget(
+                budget = Budget(id = 2L, ledgerId = 1L, periodType = BudgetPeriodType.WEEKLY, limitCents = 70_000L),
+                spentCents = 14_000L,
+                cycleWindow = weekWindow,
+                today = today,
+            )
+
+            // Exhaustive 8-state check across (hasMonthly, hasWeekly, preferredMode)
+            checkAll(
+                config.copy(iterations = 8),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+                Exhaustive.enum<HomeBudgetDisplayMode>(),
+            ) { hasMonthly, hasWeekly, preferred ->
+                val resolved = resolveHomeBudgetDisplay(
+                    monthlyBudget = if (hasMonthly) monthlyItem else null,
+                    weeklyBudget = if (hasWeekly) weeklyItem else null,
+                    preferredMode = preferred,
+                )
+                when {
+                    hasMonthly && hasWeekly -> {
+                        val d = resolved.shouldNotBeNull()
+                        d.canToggle.shouldBeTrue()
+                        d.activeMode shouldBe preferred
+                        d.activeBudget shouldBe if (preferred == HomeBudgetDisplayMode.WEEKLY) weeklyItem else monthlyItem
+                    }
+                    hasMonthly -> {
+                        val d = resolved.shouldNotBeNull()
+                        d.canToggle.shouldBeFalse()
+                        d.activeMode shouldBe HomeBudgetDisplayMode.MONTHLY
+                        d.activeBudget shouldBe monthlyItem
+                    }
+                    hasWeekly -> {
+                        val d = resolved.shouldNotBeNull()
+                        d.canToggle.shouldBeFalse()
+                        d.activeMode shouldBe HomeBudgetDisplayMode.WEEKLY
+                        d.activeBudget shouldBe weeklyItem
+                    }
+                    else -> resolved.shouldBeNull()
+                }
+            }
+
+            // Title & daily detail formatting
+            formatHomeBudgetTitle(naturalMonthlyItem) shouldBe "月度总预算"
+            formatHomeBudgetTitle(monthlyItem) shouldBe "月度总预算 11.15–12.14"
+            formatHomeBudgetTitle(weeklyItem) shouldBe "每周总预算 12.07–12.13"
+            formatHomeBudgetDetailLine(weeklyItem, privacyMask = false) shouldContain "日均"
+            formatHomeBudgetDetailLine(weeklyItem, privacyMask = true) shouldBe "剩 **** · 日均 ****"
+
+            // computeHomeSummary evaluates custom monthly cycle over allTransactions while keeping natural-month expense total
+            val decTx = Transaction(
+                id = 1L,
+                uid = "h1",
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 12_000L,
+                occurredAtMs = today.atTime(10, 0).atZone(zone).toInstant().toEpochMilli(),
+                source = TransactionSource.MANUAL,
+                reviewState = TransactionReviewState.POSTED,
+            )
+            val novInCustomCycleTx = Transaction(
+                id = 2L,
+                uid = "h2",
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 25_000L,
+                occurredAtMs = LocalDate.of(2026, 11, 20).atTime(10, 0).atZone(zone).toInstant().toEpochMilli(),
+                source = TransactionSource.MANUAL,
+                reviewState = TransactionReviewState.POSTED,
+            )
+            val summary = computeHomeSummary(
+                monthTransactions = listOf(decTx),
+                budgets = listOf(
+                    Budget(id = 1L, ledgerId = 1L, periodType = BudgetPeriodType.MONTHLY, limitCents = 100_000L),
+                    Budget(id = 2L, ledgerId = 1L, periodType = BudgetPeriodType.WEEKLY, limitCents = 50_000L),
+                ),
+                selectedMonth = YearMonth.of(2026, 12),
+                allTransactions = listOf(decTx, novInCustomCycleTx),
+                today = today,
+                zoneId = zone,
+                monthBudgetStartDay = 15,
+                weekStartsOn = DayOfWeek.MONDAY,
+            )
+            summary.netExpenseCents shouldBe 12_000L
+            summary.overallBudget.shouldNotBeNull().spentCents shouldBe 37_000L
+            summary.weeklyOverallBudget.shouldNotBeNull().spentCents shouldBe 12_000L
+        }
+}

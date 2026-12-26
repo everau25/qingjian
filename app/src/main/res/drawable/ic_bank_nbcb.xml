@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Bank of Ningbo (#E87722 warm orange blooming petal arc emblem) -->
+    <path
+        android:fillColor="#E87722"
+        android:pathData="M 10.8 8.7 C 8.7 6.9 9.3 3.3 12.2 2.3 C 15.2 2.6 15.9 6.2 13.3 8.4 C 12.6 7.6 11.4 7.6 10.8 8.7 Z M 14.77 9.84 C 15.83 7.29 19.44 6.74 21.29 9.19 C 21.93 12.14 18.72 13.92 15.83 12.12 C 16.37 11.21 16 10.07 14.77 9.84 Z M 14.91 13.96 C 17.67 14.19 19.3 17.45 17.54 19.97 C 14.94 21.49 12.25 18.98 13.06 15.68 C 14.1 15.91 15.07 15.21 14.91 13.96 Z M 11.03 15.38 C 11.67 18.07 9.07 20.63 6.14 19.73 C 3.89 17.72 5.44 14.4 8.83 14.15 C 8.93 15.21 9.9 15.91 11.03 15.38 Z M 8.49 12.12 C 6.13 13.56 2.89 11.88 2.84 8.81 C 4.05 6.05 7.69 6.5 8.98 9.65 C 8 10.07 7.63 11.21 8.49 12.12 Z" />
+</vector>

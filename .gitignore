@@ -1,0 +1,59 @@
+# Build & IDE caches
+build/
+**/build/
+.gradle/
+.kotlin/
+.cxx/
+**/.cxx/
+.externalNativeBuild/
+**/.externalNativeBuild/
+.idea/
+*.iml
+.vscode/
+local.properties
+.tools/
+
+# Build outputs & release artifacts
+*.apk
+*.aab
+*.ap_
+*.dex
+*.idsig
+dist/
+output/
+artifacts/
+ci-artifacts/
+
+# Offline ML/OCR models & loose native binaries (fetched/verified via scripts/prepare-ledger-build.py)
+*.nb
+*.onnx
+*.tflite
+*.pdmodel
+*.pdiparams
+*.so
+
+# Signing material & secrets (must stay outside repo)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.pk8
+local.signing.properties
+signing.json
+*-signing.json
+.env
+.env.*
+!.env.example
+
+# Local databases, caches, diagnostics & OS junk
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.hprof
+hs_err_pid*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

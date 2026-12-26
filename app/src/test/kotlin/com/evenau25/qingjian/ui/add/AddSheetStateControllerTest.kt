@@ -1,0 +1,634 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.ui.add
+
+import com.evenau25.qingjian.CaptureAddPrefill
+import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.bookkeeping.AccountType
+import com.evenau25.qingjian.core.bookkeeping.CalcKey
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Account
+import com.evenau25.qingjian.domain.model.Category
+import com.evenau25.qingjian.domain.model.Ledger
+import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.model.TransactionSource
+import com.evenau25.qingjian.domain.model.normalizeAccountName
+import com.evenau25.qingjian.ui.state.MainUiState
+import com.evenau25.qingjian.ui.state.PRIVACY_MASK_TEXT
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
+import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotContain
+import io.kotest.matchers.types.shouldBeInstanceOf
+import org.junit.Test
+import java.time.LocalDate
+import java.time.ZoneId
+
+/**
+ * Pure-JVM tests for [AddSheetStateController] (zero Compose runtime, zero Robolectric).
+ * Covers initial resolution, async edit loading, calculator + submit pipeline, save outcomes
+ * (`keepOpen` vs dismiss vs masked errors), draft persistence / no double-save, and refund/transfer/dialog flows.
+ */
+class AddSheetStateControllerTest {
+
+    private class FakeDraftStorage(initial: SavedAddDraft? = null) : AddSheetDraftStorage {
+        private var stored: SavedAddDraft? = initial?.takeIf { it.hasContent }
+        var saveCalls: Int = 0
+            private set
+        var clearCalls: Int = 0
+            private set
+
+        override fun peek(): SavedAddDraft? = stored?.takeIf { it.hasContent }
+
+        override fun save(draft: SavedAddDraft?) {
+            saveCalls += 1
+            stored = draft?.takeIf { it.hasContent }
+        }
+
+        override fun clear() {
+            clearCalls += 1
+            stored = null
+        }
+    }
+
+    private val zone: ZoneId = ZoneId.of("Asia/Shanghai")
+    private val nowMs: Long = 1_760_000_000_000L
+
+    private val ledgerA = Ledger(id = 1L, uid = "l-1", name = "日常账本", isDefault = true)
+    private val ledgerB = Ledger(id = 2L, uid = "l-2", name = "差旅账本", isDefault = false)
+    private val catFood = Category(id = 1L, uid = "c-food", name = "餐饮", direction = Direction.EXPENSE)
+    private val catTravel = Category(id = 7L, uid = "c-travel", name = "差旅", direction = Direction.EXPENSE)
+    private val catSalary = Category(id = 11L, uid = "c-sal", name = "工资", direction = Direction.INCOME)
+    private val allCats = listOf(catFood, catTravel, catSalary)
+    private val catsById = allCats.associateBy { it.id }
+
+    private val accCash = Account(
+        id = 1L, uid = "a-1", name = "微信零钱", nameNormalized = normalizeAccountName("微信零钱"),
+        accountType = AccountType.ASSET, balanceCents = 100_000L, sortOrder = 1,
+    )
+    private val accCard = Account(
+        id = 2L, uid = "a-2", name = "招商银行", nameNormalized = normalizeAccountName("招商银行"),
+        accountType = AccountType.ASSET, balanceCents = 200_000L, sortOrder = 2,
+    )
+    private val accTravel = Account(
+        id = 9L, uid = "a-9", name = "差旅卡", nameNormalized = normalizeAccountName("差旅卡"),
+        accountType = AccountType.ASSET, balanceCents = 50_000L, sortOrder = 3,
+    )
+    private val allAccounts = listOf(accCash, accCard, accTravel)
+
+    private fun sampleState(txs: List<Transaction> = emptyList()): MainUiState = MainUiState(
+        ledgers = listOf(ledgerA, ledgerB),
+        activeLedger = ledgerA,
+        accounts = allAccounts,
+        allAccounts = allAccounts,
+        categories = allCats,
+        allCategories = allCats,
+        allLedgerTransactions = txs,
+        accountsById = allAccounts.associateBy { it.id },
+        categoriesById = catsById,
+    )
+
+    private fun sampleTx(
+        id: Long,
+        ledgerId: Long = ledgerA.id,
+        type: TransactionKind = TransactionKind.EXPENSE,
+        amountCents: Long = 5_000L,
+        categoryId: Long? = catFood.id,
+        accountId: Long? = accCash.id,
+        toAccountId: Long? = null,
+        refundOfId: Long? = null,
+        merchant: String = "星巴克",
+        note: String = "拿铁",
+        reviewState: TransactionReviewState = TransactionReviewState.POSTED,
+        timeExplicit: Boolean = true,
+    ): Transaction = Transaction(
+        id = id,
+        uid = "tx-$id",
+        ledgerId = ledgerId,
+        type = type,
+        amountCents = amountCents,
+        categoryId = categoryId,
+        accountId = accountId,
+        toAccountId = toAccountId,
+        accountEffectCents = if (type == TransactionKind.EXPENSE) -amountCents else amountCents,
+        toAccountEffectCents = 0L,
+        refundOfId = refundOfId,
+        merchant = merchant,
+        note = note,
+        occurredAtMs = nowMs - 10_000L,
+        timeExplicit = timeExplicit,
+        source = TransactionSource.MANUAL,
+        origin = "",
+        externalTxId = null,
+        externalRefundId = null,
+        reviewState = reviewState,
+        duplicateOfId = null,
+        recurringRuleId = null,
+        recurringDueDay = null,
+        importBatchId = null,
+        createdAtMs = nowMs - 10_000L,
+        updatedAtMs = nowMs - 10_000L,
+    )
+
+    @Test
+    fun `initial state handles create, draft restore, prefill, in-memory edit, and cold-start edit load races`() {
+        // 1. Fresh create without draft.
+        val emptyDraftStore = FakeDraftStorage()
+        val fresh = AddSheetStateController.create(
+            request = AddSheetRequest(key = 1L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = emptyDraftStore,
+        )
+        fresh.isEditRequest.shouldBeFalse()
+        fresh.state.editLoadState shouldBe EditLoadState.NotEditing
+        fresh.state.kind shouldBe TransactionKind.EXPENSE
+        fresh.state.calcState.valueCents shouldBe 0L
+        fresh.state.categoryId shouldBe catFood.id
+        fresh.state.accountId shouldBe accCash.id
+        fresh.state.toAccountId shouldBe accCard.id
+        fresh.state.ledgerId shouldBe ledgerA.id
+        fresh.state.draftBannerVisible.shouldBeFalse()
+        fresh.state.categoryEdited.shouldBeFalse()
+        fresh.state.accountEdited.shouldBeFalse()
+
+        // 2. Restored draft populates form and marks edited/banner flags.
+        val savedDraft = SavedAddDraft(
+            kind = TransactionKind.INCOME,
+            amountCents = 8_800L,
+            categoryId = catSalary.id,
+            accountId = accCard.id,
+            toAccountId = null,
+            ledgerId = ledgerB.id,
+            refundOfId = null,
+            merchant = "稿费",
+            note = "四月结算",
+            occurredAtMs = nowMs - 60_000L,
+        )
+        val restored = AddSheetStateController.create(
+            request = AddSheetRequest(key = 2L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(savedDraft),
+        )
+        restored.state.kind shouldBe TransactionKind.INCOME
+        restored.state.calcState.valueCents shouldBe 8_800L
+        restored.state.merchant shouldBe "稿费"
+        restored.state.draftBannerVisible.shouldBeTrue()
+        restored.state.categoryEdited.shouldBeTrue()
+        restored.state.accountEdited.shouldBeTrue()
+
+        // 3. Prefill request NEVER restores draft.
+        val prefill = CaptureAddPrefill(
+            type = TransactionKind.EXPENSE,
+            amountCents = 2_350L,
+            ledgerId = ledgerB.id,
+            categoryId = catTravel.id,
+            accountId = accTravel.id,
+            refundOfId = null,
+            merchant = "滴滴出行",
+            note = "",
+            occurredAtMs = nowMs,
+        )
+        val fromPrefill = AddSheetStateController.create(
+            request = AddSheetRequest(key = 3L, prefill = prefill),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(savedDraft),
+        )
+        fromPrefill.state.calcState.valueCents shouldBe 2_350L
+        fromPrefill.state.merchant shouldBe "滴滴出行"
+        fromPrefill.state.draftBannerVisible.shouldBeFalse()
+
+        // 4. In-memory edit starts Loaded and does not require async load.
+        val inMemTx = sampleTx(id = 42L, amountCents = 3_600L, merchant = "盒马")
+        val inMemEdit = AddSheetStateController.create(
+            request = AddSheetRequest(key = 4L, editTxId = inMemTx.id),
+            mainState = sampleState(listOf(inMemTx)),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(savedDraft),
+        )
+        inMemEdit.isEditRequest.shouldBeTrue()
+        inMemEdit.needsEditLoad(inMemTx.id).shouldBeFalse()
+        inMemEdit.state.calcState.valueCents shouldBe 3_600L
+        inMemEdit.state.draftBannerVisible.shouldBeFalse()
+
+        // 5. Cold-start / cross-ledger edit starts Loading, ignores stale targetId, applies Loaded, handles NotFound.
+        val coldEdit = AddSheetStateController.create(
+            request = AddSheetRequest(key = 5L, editTxId = 500L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(savedDraft),
+        )
+        coldEdit.needsEditLoad(500L).shouldBeTrue()
+        coldEdit.state.editLoadState shouldBe EditLoadState.Loading(500L)
+        coldEdit.prepareSubmit() shouldBe AddSheetSubmitDecision.Ignored
+
+        // Stale targetId is ignored completely.
+        val wrongTx = sampleTx(id = 501L, ledgerId = ledgerB.id, amountCents = 9_999L)
+        coldEdit.onEditLoaded(501L, LoadedEditTransaction(wrongTx))
+        coldEdit.state.editLoadState shouldBe EditLoadState.Loading(500L)
+
+        // Matching loaded transaction resets calculator & metadata flags cleanly.
+        val crossOrig = sampleTx(id = 499L, ledgerId = ledgerB.id, amountCents = 9_000L, merchant = "国航")
+        val crossRefund = sampleTx(
+            id = 500L, ledgerId = ledgerB.id, type = TransactionKind.REFUND, amountCents = 4_500L,
+            categoryId = catTravel.id, accountId = accTravel.id, refundOfId = crossOrig.id,
+            merchant = "国航", note = "国航 退款", timeExplicit = false,
+        )
+        coldEdit.onEditLoaded(500L, LoadedEditTransaction(crossRefund, crossOrig, 0L))
+        coldEdit.needsEditLoad(500L).shouldBeFalse()
+        coldEdit.state.editLoadState.shouldBeInstanceOf<EditLoadState.Loaded>()
+        coldEdit.state.kind shouldBe TransactionKind.REFUND
+        coldEdit.state.calcState.valueCents shouldBe 4_500L
+        coldEdit.state.ledgerId shouldBe ledgerB.id
+        coldEdit.state.refundAutoFill shouldBe RefundAutoFillState(merchant = "国航", note = "国航 退款")
+        coldEdit.state.timeEdited.shouldBeFalse()
+        coldEdit.state.categoryEdited.shouldBeFalse()
+        coldEdit.state.accountEdited.shouldBeFalse()
+        coldEdit.state.validationError.shouldBeNull()
+
+        // Missing edit resolves to NotFound and blocks submit.
+        val missingEdit = AddSheetStateController.create(
+            request = AddSheetRequest(key = 6L, editTxId = 777L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = emptyDraftStore,
+        )
+        missingEdit.markEditLoading(777L)
+        missingEdit.onEditLoaded(777L, null)
+        missingEdit.state.editLoadState shouldBe EditLoadState.NotFound(777L)
+        missingEdit.prepareSubmit() shouldBe AddSheetSubmitDecision.Ignored
+    }
+
+    @Test
+    fun `calculator sync and prepareSubmit handle pending operator, validation errors, and double-submit guard`() {
+        val observed = mutableListOf<AddSheetFormState>()
+        val ctrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 10L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+            onStateChanged = { observed += it },
+        )
+
+        // Zero amount fails validation.
+        val zeroFail = ctrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
+        zeroFail.message shouldContain "大于 0"
+        ctrl.state.validationError shouldBe zeroFail.message
+
+        // Typing expression 10 + 5 clears previous validation error and keeps pending operator.
+        listOf(CalcKey.D1, CalcKey.D0, CalcKey.ADD, CalcKey.D5).forEach(ctrl::onCalcKey)
+        ctrl.state.validationError.shouldBeNull()
+        ctrl.state.calcState.hasPendingOperator.shouldBeTrue()
+        ctrl.state.calcState.valueCents shouldBe 1_500L
+
+        // Submitting while pending operator is active evaluates expression without starting save.
+        ctrl.prepareSubmit(categoriesById = catsById) shouldBe AddSheetSubmitDecision.EvaluatedPendingOperator
+        ctrl.state.calcState.hasPendingOperator.shouldBeFalse()
+        ctrl.state.calcState.valueCents shouldBe 1_500L
+        ctrl.state.saving.shouldBeFalse()
+
+        // Next submit builds TransactionDraft, sets saving=true, and blocks re-entrant double-submit.
+        ctrl.onMerchantChange("  瑞幸咖啡  ")
+        ctrl.onNoteChange("  生椰拿铁  ")
+        val ready = ctrl.prepareSubmit(categoriesById = catsById, newUidProvider = { "uid-fixed-1" })
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        ready.editTxId.shouldBeNull()
+        ready.draft.uid shouldBe "uid-fixed-1"
+        ready.draft.amountCents shouldBe 1_500L
+        ready.draft.merchant shouldBe "瑞幸咖啡"
+        ready.draft.note shouldBe "生椰拿铁"
+        ctrl.state.saving.shouldBeTrue()
+        ctrl.state.validationError.shouldBeNull()
+        ctrl.prepareSubmit(categoriesById = catsById) shouldBe AddSheetSubmitDecision.Ignored
+        observed.last() shouldBe ctrl.state
+    }
+
+    @Test
+    fun `onSaveResult handles dismiss, keepOpen reset, and privacy-masked failures`() {
+        val draftStore = FakeDraftStorage(
+            SavedAddDraft(TransactionKind.EXPENSE, 900L, catFood.id, accCash.id, null, ledgerA.id, null, "旧草稿", "", nowMs),
+        )
+        val savedTx = sampleTx(id = 88L, amountCents = 2_000L)
+
+        // 1. keepOpen = false: clears draft, marks skipDraftSaveOnDispose=true, returns true, and onDispose does not write back.
+        val ctrlDismiss = AddSheetStateController.create(
+            request = AddSheetRequest(key = 20L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = draftStore,
+        )
+        ctrlDismiss.prepareSubmit(categoriesById = catsById).shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        val shouldDismiss = ctrlDismiss.onSaveResult(Result.success(savedTx), keepOpen = false, privacyMask = false)
+        shouldDismiss.shouldBeTrue()
+        ctrlDismiss.state.saving.shouldBeFalse()
+        ctrlDismiss.state.skipDraftSaveOnDispose.shouldBeTrue()
+        draftStore.clearCalls shouldBe 1
+        draftStore.peek().shouldBeNull()
+
+        val savesBeforeDispose = draftStore.saveCalls
+        ctrlDismiss.onDispose()
+        draftStore.saveCalls shouldBe savesBeforeDispose
+        draftStore.peek().shouldBeNull()
+
+        // 2. Failure masks monetary amounts when privacyMask = true, leaves saving=false, returns false.
+        val ctrlFail = AddSheetStateController.create(
+            request = AddSheetRequest(key = 21L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        listOf(CalcKey.D5, CalcKey.D0).forEach(ctrlFail::onCalcKey)
+        ctrlFail.prepareSubmit(categoriesById = catsById).shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        ctrlFail.onSaveResult(
+            Result.failure(IllegalStateException("余额不足，当前可用 ¥12.34")),
+            keepOpen = false,
+            privacyMask = true,
+        ).shouldBeFalse()
+        ctrlFail.state.saving.shouldBeFalse()
+        ctrlFail.state.validationError.shouldNotBeNull().shouldContain(PRIVACY_MASK_TEXT)
+        ctrlFail.state.validationError.shouldNotBeNull().shouldNotContain("12.34")
+
+        // 3. keepOpen = true on REFUND resets transient fields & bumps BOTH epoch and ledgerTxsReloadSeq while retaining context.
+        val origInB = sampleTx(id = 300L, ledgerId = ledgerB.id, amountCents = 5_000L, categoryId = catTravel.id, accountId = accTravel.id, merchant = "航旅")
+        val keepDraftStore = FakeDraftStorage()
+        val ctrlKeep = AddSheetStateController.create(
+            request = AddSheetRequest(key = 22L, refundOfTxId = origInB.id),
+            mainState = sampleState(listOf(origInB)),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = keepDraftStore,
+        )
+        ctrlKeep.onSelectCategory(catTravel.id)
+        ctrlKeep.onSelectAccount(accTravel.id)
+        ctrlKeep.onTimeSettled(nowMs + 60_000L)
+        ctrlKeep.prepareSubmit(
+            selectedRefundOrig = origInB,
+            effectiveLedgerTxs = listOf(origInB),
+            categoriesById = catsById,
+        ).shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        val epochBefore = ctrlKeep.state.refundSelectionEpoch
+        val reloadBefore = ctrlKeep.state.ledgerTxsReloadSeq
+
+        ctrlKeep.onSaveResult(Result.success(savedTx), keepOpen = true, privacyMask = false).shouldBeFalse()
+        ctrlKeep.state.saving.shouldBeFalse()
+        ctrlKeep.state.calcState.valueCents shouldBe 0L
+        ctrlKeep.state.merchant shouldBe ""
+        ctrlKeep.state.note shouldBe ""
+        ctrlKeep.state.refundOfId.shouldBeNull()
+        ctrlKeep.state.refundSelectionEpoch shouldBe epochBefore + 1L
+        ctrlKeep.state.ledgerTxsReloadSeq shouldBe reloadBefore + 1L
+        ctrlKeep.state.refundAutoFill shouldBe RefundAutoFillState()
+        ctrlKeep.state.draftBannerVisible.shouldBeFalse()
+        ctrlKeep.state.categoryEdited.shouldBeFalse()
+        ctrlKeep.state.accountEdited.shouldBeFalse()
+        // Retained context for quick continuous entry:
+        ctrlKeep.state.kind shouldBe TransactionKind.REFUND
+        ctrlKeep.state.categoryId shouldBe catTravel.id
+        ctrlKeep.state.accountId shouldBe accTravel.id
+        ctrlKeep.state.ledgerId shouldBe ledgerB.id
+        ctrlKeep.state.occurredAtMs shouldBe nowMs + 60_000L
+        ctrlKeep.state.timeEdited.shouldBeTrue()
+        ctrlKeep.state.skipDraftSaveOnDispose.shouldBeFalse()
+
+        // Entering a second draft after keepOpen=true CAN still persist on dispose.
+        ctrlKeep.onMerchantChange("第二笔")
+        ctrlKeep.onDispose()
+        keepDraftStore.peek().shouldNotBeNull().merchant shouldBe "第二笔"
+
+        // 4. keepOpen = true on EXPENSE bumps refundSelectionEpoch but NOT ledgerTxsReloadSeq.
+        val ctrlKeepExp = AddSheetStateController.create(
+            request = AddSheetRequest(key = 23L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        listOf(CalcKey.D8).forEach(ctrlKeepExp::onCalcKey)
+        ctrlKeepExp.prepareSubmit(categoriesById = catsById).shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        ctrlKeepExp.onSaveResult(Result.success(savedTx), keepOpen = true, privacyMask = false).shouldBeFalse()
+        ctrlKeepExp.state.refundSelectionEpoch shouldBe 1L
+        ctrlKeepExp.state.ledgerTxsReloadSeq shouldBe 0L
+    }
+
+    @Test
+    fun `draft lifecycle prevents double-save on closeWithDraftCheck, persists on unsettled dispose, and clears banner cleanly`() {
+        // 1. closeWithDraftCheck saves once and marks skipDraftSaveOnDispose so onDispose is a no-op.
+        val store1 = FakeDraftStorage()
+        val ctrl1 = AddSheetStateController.create(
+            request = AddSheetRequest(key = 30L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = store1,
+        )
+        ctrl1.onCalcKey(CalcKey.D9)
+        ctrl1.onMerchantChange("  全家便利店 ")
+        ctrl1.closeWithDraftCheck().shouldBeTrue()
+        store1.saveCalls shouldBe 1
+        store1.peek().shouldNotBeNull().amountCents shouldBe 900L
+        store1.peek().shouldNotBeNull().merchant shouldBe "全家便利店"
+
+        ctrl1.onDispose()
+        store1.saveCalls shouldBe 1
+
+        // 2. Unsettled onDispose (e.g. BackHandler / rotation / app-lock) saves non-empty new draft.
+        val store2 = FakeDraftStorage()
+        val ctrl2 = AddSheetStateController.create(
+            request = AddSheetRequest(key = 31L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = store2,
+        )
+        ctrl2.onNoteChange("路边水果摊")
+        ctrl2.onDispose()
+        store2.saveCalls shouldBe 1
+        store2.peek().shouldNotBeNull().note shouldBe "路边水果摊"
+
+        // 3. Empty entry or edit mode or saving state NEVER persists draft on dispose.
+        val store3 = FakeDraftStorage()
+        val emptyCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 32L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = store3,
+        )
+        emptyCtrl.onDispose()
+        store3.saveCalls shouldBe 0
+
+        val editTx = sampleTx(id = 99L, amountCents = 4_200L)
+        val editCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 33L, editTxId = editTx.id),
+            mainState = sampleState(listOf(editTx)),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = store3,
+        )
+        editCtrl.onMerchantChange("编辑中")
+        editCtrl.onDispose()
+        editCtrl.closeWithDraftCheck().shouldBeFalse()
+        store3.saveCalls shouldBe 0
+
+        // 4. onClearDraftBanner clears draft store, resets amount/merchant/note/refund link, bumps epoch, hides banner.
+        val initialDraft = SavedAddDraft(
+            kind = TransactionKind.REFUND, amountCents = 1_200L, categoryId = catTravel.id,
+            accountId = accTravel.id, toAccountId = null, ledgerId = ledgerB.id, refundOfId = 400L,
+            merchant = "旧退款商户", note = "旧退款备注", occurredAtMs = nowMs,
+        )
+        val store4 = FakeDraftStorage(initialDraft)
+        val ctrl4 = AddSheetStateController.create(
+            request = AddSheetRequest(key = 34L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = store4,
+        )
+        ctrl4.state.draftBannerVisible.shouldBeTrue()
+        ctrl4.onClearDraftBanner()
+        store4.clearCalls shouldBe 1
+        store4.peek().shouldBeNull()
+        ctrl4.state.draftBannerVisible.shouldBeFalse()
+        ctrl4.state.calcState.valueCents shouldBe 0L
+        ctrl4.state.merchant shouldBe ""
+        ctrl4.state.note shouldBe ""
+        ctrl4.state.refundOfId.shouldBeNull()
+        ctrl4.state.refundSelectionEpoch shouldBe 1L
+        ctrl4.state.refundAutoFill shouldBe RefundAutoFillState()
+        // Preserves kind / category / account / ledger / edited flags identically to legacy sheet.
+        ctrl4.state.kind shouldBe TransactionKind.REFUND
+        ctrl4.state.categoryId shouldBe catTravel.id
+        ctrl4.state.accountId shouldBe accTravel.id
+        ctrl4.state.ledgerId shouldBe ledgerB.id
+        ctrl4.state.categoryEdited.shouldBeTrue()
+        ctrl4.state.accountEdited.shouldBeTrue()
+    }
+
+    @Test
+    fun `kind switch, cross-ledger refund merge, ledger switch, transfer swap, dialog flow, and cold ledger sync work identically`() {
+        // 1. Cold-start ledger backfill works only for non-edit requests when ledgerId <= 0.
+        val coldState = MainUiState(accounts = allAccounts, allAccounts = allAccounts, categories = allCats, allCategories = allCats, categoriesById = catsById)
+        val ctrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 40L),
+            mainState = coldState,
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        ctrl.state.ledgerId shouldBe 0L
+        ctrl.syncInitialLedgerIfUnset(activeLedgerId = null, firstLedgerId = ledgerA.id)
+        ctrl.state.ledgerId shouldBe ledgerA.id
+        // Once set (> 0), later emissions do not overwrite user's ledger.
+        ctrl.syncInitialLedgerIfUnset(activeLedgerId = ledgerB.id, firstLedgerId = ledgerB.id)
+        ctrl.state.ledgerId shouldBe ledgerA.id
+
+        // 2. Kind switch: EXPENSE -> INCOME does not bump epoch; INCOME -> REFUND bumps epoch & sanitizes INCOME category.
+        ctrl.onSelectKind(TransactionKind.INCOME, null, catsById, allCats)
+        ctrl.state.kind shouldBe TransactionKind.INCOME
+        ctrl.state.categoryId shouldBe catSalary.id
+        ctrl.state.refundSelectionEpoch shouldBe 0L
+
+        ctrl.onSelectKind(TransactionKind.REFUND, null, catsById, allCats)
+        ctrl.state.kind shouldBe TransactionKind.REFUND
+        ctrl.state.categoryId.shouldBeNull()
+        ctrl.state.refundSelectionEpoch shouldBe 1L
+
+        // 3. Selecting a refund original fills empty amount with remainingCents, syncs ledger/category/account/autofill, closes dialog.
+        val origB = sampleTx(id = 600L, ledgerId = ledgerB.id, amountCents = 6_000L, categoryId = catTravel.id, accountId = accTravel.id, merchant = "东航")
+        ctrl.openDialog(ActiveSheetDialog.REFUND)
+        ctrl.state.activeDialog shouldBe ActiveSheetDialog.REFUND
+        ctrl.onSelectRefundOriginal(origB, remainingCents = 4_000L)
+        ctrl.state.activeDialog shouldBe ActiveSheetDialog.NONE
+        ctrl.state.refundOfId shouldBe origB.id
+        ctrl.state.ledgerId shouldBe ledgerB.id
+        ctrl.state.categoryId shouldBe catTravel.id
+        ctrl.state.accountId shouldBe accTravel.id
+        ctrl.state.merchant shouldBe "东航"
+        ctrl.state.note shouldBe "东航 退款"
+        ctrl.state.calcState.valueCents shouldBe 4_000L
+        ctrl.state.refundSelectionEpoch shouldBe 2L
+
+        // Selecting another original when amount > 0 preserves user's typed amount.
+        val origB2 = sampleTx(id = 601L, ledgerId = ledgerB.id, amountCents = 9_000L, categoryId = catFood.id, accountId = accCard.id, merchant = "南航")
+        ctrl.onSelectRefundOriginal(origB2, remainingCents = 9_000L)
+        ctrl.state.calcState.valueCents shouldBe 4_000L
+        ctrl.state.merchant shouldBe "南航"
+        ctrl.state.note shouldBe "南航 退款"
+        ctrl.state.refundSelectionEpoch shouldBe 3L
+
+        // 4. Switching to mismatched ledger clears refundOfId & bumps epoch; switching to same ledger keeps it.
+        ctrl.onSelectLedger(ledgerB.id, origB2)
+        ctrl.state.refundOfId shouldBe origB2.id
+        ctrl.state.refundSelectionEpoch shouldBe 3L
+
+        ctrl.onSelectLedger(ledgerA.id, origB2)
+        ctrl.state.ledgerId shouldBe ledgerA.id
+        ctrl.state.refundOfId.shouldBeNull()
+        ctrl.state.refundSelectionEpoch shouldBe 4L
+
+        // 5. Async cross-ledger refund original resolution clears LOADING_REFUND_ORIG_ERROR and respects accountEdited.
+        val directCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 41L, refundOfTxId = origB.id),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        directCtrl.onSelectAccount(accCard.id)
+        directCtrl.onCalcKey(CalcKey.D5)
+        directCtrl.prepareSubmit(
+            selectedRefundOrig = null,
+            effectiveLedgerTxs = emptyList(),
+            isLoadingRefundOrig = true,
+            categoriesById = catsById,
+        ) shouldBe AddSheetSubmitDecision.ValidationFailed(LOADING_REFUND_ORIG_ERROR)
+
+        directCtrl.onRefundOriginalResolved(LoadedRefundOriginal(origB, otherRefundsCents = 1_000L), catsById)
+        directCtrl.state.validationError.shouldBeNull()
+        directCtrl.state.ledgerId shouldBe ledgerB.id
+        directCtrl.state.categoryId shouldBe catTravel.id
+        directCtrl.state.accountId shouldBe accCard.id // manual edit preserved
+        directCtrl.state.merchant shouldBe "东航"
+        directCtrl.state.calcState.valueCents shouldBe 500L // user-typed amount > 0 preserved
+
+        // 6. Transfer swap & date/time dialog flow track edited flags accurately.
+        ctrl.onSelectKind(TransactionKind.TRANSFER, null, catsById, allCats)
+        ctrl.onSelectAccount(accCash.id)
+        ctrl.onSelectToAccount(accCard.id)
+        ctrl.onSwapTransferAccounts()
+        ctrl.state.accountId shouldBe accCard.id
+        ctrl.state.toAccountId shouldBe accCash.id
+        ctrl.state.accountEdited.shouldBeTrue()
+
+        val pickedDate = LocalDate.of(2026, 4, 15)
+        ctrl.openDialog(ActiveSheetDialog.DATE)
+        ctrl.onDatePicked(pickedDate)
+        ctrl.state.pendingPickedDate shouldBe pickedDate
+        ctrl.state.activeDialog shouldBe ActiveSheetDialog.TIME
+        val settledMs = combineDateAndTime(pickedDate, 14, 30, zone)
+        ctrl.onTimeSettled(settledMs)
+        ctrl.state.occurredAtMs shouldBe settledMs
+        ctrl.state.timeEdited.shouldBeTrue()
+        ctrl.state.activeDialog shouldBe ActiveSheetDialog.NONE
+    }
+}

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Douyin brand mark (#161823 rounded badge with cyan/magenta/white music note) -->
+    <path
+        android:fillColor="#161823"
+        android:pathData="M 6.6 2 L 17.4 2 A 4.6 4.6 0 0 1 22 6.6 L 22 17.4 A 4.6 4.6 0 0 1 17.4 22 L 6.6 22 A 4.6 4.6 0 0 1 2 17.4 L 2 6.6 A 4.6 4.6 0 0 1 6.6 2 Z" />
+    <path
+        android:strokeColor="#25F4EE"
+        android:strokeWidth="2.05"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M 12.55 5.25 L 12.55 13.95 A 2.85 2.85 0 1 1 9.7 11.1 M 12.55 5.65 C 12.95 7.95 14.75 9.05 16.85 9.15" />
+    <path
+        android:strokeColor="#FE2C55"
+        android:strokeWidth="2.05"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M 13.85 6.35 L 13.85 15.05 A 2.85 2.85 0 1 1 11 12.2 M 13.85 6.75 C 14.25 9.05 16.05 10.15 18.15 10.25" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M 13.2 5.8 L 13.2 14.5 A 2.85 2.85 0 1 1 10.35 11.65 M 13.2 6.2 C 13.6 8.5 15.4 9.6 17.5 9.7" />
+</vector>

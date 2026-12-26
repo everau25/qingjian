@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- China Zheshang Bank (#C7161E crimson and #F39800 gold twin curved Z-coin swirl) -->
+    <path
+        android:fillColor="#C7161E"
+        android:pathData="M 19.6 6.3 C 17.3 3.2 13.1 1.8 9.0 2.9 C 4.2 4.2 1.4 9.2 2.7 14.1 C 3.1 15.5 3.8 16.7 4.8 17.7 C 4.3 14.9 5.3 11.7 7.6 9.5 C 9.9 7.3 13.2 6.6 16.2 7.4 L 10.6 11.8 L 13.5 11.8 L 19.6 6.3 Z" />
+    <path
+        android:fillColor="#F39800"
+        android:pathData="M 4.4 17.7 C 6.7 20.8 10.9 22.2 15.0 21.1 C 19.8 19.8 22.6 14.8 21.3 9.9 C 20.9 8.5 20.2 7.3 19.2 6.3 C 19.7 9.1 18.7 12.3 16.4 14.5 C 14.1 16.7 10.8 17.4 7.8 16.6 L 13.4 12.2 L 10.5 12.2 L 4.4 17.7 Z" />
+</vector>

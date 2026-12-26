@@ -1,0 +1,786 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.core.bookkeeping
+
+import com.evenau25.qingjian.core.Money
+import com.evenau25.qingjian.core.RefundInfo
+import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.pbt.SyntheticArbs
+import com.evenau25.qingjian.pbt.runBugProperty
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.ints.shouldBeGreaterThan
+import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldMatch
+import io.kotest.matchers.string.shouldNotContain
+import io.kotest.property.Arb
+import io.kotest.property.arbitrary.bind
+import io.kotest.property.arbitrary.boolean
+import io.kotest.property.arbitrary.element
+import io.kotest.property.arbitrary.int
+import io.kotest.property.arbitrary.list
+import io.kotest.property.arbitrary.of
+import io.kotest.property.checkAll
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.charset.Charset
+import java.time.ZoneId
+import java.util.Locale
+import java.util.UUID
+
+class CsvCodecsPropertyTest {
+    private val fixedDecimalRegex = Regex("^\\d+\\.\\d{2}$")
+    private val formulaDangerRegex = Regex("^[ \\t\\r\\n]*[=+\\-@]")
+    private val gb18030 = Charset.forName("GB18030")
+
+    private class CloseTrackingOutputStream : ByteArrayOutputStream() {
+        var closed: Boolean = false
+            private set
+
+        override fun close() {
+            closed = true
+            super.close()
+        }
+    }
+
+    private class CloseTrackingInputStream(bytes: ByteArray) : ByteArrayInputStream(bytes) {
+        var closed: Boolean = false
+            private set
+
+        override fun close() {
+            closed = true
+            super.close()
+        }
+    }
+
+    private fun csvExportRowArb(): Arb<CsvExportRow> = Arb.bind(
+        SyntheticArbs.syntheticUuid(),
+        SyntheticArbs.wholeSecondEpochMs(),
+        SyntheticArbs.transactionKind(),
+        SyntheticArbs.realisticBillCents(),
+        Arb.of("餐饮美食", "交通出行", "购物消费", "日用购物", "其他"),
+        SyntheticArbs.syntheticAccountName(),
+        SyntheticArbs.syntheticAccountName(),
+        SyntheticArbs.syntheticMerchant(),
+        SyntheticArbs.richNoteText(),
+        SyntheticArbs.source(),
+    ) { uid, occurredAt, kind, amount, category, accFrom, accTo, merchant, note, src ->
+        val refund = if (kind == TransactionKind.EXPENSE && amount % 5L == 0L) {
+            val orig = amount + 500L
+            RefundInfo(provider = "wechat", originalAmountCents = orig, refundedCents = 500L, mode = "cumulative")
+        } else null
+        CsvExportRow(
+            uid = uid,
+            occurredAtMs = occurredAt,
+            kind = kind,
+            amountCents = amount,
+            category = category,
+            accountName = accFrom,
+            toAccountName = if (kind == TransactionKind.TRANSFER) accTo else "",
+            merchant = merchant,
+            note = note,
+            source = src,
+            origin = "manual:test",
+            transactionId = if (amount % 3L == 0L) "42000012345678901234" else null,
+            recordedAtMs = occurredAt,
+            timeExplicit = true,
+            refund = refund,
+            ledgerName = "默认账本",
+        )
+    }
+
+    @Test
+    fun `BUG-DOM-08 QingJian CSV export and import round-trips losslessly with BOM CRLF formula hygiene and open streams`() = runBugProperty(
+        bugId = "BUG-DOM-08",
+        testName = "qingjian_csv_round_trip_and_rfc4180_hygiene",
+        iterations = 80,
+    ) { config ->
+        val zone = ZoneId.of("Asia/Shanghai")
+        checkAll(
+            config,
+            Arb.list(csvExportRowArb(), 0..12),
+            SyntheticArbs.locale(),
+        ) { rows, locale ->
+            val previousLocale = Locale.getDefault()
+            try {
+                Locale.setDefault(locale)
+                val out = CloseTrackingOutputStream()
+                val exportedCount = CsvExporter.export(rows, out, zone)
+                exportedCount shouldBe rows.size
+                out.closed.shouldBeFalse()
+
+                val bytes = out.toByteArray()
+                // Strict UTF-8 BOM (EF BB BF)
+                (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()).shouldBeTrue()
+
+                val text = bytes.toString(Charsets.UTF_8)
+                text.startsWith(CsvCodecSupport.UTF8_BOM).shouldBeTrue()
+                text.endsWith("\r\n").shouldBeTrue()
+                text shouldNotContain "rawOcrText"
+
+                // Independent RFC 4180 parse: uniform 23-column width, exact decimal formatting, formula hygiene.
+                val rawRows = CsvCodecSupport.parseRfc4180Rows(text.removePrefix(CsvCodecSupport.UTF8_BOM))
+                rawRows shouldHaveSize (rows.size + 1)
+                rawRows.first() shouldBe CsvCodecSupport.QINGJIAN_HEADER
+                rawRows.drop(1).forEach { r ->
+                    r shouldHaveSize CsvCodecSupport.QINGJIAN_HEADER.size
+                    r[4] shouldMatch fixedDecimalRegex
+                    r.forEach { cell ->
+                        // Every cell matching dangerous spreadsheet formula prefix must be neutralized with leading '\''.
+                        formulaDangerRegex.containsMatchIn(cell).shouldBeFalse()
+                    }
+                }
+
+                // Import back via InputStream without closing stream.
+                val input = CloseTrackingInputStream(bytes)
+                val imported = CsvImportParsers.parse(input, zone)
+                input.closed.shouldBeFalse()
+                imported.format shouldBe CsvImportFormat.QINGJIAN
+                imported.errors.shouldBeEmpty()
+                imported.rows shouldHaveSize rows.size
+
+                rows.zip(imported.rows).forEach { (expected, actual) ->
+                    actual.uid shouldBe expected.uid
+                    actual.occurredAtMs shouldBe expected.occurredAtMs
+                    actual.kind shouldBe expected.kind
+                    actual.amountCents shouldBe expected.amountCents
+                    actual.category shouldBe expected.category
+                    actual.accountName shouldBe expected.accountName
+                    actual.toAccountName shouldBe expected.toAccountName
+                    actual.merchant shouldBe expected.merchant
+                    actual.note shouldBe expected.note
+                    actual.source shouldBe expected.source
+                    actual.origin shouldBe expected.origin
+                    actual.transactionId shouldBe expected.transactionId
+                    actual.refund shouldBe expected.refund
+                    actual.ledgerName shouldBe expected.ledgerName
+                }
+            } finally {
+                Locale.setDefault(previousLocale)
+            }
+        }
+    }
+
+    @Test
+    fun `BUG-DOM-08 formula injection sanitizer and unescaper round-trip all dangerous prefixes`() = runBugProperty(
+        bugId = "BUG-DOM-08",
+        testName = "formula_injection_sanitize_unescape_round_trip",
+    ) { config ->
+        val dangerousArb = Arb.of(
+            "=SUM(A1:A10)",
+            "+1+1",
+            "-2+3",
+            "@HYPERLINK(\"x\")",
+            "   =CMD|' /C calc'!A0",
+            "\t=1+1",
+            "\r\n+evil",
+            "'alreadyQuoted",
+            "''doubleQuoted",
+            "普通文本",
+            "123456789012345",
+        )
+        checkAll(config, dangerousArb, Arb.boolean()) { value, isNumericId ->
+            val safe = CsvCodecSupport.sanitizeCell(value, isNumericIdentifier = isNumericId)
+            if (formulaDangerRegex.containsMatchIn(value)) {
+                safe.startsWith("'").shouldBeTrue()
+            }
+            if (isNumericId && value.length >= 15 && value.all(Char::isDigit)) {
+                safe shouldBe "'$value"
+            }
+            CsvCodecSupport.unescapeCell(safe) shouldBe value
+        }
+    }
+
+    @Test
+    fun `BUG-DOM-08 column permutation invariance across QingJian WeChat Alipay and Qianji V10 CSVs`() = runBugProperty(
+        bugId = "BUG-DOM-08",
+        testName = "column_permutation_invariance_four_formats",
+        iterations = 60,
+    ) { config ->
+        val zone = ZoneId.of("Asia/Shanghai")
+        checkAll(
+            config,
+            SyntheticArbs.realisticBillCents(),
+            SyntheticArbs.syntheticMerchant(),
+            SyntheticArbs.syntheticNumericTxId(),
+            Arb.int(),
+            Arb.element(Charsets.UTF_8, gb18030),
+        ) { amount, merchant, txId, seed, charset ->
+            val amtStr = Money.format(amount)
+            val rnd = kotlin.random.Random(seed)
+
+            // 1. QingJian CSV (including backwards-compat with earlier 23-col QingJian CSV carrying 标签/需要报销)
+            val qingjianCols = listOf(
+                "时间" to "2026-06-15 12:30:00",
+                "账本" to "默认账本",
+                "类型" to "支出",
+                "分类" to "餐饮美食",
+                "金额" to amtStr,
+                "币种" to "CNY",
+                "账户" to "微信零钱",
+                "转入账户" to "",
+                "商户" to merchant,
+                "备注" to "午餐",
+                "标签" to "[]",
+                "需要报销" to "否",
+                "账单UID" to UUID.nameUUIDFromBytes("qj-$txId".toByteArray()).toString(),
+                "交易订单号" to txId,
+                "识别来源" to "手动记账",
+                "来源应用" to "manual",
+                "录入时间" to "2026-06-15 12:31:00",
+                "时间来源" to "交易时间",
+                "原付款金额" to "",
+                "已退款金额" to "",
+                "退款渠道" to "",
+                "退款模式" to "",
+                "退款单号" to "",
+            )
+            val qingjianBase = CsvImportParsers.parseText(buildCsv(qingjianCols), zone)
+            val qingjianShuffled = CsvImportParsers.parseText(buildCsv(qingjianCols.shuffled(rnd)), zone)
+            qingjianBase.format shouldBe CsvImportFormat.QINGJIAN
+            qingjianBase.errors.shouldBeEmpty()
+            qingjianShuffled.rows shouldBe qingjianBase.rows
+
+            // 2. WeChat Official CSV (preamble + shuffled columns + UTF-8/GB18030 + bad zero row counted in errors)
+            val wechatCols = listOf(
+                "交易时间" to "2026-06-15 12:30:00",
+                "交易类型" to "商户消费",
+                "交易对方" to merchant,
+                "商品" to "拿铁",
+                "收/支" to "支出",
+                "金额(元)" to "¥$amtStr",
+                "支付方式" to "零钱",
+                "当前状态" to "支付成功",
+                "交易单号" to txId,
+                "商户单号" to "M$txId",
+                "备注" to "/",
+            )
+            val wechatBadCols = wechatCols.map { (k, v) -> if (k == "金额(元)") k to "¥0.00" else k to v }
+            val wechatOrder = wechatCols.indices.shuffled(rnd)
+            val wechatPreamble = "微信支付账单明细\r\n--------\r\n"
+            val wechatBaseText = wechatPreamble + buildCsvMulti(wechatCols.map { it.first }, listOf(wechatCols.map { it.second }, wechatBadCols.map { it.second }))
+            val wechatShuffledText = wechatPreamble + buildCsvMulti(
+                wechatOrder.map { wechatCols[it].first },
+                listOf(wechatOrder.map { wechatCols[it].second }, wechatOrder.map { wechatBadCols[it].second }),
+            )
+            val wxBase = CsvImportParsers.parseBytes(wechatBaseText.toByteArray(charset), zone)
+            val wxShuffled = CsvImportParsers.parseBytes(wechatShuffledText.toByteArray(charset), zone)
+            wxBase.format shouldBe CsvImportFormat.WECHAT_OFFICIAL
+            wxBase.rows shouldHaveSize 1
+            wxBase.errors.size shouldBeGreaterThan 0 // zero-amount row counted in errors, never silently dropped
+            wxShuffled.rows shouldBe wxBase.rows
+            wxShuffled.errors.size shouldBe wxBase.errors.size
+
+            // 3. Alipay Official CSV (preamble + shuffled columns + GB18030/UTF-8)
+            val alipayCols = listOf(
+                "交易时间" to "2026-06-15 12:30:00",
+                "交易分类" to "餐饮美食",
+                "交易对方" to merchant,
+                "对方账号" to "merchant@example.invalid",
+                "商品说明" to "咖啡一杯",
+                "收/支" to "支出",
+                "金额" to amtStr,
+                "收/付款方式" to "余额宝",
+                "交易状态" to "交易成功",
+                "交易订单号" to txId,
+                "备注" to "",
+            )
+            val alipayPreamble = "支付宝交易记录明细查询\r\n--------\r\n"
+            val aliBase = CsvImportParsers.parseBytes((alipayPreamble + buildCsv(alipayCols)).toByteArray(charset), zone)
+            val aliShuffled = CsvImportParsers.parseBytes((alipayPreamble + buildCsv(alipayCols.shuffled(rnd))).toByteArray(charset), zone)
+            aliBase.format shouldBe CsvImportFormat.ALIPAY_OFFICIAL
+            aliBase.errors.shouldBeEmpty()
+            aliShuffled.rows shouldBe aliBase.rows
+
+            // 4. Qianji V10 CSV (shuffled columns produce identical rows AND identical deterministic UUID!)
+            val qianjiCols = listOf(
+                "时间" to "2026-06-15 12:30:00",
+                "分类" to "餐饮",
+                "二级分类" to "咖啡",
+                "类型" to "支出",
+                "金额" to amtStr,
+                "账户1" to "微信零钱",
+                "账户2" to "",
+                "备注" to "商户：$merchant；交易订单号：$txId",
+                "账单标记" to "",
+                "手续费" to "0",
+                "优惠券" to "",
+                "标签" to "日常;咖啡",
+                "账单图片" to "",
+            )
+            val qjBase = CsvImportParsers.parseText(buildCsv(qianjiCols), zone)
+            val qjShuffled = CsvImportParsers.parseText(buildCsv(qianjiCols.shuffled(rnd)), zone)
+            qjBase.format shouldBe CsvImportFormat.QIANJI_V10
+            qjBase.errors.shouldBeEmpty()
+            qjShuffled.rows shouldBe qjBase.rows
+        }
+    }
+
+    @Test
+    fun `BUG-002a WeChat and Alipay CSV transfers resolve deterministic accounts and reject ambiguous rows without inventing defaults`() = runBugProperty(
+        bugId = "BUG-002a",
+        testName = "wechat_alipay_transfer_deterministic_mapping",
+        iterations = 40,
+    ) { config ->
+        val zone = ZoneId.of("Asia/Shanghai")
+        checkAll(
+            config,
+            SyntheticArbs.realisticBillCents(),
+            SyntheticArbs.syntheticNumericTxId(),
+        ) { amount, txId ->
+            val amt = Money.format(amount)
+            val wechatHeader = listOf(
+                "交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)",
+                "支付方式", "当前状态", "交易单号", "商户单号", "备注",
+            )
+            val wechatRows = listOf(
+                // 1. 零钱充值: bank -> 微信零钱
+                listOf("2026-06-15 09:00:00", "零钱充值", "/", "/", "/", "¥$amt", "示例储蓄卡(1001)", "充值成功", "${txId}1", "M1", "/"),
+                // 2. 零钱提现 (destination in 交易对方, payMethod is 零钱): 微信零钱 -> bank
+                listOf("2026-06-15 09:05:00", "零钱提现", "示例储蓄卡(1002)", "/", "/", "¥$amt", "零钱", "提现已到账", "${txId}2", "M2", "/"),
+                // 3. 转入零钱通: 微信零钱 -> 零钱通
+                listOf("2026-06-15 09:10:00", "转入零钱通", "/", "/", "/", "¥$amt", "零钱", "支付成功", "${txId}3", "M3", "/"),
+                // 4. 零钱通转出: 零钱通 -> 微信零钱 (from product)
+                listOf("2026-06-15 09:15:00", "零钱通转出", "/", "零钱通转出到零钱", "/", "¥$amt", "/", "转出成功", "${txId}4", "M4", "/"),
+                // 5. 信用卡还款: 微信零钱 -> 信用卡片
+                listOf("2026-06-15 09:20:00", "信用卡还款", "示例信用卡(2001)", "/", "/", "¥$amt", "零钱", "还款成功", "${txId}5", "M5", "/"),
+                // 6. Ambiguous 零钱提现 (no bank anywhere) -> must error, NOT invent account
+                listOf("2026-06-15 09:25:00", "零钱提现", "/", "/", "/", "¥$amt", "零钱", "提现已到账", "${txId}6", "M6", "/"),
+            )
+            val wxResult = CsvImportParsers.parseText("微信支付账单明细\r\n----\r\n" + buildCsvMulti(wechatHeader, wechatRows), zone)
+            wxResult.format shouldBe CsvImportFormat.WECHAT_OFFICIAL
+            wxResult.rows shouldHaveSize 5
+            wxResult.errors shouldHaveSize 1
+            wxResult.rows.map { it.accountName to it.toAccountName } shouldBe listOf(
+                "示例储蓄卡(1001)" to "微信零钱",
+                "微信零钱" to "示例储蓄卡(1002)",
+                "微信零钱" to "零钱通",
+                "零钱通" to "微信零钱",
+                "微信零钱" to "示例信用卡(2001)",
+            )
+            wxResult.rows.all { it.kind == TransactionKind.TRANSFER }.shouldBeTrue()
+
+            val alipayHeader = listOf(
+                "交易时间", "交易分类", "交易对方", "对方账号", "商品说明", "收/支",
+                "金额", "收/付款方式", "交易状态", "交易订单号", "备注",
+            )
+            val alipayRows = listOf(
+                // 1. 余额宝转入: 支付宝 -> 余额宝
+                listOf("2026-06-15 10:00:00", "投资理财", "天弘基金", "", "余额宝-单次转入", "不计收支", amt, "账户余额", "交易成功", "${txId}A1", ""),
+                // 2. 余额宝转出到余额: 余额宝 -> 支付宝
+                listOf("2026-06-15 10:05:00", "投资理财", "天弘基金", "", "余额宝-转出到余额", "不计收支", amt, "", "交易成功", "${txId}A2", ""),
+                // 3. 余额充值: bank -> 支付宝
+                listOf("2026-06-15 10:10:00", "转账", "支付宝", "", "余额充值", "不计收支", amt, "示例储蓄卡(3001)", "交易成功", "${txId}A3", ""),
+                // 4. 余额提现: 支付宝 -> bank
+                listOf("2026-06-15 10:15:00", "转账", "示例储蓄卡(3002)", "", "余额提现", "不计收支", amt, "账户余额", "交易成功", "${txId}A4", ""),
+                // 5. 花呗还款: 支付宝 -> 花呗
+                listOf("2026-06-15 10:20:00", "信用借还", "蚂蚁花呗", "", "花呗主动还款", "不计收支", amt, "账户余额", "交易成功", "${txId}A5", ""),
+                // 6. Ambiguous 余额宝-转出到银行卡 (no specific card) -> must error
+                listOf("2026-06-15 10:25:00", "投资理财", "天弘基金", "", "余额宝-转出到银行卡", "不计收支", amt, "", "交易成功", "${txId}A6", ""),
+                // 7. Ambiguous generic 转账 (not bank/self account) -> must error
+                listOf("2026-06-15 10:30:00", "转账", "示例联系人", "", "普通转账", "不计收支", amt, "账户余额", "交易成功", "${txId}A7", ""),
+            )
+            val aliResult = CsvImportParsers.parseText("支付宝交易记录明细查询\r\n----\r\n" + buildCsvMulti(alipayHeader, alipayRows), zone)
+            aliResult.format shouldBe CsvImportFormat.ALIPAY_OFFICIAL
+            aliResult.rows shouldHaveSize 5
+            aliResult.errors shouldHaveSize 2
+            aliResult.rows.map { it.accountName to it.toAccountName } shouldBe listOf(
+                "支付宝" to "余额宝",
+                "余额宝" to "支付宝",
+                "示例储蓄卡(3001)" to "支付宝",
+                "支付宝" to "示例储蓄卡(3002)",
+                "支付宝" to "花呗",
+            )
+            aliResult.rows.all { it.kind == TransactionKind.TRANSFER }.shouldBeTrue()
+        }
+    }
+
+    @Test
+    fun `REG-08 WeChat and Alipay CSV transfer parser rejects garbage tails from 还款 and 到账 while preserving valid targets`() = runBugProperty(
+        bugId = "REG-08",
+        testName = "wechat_alipay_transfer_no_garbage_tail_slicing",
+        iterations = 40,
+    ) { config ->
+        val zone = ZoneId.of("Asia/Shanghai")
+        checkAll(
+            config,
+            SyntheticArbs.realisticBillCents(),
+            SyntheticArbs.syntheticNumericTxId(),
+        ) { amount, txId ->
+            val amt = Money.format(amount)
+            val wechatHeader = listOf(
+                "交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)",
+                "支付方式", "当前状态", "交易单号", "商户单号", "备注",
+            )
+            val wechatRows = listOf(
+                // 1. Generic 信用卡还款 -> must reject, never slice "款"
+                listOf("2026-06-15 09:00:00", "信用卡还款", "/", "信用卡还款", "/", "¥$amt", "零钱", "还款成功", "${txId}W1", "MW1", "/"),
+                // 2. Fallback bank credit card repayment -> must preserve "招商银行信用卡还款"
+                listOf("2026-06-15 09:01:00", "信用卡还款", "/", "招商银行信用卡还款", "/", "¥$amt", "零钱", "还款成功", "${txId}W2", "MW2", "/"),
+                // 3. Dash separator -> must extract "招商银行(1234)", never "款-招商银行(1234)"
+                listOf("2026-06-15 09:02:00", "信用卡还款", "/", "信用卡还款-招商银行(1234)", "/", "¥$amt", "零钱", "还款成功", "${txId}W3", "MW3", "/"),
+                // 4. Colon separator -> must extract "招商银行(1234)"
+                listOf("2026-06-15 09:03:00", "信用卡还款", "/", "信用卡还款：招商银行(1234)", "/", "¥$amt", "零钱", "还款成功", "${txId}W4", "MW4", "/"),
+                // 5. Explicit 还款给张三 -> must extract "张三"
+                listOf("2026-06-15 09:04:00", "信用卡还款", "/", "还款给张三", "/", "¥$amt", "零钱", "还款成功", "${txId}W5", "MW5", "/"),
+                // 6. Bare 还 not followed by 款 -> must extract "招商银行信用卡"
+                listOf("2026-06-15 09:05:00", "信用卡还款", "/", "还招商银行信用卡", "/", "¥$amt", "零钱", "还款成功", "${txId}W6", "MW6", "/"),
+                // 7. Single-char leftover 还账 -> must reject, never slice "账"
+                listOf("2026-06-15 09:06:00", "信用卡还款", "/", "还账", "/", "¥$amt", "零钱", "还款成功", "${txId}W7", "MW7", "/"),
+                // 8. Ambiguous 零钱提现到账 -> must reject, never slice "账"
+                listOf("2026-06-15 09:07:00", "零钱提现", "/", "零钱提现到账", "/", "¥$amt", "零钱", "提现已到账", "${txId}W8", "MW8", "/"),
+                // 9. 零钱提现到账 with valid counterparty -> must fall back to counterparty, not "账"
+                listOf("2026-06-15 09:08:00", "零钱提现", "示例储蓄卡(1002)", "零钱提现到账", "/", "¥$amt", "零钱", "提现已到账", "${txId}W9", "MW9", "/"),
+                // 10. Ambiguous 零钱通转出到账 -> must reject, never slice "账"
+                listOf("2026-06-15 09:09:00", "零钱通转出", "/", "零钱通转出到账", "/", "¥$amt", "/", "转出成功", "${txId}W10", "MW10", "/"),
+                // 11. Single-char leftover 提现至账 -> must reject, never slice "账"
+                listOf("2026-06-15 09:10:00", "零钱提现", "/", "提现至账", "/", "¥$amt", "零钱", "提现已到账", "${txId}W11", "MW11", "/"),
+            )
+            val wxResult = CsvImportParsers.parseText("微信支付账单明细\r\n----\r\n" + buildCsvMulti(wechatHeader, wechatRows), zone)
+            wxResult.format shouldBe CsvImportFormat.WECHAT_OFFICIAL
+            wxResult.rows shouldHaveSize 6
+            wxResult.errors shouldHaveSize 5
+            wxResult.rows.map { it.accountName to it.toAccountName } shouldBe listOf(
+                "微信零钱" to "招商银行信用卡还款",
+                "微信零钱" to "招商银行(1234)",
+                "微信零钱" to "招商银行(1234)",
+                "微信零钱" to "张三",
+                "微信零钱" to "招商银行信用卡",
+                "微信零钱" to "示例储蓄卡(1002)",
+            )
+            wxResult.rows.all { row ->
+                row.kind == TransactionKind.TRANSFER &&
+                    row.toAccountName !in setOf("款", "账") &&
+                    !row.toAccountName.startsWith("款-")
+            }.shouldBeTrue()
+
+            val alipayHeader = listOf(
+                "交易时间", "交易分类", "交易对方", "对方账号", "商品说明", "收/支",
+                "金额", "收/付款方式", "交易状态", "交易订单号", "备注",
+            )
+            val alipayRows = listOf(
+                // 1. Generic 信用卡还款 -> must reject, never slice "款"
+                listOf("2026-06-15 10:00:00", "信用借还", "", "", "信用卡还款", "不计收支", amt, "账户余额", "交易成功", "${txId}R1", ""),
+                // 2. Fallback bank credit card repayment -> must preserve "招商银行信用卡还款"
+                listOf("2026-06-15 10:01:00", "信用借还", "", "", "招商银行信用卡还款", "不计收支", amt, "账户余额", "交易成功", "${txId}R2", ""),
+                // 3. Dash separator -> must extract "招商银行(1234)", never "款-招商银行(1234)"
+                listOf("2026-06-15 10:02:00", "信用借还", "", "", "信用卡还款-招商银行(1234)", "不计收支", amt, "账户余额", "交易成功", "${txId}R3", ""),
+                // 4. Em-dash separator -> must extract "招商银行(1234)"
+                listOf("2026-06-15 10:03:00", "信用借还", "", "", "信用卡还款—招商银行(1234)", "不计收支", amt, "账户余额", "交易成功", "${txId}R4", ""),
+                // 5. Explicit 还款给张三 -> must extract "张三"
+                listOf("2026-06-15 10:04:00", "信用借还", "", "", "信用卡还款，还款给张三", "不计收支", amt, "账户余额", "交易成功", "${txId}R5", ""),
+                // 6. Ambiguous 余额提现到账 -> must reject, never slice "账"
+                listOf("2026-06-15 10:05:00", "转账", "", "", "余额提现到账", "不计收支", amt, "账户余额", "交易成功", "${txId}R6", ""),
+                // 7. 余额提现到账 with valid counterparty -> must fall back to counterparty, not "账"
+                listOf("2026-06-15 10:06:00", "转账", "示例储蓄卡(3002)", "", "余额提现到账", "不计收支", amt, "账户余额", "交易成功", "${txId}R7", ""),
+                // 8. Ambiguous 余额宝-转出到账 -> must reject, never slice "账"
+                listOf("2026-06-15 10:07:00", "投资理财", "天弘基金", "", "余额宝-转出到账", "不计收支", amt, "", "交易成功", "${txId}R8", ""),
+                // 9. Ambiguous 银行卡转账到账 -> must reject, never slice "账"
+                listOf("2026-06-15 10:08:00", "转账", "银行卡", "", "银行卡转账到账", "不计收支", amt, "账户余额", "交易成功", "${txId}R9", ""),
+                // 10. Valid 转账到招商银行 -> must extract "招商银行"
+                listOf("2026-06-15 10:09:00", "转账", "", "", "转账到招商银行", "不计收支", amt, "账户余额", "交易成功", "${txId}R10", ""),
+                // 11. Single-char garbage counterparty "账" -> must reject
+                listOf("2026-06-15 10:10:00", "转账", "账", "", "余额提现", "不计收支", amt, "账户余额", "交易成功", "${txId}R11", ""),
+            )
+            val aliResult = CsvImportParsers.parseText("支付宝交易记录明细查询\r\n----\r\n" + buildCsvMulti(alipayHeader, alipayRows), zone)
+            aliResult.format shouldBe CsvImportFormat.ALIPAY_OFFICIAL
+            aliResult.rows shouldHaveSize 6
+            aliResult.errors shouldHaveSize 5
+            aliResult.rows.map { it.accountName to it.toAccountName } shouldBe listOf(
+                "支付宝" to "招商银行信用卡还款",
+                "支付宝" to "招商银行(1234)",
+                "支付宝" to "招商银行(1234)",
+                "支付宝" to "张三",
+                "支付宝" to "示例储蓄卡(3002)",
+                "支付宝" to "招商银行",
+            )
+            aliResult.rows.all { row ->
+                row.kind == TransactionKind.TRANSFER &&
+                    row.toAccountName !in setOf("款", "账") &&
+                    !row.toAccountName.startsWith("款-")
+            }.shouldBeTrue()
+        }
+    }
+
+    @Test
+    fun `BUG-033 Alipay CSV skips official trailing summary and export note rows while preserving real row errors`() = runBugProperty(
+        bugId = "BUG-033",
+        testName = "alipay_footer_summary_filtered_without_swallowing_corrupted_rows",
+        iterations = 40,
+    ) { config ->
+        val zone = ZoneId.of("Asia/Shanghai")
+        val header = listOf(
+            "交易时间", "交易分类", "交易对方", "对方账号", "商品说明", "收/支",
+            "金额", "收/付款方式", "交易状态", "交易订单号", "备注",
+        )
+        val footerVariantsArb = Arb.element(
+            listOf(
+                "共2笔记录",
+                "已收入：1笔 88.00元",
+                "已支出：1笔 12.50元",
+                "导出时间：[2026-06-15 18:00:00]",
+                "特别提示：本账单仅作个人对账使用",
+            ),
+            listOf(
+                "共2笔记录，收入：1笔 88.00元，支出：1笔 12.50元,,,,,,,,,,",
+                "导出时间：2026-06-15 18:00:00,,,,,,,,,,",
+                "注：部分交易可能存在延迟,,,,,,,,,,",
+            ),
+            listOf(
+                "共2笔记录,收入：1笔 88.00元,支出：1笔 12.50元",
+                "不计收支：0笔 0.00元",
+                "温馨提示：请妥善保管账单文件",
+            ),
+            listOf(
+                "#共计2笔记录",
+                "总计：100.50元",
+                "以上为全部交易明细",
+            ),
+        )
+        checkAll(
+            config,
+            SyntheticArbs.realisticBillCents(),
+            SyntheticArbs.syntheticNumericTxId(),
+            footerVariantsArb,
+            Arb.element(Charsets.UTF_8, gb18030),
+        ) { amount, txId, footerLines, charset ->
+            val amt = Money.format(amount)
+            val dataRows = listOf(
+                listOf("2026-06-15 10:00:00", "餐饮美食", "示例咖啡馆", "", "美式咖啡", "支出", amt, "余额宝", "交易成功", "${txId}1", ""),
+                listOf("2026-06-15 12:00:00", "转账红包", "示例联系人", "", "转账收款", "收入", amt, "账户余额", "交易成功", "${txId}2", ""),
+            )
+            val cleanCsv = "支付宝交易记录明细查询\r\n----\r\n" +
+                buildCsvMulti(header, dataRows) +
+                footerLines.joinToString("\r\n") + "\r\n"
+
+            val cleanResult = CsvImportParsers.parseBytes(cleanCsv.toByteArray(charset), zone)
+            cleanResult.format shouldBe CsvImportFormat.ALIPAY_OFFICIAL
+            cleanResult.rows shouldHaveSize 2
+            cleanResult.errors.shouldBeEmpty()
+            cleanResult.totalDataRows shouldBe 2
+
+            // Genuinely corrupted rows (truncated data row + invalid amount row + unknown single-cell garbage) MUST still report errors.
+            val corruptedCsv = "支付宝交易记录明细查询\r\n----\r\n" +
+                buildCsvMulti(header, dataRows) +
+                "2026-06-15 13:00:00,餐饮美食,截断商户\r\n" +
+                "\"2026-06-15 14:00:00\",\"餐饮美食\",\"坏金额商户\",\"\",\"商品\",\"支出\",\"0.00\",\"余额宝\",\"交易成功\",\"${txId}3\",\"注：说明\"\r\n" +
+                "未知乱码截断行\r\n" +
+                footerLines.joinToString("\r\n") + "\r\n"
+
+            val corruptedResult = CsvImportParsers.parseBytes(corruptedCsv.toByteArray(charset), zone)
+            corruptedResult.format shouldBe CsvImportFormat.ALIPAY_OFFICIAL
+            corruptedResult.rows shouldHaveSize 2
+            corruptedResult.errors shouldHaveSize 3
+            corruptedResult.totalDataRows shouldBe 5
+        }
+    }
+
+    @Test
+    fun `REG-20 restores 到账户 transfer targets while blocking 到账 status and credit-card period fake accounts`() = runBugProperty(
+        bugId = "REG-20",
+        testName = "wechat_alipay_transfer_account_prefix_and_credit_card_status_filtering",
+        iterations = 40,
+    ) { config ->
+        val zone = ZoneId.of("Asia/Shanghai")
+        checkAll(
+            config,
+            SyntheticArbs.realisticBillCents(),
+            SyntheticArbs.syntheticNumericTxId(),
+        ) { amount, txId ->
+            val amt = Money.format(amount)
+            val wechatHeader = listOf(
+                "交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)",
+                "支付方式", "当前状态", "交易单号", "商户单号", "备注",
+            )
+            val wechatRows = listOf(
+                // Valid "到账户..." targets
+                listOf("2026-06-15 08:00:00", "零钱提现", "/", "零钱提现到账户(1234)", "/", "¥$amt", "零钱", "提现已到账", "${txId}W1", "MW1", "/"),
+                listOf("2026-06-15 08:01:00", "零钱通转出", "/", "零钱通转出到账户(1234)", "/", "¥$amt", "/", "转出成功", "${txId}W2", "MW2", "/"),
+                // Valid real credit-card targets preserved
+                listOf("2026-06-15 08:02:00", "信用卡还款", "/", "招商银行信用卡还款", "/", "¥$amt", "零钱", "还款成功", "${txId}W3", "MW3", "/"),
+                listOf("2026-06-15 08:03:00", "信用卡还款", "/", "信用卡还款-招商银行(1234)", "/", "¥$amt", "零钱", "还款成功", "${txId}W4", "MW4", "/"),
+                listOf("2026-06-15 08:04:00", "信用卡还款", "/", "还招商银行信用卡", "/", "¥$amt", "零钱", "还款成功", "${txId}W5", "MW5", "/"),
+                listOf("2026-06-15 08:05:00", "信用卡还款", "/", "招商银行信用卡还款-6月账单", "/", "¥$amt", "零钱", "还款成功", "${txId}W6", "MW6", "/"),
+                listOf("2026-06-15 08:06:00", "信用卡还款", "招商银行信用卡", "已还清", "/", "¥$amt", "零钱", "还款成功", "${txId}W7", "MW7", "/"),
+                // Blocked "到账" / "到账中" / "到账成功" and bare "账户"
+                listOf("2026-06-15 08:10:00", "零钱提现", "/", "零钱提现到账", "/", "¥$amt", "零钱", "提现已到账", "${txId}W8", "MW8", "/"),
+                listOf("2026-06-15 08:11:00", "零钱提现", "/", "零钱提现到账中", "/", "¥$amt", "零钱", "处理中", "${txId}W9", "MW9", "/"),
+                listOf("2026-06-15 08:12:00", "零钱提现", "/", "零钱提现到账成功", "/", "¥$amt", "零钱", "提现已到账", "${txId}W10", "MW10", "/"),
+                listOf("2026-06-15 08:13:00", "零钱通转出", "/", "零钱通转出到账中", "/", "¥$amt", "/", "转出中", "${txId}W11", "MW11", "/"),
+                listOf("2026-06-15 08:14:00", "零钱通转出", "/", "零钱通转出到账成功", "/", "¥$amt", "/", "转出成功", "${txId}W12", "MW12", "/"),
+                listOf("2026-06-15 08:15:00", "零钱提现", "/", "零钱提现到账户", "/", "¥$amt", "零钱", "提现已到账", "${txId}W13", "MW13", "/"),
+                // Blocked credit-card status / period fake accounts
+                listOf("2026-06-15 08:20:00", "信用卡还款", "/", "已还清", "/", "¥$amt", "零钱", "还款成功", "${txId}W14", "MW14", "/"),
+                listOf("2026-06-15 08:21:00", "信用卡还款", "/", "还账单", "/", "¥$amt", "零钱", "还款成功", "${txId}W15", "MW15", "/"),
+                listOf("2026-06-15 08:22:00", "信用卡还款", "/", "信用卡还款-6月账单", "/", "¥$amt", "零钱", "还款成功", "${txId}W16", "MW16", "/"),
+                listOf("2026-06-15 08:23:00", "信用卡还款", "/", "信用卡还款-已到账", "/", "¥$amt", "零钱", "还款成功", "${txId}W17", "MW17", "/"),
+                listOf("2026-06-15 08:24:00", "信用卡还款", "/", "信用卡还款：成功", "/", "¥$amt", "零钱", "还款成功", "${txId}W18", "MW18", "/"),
+                listOf("2026-06-15 08:25:00", "信用卡还款", "/", "信用卡还款成功", "/", "¥$amt", "零钱", "还款成功", "${txId}W19", "MW19", "/"),
+                listOf("2026-06-15 08:26:00", "信用卡还款", "/", "还信用卡账单", "/", "¥$amt", "零钱", "还款成功", "${txId}W20", "MW20", "/"),
+                listOf("2026-06-15 08:27:00", "信用卡还款", "/", "信用卡还款-2026年6月账单", "/", "¥$amt", "零钱", "还款成功", "${txId}W21", "MW21", "/"),
+            )
+            val wxResult = CsvImportParsers.parseText("微信支付账单明细\r\n----\r\n" + buildCsvMulti(wechatHeader, wechatRows), zone)
+            wxResult.format shouldBe CsvImportFormat.WECHAT_OFFICIAL
+            wxResult.rows shouldHaveSize 7
+            wxResult.errors shouldHaveSize 14
+            wxResult.rows.map { it.accountName to it.toAccountName } shouldBe listOf(
+                "微信零钱" to "账户(1234)",
+                "零钱通" to "账户(1234)",
+                "微信零钱" to "招商银行信用卡还款",
+                "微信零钱" to "招商银行(1234)",
+                "微信零钱" to "招商银行信用卡",
+                "微信零钱" to "招商银行信用卡还款",
+                "微信零钱" to "招商银行信用卡",
+            )
+            val forbiddenFakeAccounts = setOf(
+                "款", "账", "清", "账单", "6月账单", "2026年6月账单", "已到账", "到账", "到账中", "到账成功",
+                "成功", "已还清", "还账单", "账户", "信用卡还款-6月账单", "信用卡还款-已到账", "信用卡还款：成功",
+            )
+            wxResult.rows.all { row ->
+                row.kind == TransactionKind.TRANSFER && row.toAccountName !in forbiddenFakeAccounts
+            }.shouldBeTrue()
+
+            val alipayHeader = listOf(
+                "交易时间", "交易分类", "交易对方", "对方账号", "商品说明", "收/支",
+                "金额", "收/付款方式", "交易状态", "交易订单号", "备注",
+            )
+            val alipayRows = listOf(
+                // Valid "到账户..." targets
+                listOf("2026-06-15 09:00:00", "投资理财", "天弘基金", "", "余额宝-转出到账户余额", "不计收支", amt, "", "交易成功", "${txId}A1", ""),
+                listOf("2026-06-15 09:01:00", "投资理财", "天弘基金", "", "余额宝-提现到账户余额", "不计收支", amt, "", "交易成功", "${txId}A2", ""),
+                listOf("2026-06-15 09:02:00", "投资理财", "天弘基金", "", "余额宝-转出到账户余额-已到账", "不计收支", amt, "", "交易成功", "${txId}A3", ""),
+                listOf("2026-06-15 09:03:00", "转账", "", "", "转账到账户余额", "不计收支", amt, "示例储蓄卡(3001)", "交易成功", "${txId}A4", ""),
+                listOf("2026-06-15 09:04:00", "转账", "", "", "转到账户(1234)", "不计收支", amt, "账户余额", "交易成功", "${txId}A5", ""),
+                listOf("2026-06-15 09:05:00", "转账", "", "", "余额提现到账户(1234)", "不计收支", amt, "账户余额", "交易成功", "${txId}A6", ""),
+                // Valid real credit-card targets preserved
+                listOf("2026-06-15 09:06:00", "信用借还", "", "", "招商银行信用卡还款", "不计收支", amt, "账户余额", "交易成功", "${txId}A7", ""),
+                listOf("2026-06-15 09:07:00", "信用借还", "", "", "信用卡还款-招商银行(1234)", "不计收支", amt, "账户余额", "交易成功", "${txId}A8", ""),
+                listOf("2026-06-15 09:08:00", "信用卡还款", "", "", "还招商银行信用卡", "不计收支", amt, "账户余额", "交易成功", "${txId}A9", ""),
+                listOf("2026-06-15 09:09:00", "信用借还", "", "", "招商银行信用卡还款-6月账单", "不计收支", amt, "账户余额", "交易成功", "${txId}A10", ""),
+                // Blocked "到账" / "到账中" / "到账成功" and bare "账户"
+                listOf("2026-06-15 09:10:00", "投资理财", "天弘基金", "", "余额宝-转出到账", "不计收支", amt, "", "交易成功", "${txId}A11", ""),
+                listOf("2026-06-15 09:11:00", "投资理财", "天弘基金", "", "余额宝-转出到账中", "不计收支", amt, "", "交易成功", "${txId}A12", ""),
+                listOf("2026-06-15 09:12:00", "投资理财", "天弘基金", "", "余额宝-提现到账成功", "不计收支", amt, "", "交易成功", "${txId}A13", ""),
+                listOf("2026-06-15 09:13:00", "转账", "", "", "转账到账", "不计收支", amt, "账户余额", "交易成功", "${txId}A14", ""),
+                listOf("2026-06-15 09:14:00", "转账", "", "", "转账到账中", "不计收支", amt, "账户余额", "交易成功", "${txId}A15", ""),
+                listOf("2026-06-15 09:15:00", "转账", "", "", "转到账成功", "不计收支", amt, "账户余额", "交易成功", "${txId}A16", ""),
+                listOf("2026-06-15 09:16:00", "转账", "", "", "转账到账户", "不计收支", amt, "示例储蓄卡(3001)", "交易成功", "${txId}A17", ""),
+                listOf("2026-06-15 09:17:00", "投资理财", "天弘基金", "", "余额宝-转出到账户", "不计收支", amt, "", "交易成功", "${txId}A18", ""),
+                // Blocked credit-card status / period fake accounts
+                listOf("2026-06-15 09:20:00", "信用卡还款", "", "", "已还清", "不计收支", amt, "账户余额", "交易成功", "${txId}A19", ""),
+                listOf("2026-06-15 09:21:00", "信用卡还款", "", "", "还账单", "不计收支", amt, "账户余额", "交易成功", "${txId}A20", ""),
+                listOf("2026-06-15 09:22:00", "信用借还", "", "", "信用卡还款-6月账单", "不计收支", amt, "账户余额", "交易成功", "${txId}A21", ""),
+                listOf("2026-06-15 09:23:00", "信用借还", "", "", "信用卡还款-已到账", "不计收支", amt, "账户余额", "交易成功", "${txId}A22", ""),
+                listOf("2026-06-15 09:24:00", "信用借还", "", "", "信用卡还款：成功", "不计收支", amt, "账户余额", "交易成功", "${txId}A23", ""),
+                listOf("2026-06-15 09:25:00", "信用借还", "", "", "信用卡还款成功", "不计收支", amt, "账户余额", "交易成功", "${txId}A24", ""),
+                listOf("2026-06-15 09:26:00", "信用借还", "", "", "信用卡还款-本期账单", "不计收支", amt, "账户余额", "交易成功", "${txId}A25", ""),
+            )
+            val aliResult = CsvImportParsers.parseText("支付宝交易记录明细查询\r\n----\r\n" + buildCsvMulti(alipayHeader, alipayRows), zone)
+            aliResult.format shouldBe CsvImportFormat.ALIPAY_OFFICIAL
+            aliResult.rows shouldHaveSize 10
+            aliResult.errors shouldHaveSize 15
+            aliResult.rows.map { it.accountName to it.toAccountName } shouldBe listOf(
+                "余额宝" to "支付宝",
+                "余额宝" to "支付宝",
+                "余额宝" to "支付宝",
+                "示例储蓄卡(3001)" to "支付宝",
+                "支付宝" to "账户(1234)",
+                "支付宝" to "账户(1234)",
+                "支付宝" to "招商银行信用卡还款",
+                "支付宝" to "招商银行(1234)",
+                "支付宝" to "招商银行信用卡",
+                "支付宝" to "招商银行信用卡还款",
+            )
+            aliResult.rows.all { row ->
+                row.kind == TransactionKind.TRANSFER && row.toAccountName !in forbiddenFakeAccounts
+            }.shouldBeTrue()
+        }
+    }
+
+    @Test
+    fun `SSOT WeChat and Alipay CSV category inference aligns with MerchantLexicon and never emits stale 收款转账 or expense category on income`() =
+        runBugProperty(
+            bugId = "V12-SSOT-01",
+            testName = "csv_platform_category_inference_ssot_alignment",
+            iterations = 40,
+        ) { config ->
+            val zone = ZoneId.of("Asia/Shanghai")
+            val expenseCases = Arb.of(
+                Triple("优衣库官方旗舰店", "T恤", "服饰美容"),
+                Triple("万达影城", "电影票", "休闲娱乐"),
+                Triple("新华书店", "图书", "学习教育"),
+                Triple("乐刻健身", "月卡", "运动健身"),
+                Triple("美团单车", "骑行", "交通出行"),
+                Triple("瑞幸咖啡", "拿铁", "餐饮美食"),
+            )
+
+            checkAll(
+                config,
+                expenseCases,
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.syntheticNumericTxId(),
+            ) { (merchant, product, expectedExpenseCat), amount, txId ->
+                val amt = Money.format(amount)
+                val wechatHeader = listOf(
+                    "交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)",
+                    "支付方式", "当前状态", "交易单号", "商户单号", "备注",
+                )
+                val wechatRows = listOf(
+                    // 1. Expense uses full MerchantLexicon (all 12 expense categories)
+                    listOf("2026-06-15 10:00:00", "商户消费", merchant, product, "支出", "¥$amt", "零钱", "支付成功", "${txId}C1", "MC1", "/"),
+                    // 2. Income transfer with meal note must stay "转账收款", NEVER "收款转账" or "餐饮美食"
+                    listOf("2026-06-15 10:05:00", "转账", "示例同事", "吃饭AA", "收入", "¥$amt", "零钱", "已收钱", "${txId}C2", "MC2", "/"),
+                    // 3. Income redpacket maps to seeded "人情红包"
+                    listOf("2026-06-15 10:10:00", "微信红包", "示例家人", "/", "收入", "¥$amt", "零钱", "已存入零钱", "${txId}C3", "MC3", "/"),
+                    // 4. Income salary maps to seeded "工资薪酬"
+                    listOf("2026-06-15 10:15:00", "转账", "星河科技", "代发工资", "收入", "¥$amt", "零钱", "已收钱", "${txId}C4", "MC4", "/"),
+                )
+                val wxResult = CsvImportParsers.parseText("微信支付账单明细\r\n----\r\n" + buildCsvMulti(wechatHeader, wechatRows), zone)
+                wxResult.errors.shouldBeEmpty()
+                wxResult.rows.map { it.category } shouldBe listOf(
+                    expectedExpenseCat,
+                    "转账收款",
+                    "人情红包",
+                    "工资薪酬",
+                )
+                wxResult.rows.none { it.category == "收款转账" }.shouldBeTrue()
+
+                // 5. Alipay CSV keeps explicit 交易分类 verbatim and falls back to MerchantLexicon when blank
+                val alipayHeader = listOf(
+                    "交易时间", "交易分类", "交易对方", "对方账号", "商品说明", "收/支",
+                    "金额", "收/付款方式", "交易状态", "交易订单号", "备注",
+                )
+                val alipayRows = listOf(
+                    listOf("2026-06-15 11:00:00", "自定义官方分类", merchant, "", product, "支出", amt, "余额宝", "交易成功", "${txId}AC1", ""),
+                    listOf("2026-06-15 11:05:00", "", merchant, "", product, "支出", amt, "余额宝", "交易成功", "${txId}AC2", ""),
+                    listOf("2026-06-15 11:10:00", "", "示例同事", "", "吃饭AA转账收款", "收入", amt, "账户余额", "交易成功", "${txId}AC3", ""),
+                )
+                val aliResult = CsvImportParsers.parseText("支付宝交易记录明细查询\r\n----\r\n" + buildCsvMulti(alipayHeader, alipayRows), zone)
+                aliResult.errors.shouldBeEmpty()
+                aliResult.rows.map { it.category } shouldBe listOf(
+                    "自定义官方分类",
+                    expectedExpenseCat,
+                    "转账收款",
+                )
+            }
+        }
+
+    private fun buildCsv(cols: List<Pair<String, String>>): String =
+        buildCsvMulti(cols.map { it.first }, listOf(cols.map { it.second }))
+
+    private fun buildCsvMulti(header: List<String>, dataRows: List<List<String>>): String = buildString {
+        append(header.joinToString(",") { "\"${it.replace("\"", "\"\"")}\"" })
+        append("\r\n")
+        dataRows.forEach { row ->
+            append(row.joinToString(",") { "\"${it.replace("\"", "\"\"")}\"" })
+            append("\r\n")
+        }
+    }
+}

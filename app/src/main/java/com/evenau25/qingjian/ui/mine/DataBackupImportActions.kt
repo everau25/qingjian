@@ -1,0 +1,174 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.ui.mine
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.evenau25.qingjian.BuildConfig
+import com.evenau25.qingjian.core.bookkeeping.CsvExportRow
+import com.evenau25.qingjian.core.bookkeeping.CsvExporter
+import com.evenau25.qingjian.core.bookkeeping.DecodedBackup
+import com.evenau25.qingjian.core.bookkeeping.PlainBackupCodec
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.data.QingJianDataLayer
+import com.evenau25.qingjian.data.prefs.AppPreferencesRepository
+import com.evenau25.qingjian.domain.model.ImportBatchFormat
+import com.evenau25.qingjian.domain.model.ImportPreview
+import com.evenau25.qingjian.domain.model.toCoreSource
+import com.evenau25.qingjian.domain.port.LedgerRepositoryPort
+import com.evenau25.qingjian.ui.components.DurableOperationGate
+import com.evenau25.qingjian.ui.components.openTruncatingOutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.OutputStreamWriter
+import java.time.ZoneId
+
+/**
+ * Durable IO helpers and process-lifetime concurrency gate for [DataBackupImportScreen].
+ * All output streams explicitly use `"wt"` truncation mode and operate on `applicationContext`
+ * inside `applicationScope` so back navigation / rotation never truncates files or leaks UI state.
+ */
+internal object DataBackupImportActions {
+    val gate = DurableOperationGate()
+
+    suspend fun exportJsonBackup(appContext: Context, data: QingJianDataLayer, uri: Uri): String {
+        val json = data.backupRestoreUseCase.exportJson(BuildConfig.VERSION_NAME)
+        appContext.contentResolver.openTruncatingOutputStream(uri)?.use { out ->
+            val writer = OutputStreamWriter(out, Charsets.UTF_8)
+            writer.write(json)
+            writer.flush()
+        } ?: error("无法写入所选文件")
+        return "已导出明文全量 JSON 备份"
+    }
+
+    fun decodeJsonBackup(appContext: Context, uri: Uri): DecodedBackup =
+        appContext.contentResolver.openInputStream(uri)?.use { PlainBackupCodec.decodeStream(it) }
+            ?: error("无法读取备份文件")
+
+    suspend fun exportCsvBills(
+        appContext: Context,
+        data: QingJianDataLayer,
+        uri: Uri,
+        zoneId: ZoneId,
+    ): String {
+        val ledgersById = data.ledgerRepository.getAll().associateBy { it.id }
+        val accountsById = data.accountRepository.getAll(includeArchived = true).associateBy { it.id }
+        val catsById = data.categoryRepository.getAll(includeArchived = true).associateBy { it.id }
+        val txs = data.transactionRepository.getAll()
+        val rows = txs.map { tx ->
+            CsvExportRow(
+                uid = tx.uid,
+                occurredAtMs = tx.occurredAtMs,
+                kind = tx.type,
+                amountCents = tx.amountCents,
+                category = tx.categoryId?.let { catsById[it]?.name } ?: "其他",
+                accountName = tx.accountId?.let { accountsById[it]?.name }.orEmpty(),
+                toAccountName = tx.toAccountId?.let { accountsById[it]?.name }.orEmpty(),
+                merchant = tx.merchant,
+                note = tx.note,
+                source = tx.source.toCoreSource(),
+                origin = tx.origin,
+                transactionId = tx.externalTxId,
+                recordedAtMs = tx.createdAtMs,
+                timeExplicit = tx.timeExplicit,
+                ledgerName = ledgersById[tx.ledgerId]?.name ?: "日常账本",
+                externalRefundId = if (tx.type == TransactionKind.REFUND) tx.externalRefundId else null,
+                discountCents = tx.discountCents,
+            )
+        }
+        val count = appContext.contentResolver.openTruncatingOutputStream(uri)?.use { out ->
+            CsvExporter.export(rows, out, zoneId)
+        } ?: error("无法写入 CSV 文件")
+        return "已导出 $count 笔账单（UTF-8 BOM CSV）"
+    }
+
+    suspend fun previewImportFile(appContext: Context, data: QingJianDataLayer, uri: Uri): ImportPreview {
+        val fileName = queryDisplayName(appContext, uri) ?: "import.csv"
+        val input = appContext.contentResolver.openInputStream(uri) ?: error("无法打开所选文件")
+        return input.use { stream ->
+            data.importBillsUseCase.previewStream(stream, fileName)
+        }
+    }
+
+    suspend fun restoreBackup(data: QingJianDataLayer?, decoded: DecodedBackup): String {
+        val layer = data ?: error("数据库未就绪")
+        val prefsBefore = layer.preferencesRepository.awaitLoaded()
+        val prevActiveUid = prefsBefore.activeLedgerId
+            .takeIf { it > 0L }
+            ?.let { layer.ledgerRepository.getById(it)?.uid }
+        val prevAutoCaptureUid = prefsBefore.autoCaptureLedgerId
+            .takeIf { it > 0L }
+            ?.let { layer.ledgerRepository.getById(it)?.uid }
+
+        val summary = layer.backupRestoreUseCase.restoreSnapshot(snapshot = decoded.snapshot)
+
+        withContext(Dispatchers.IO) {
+            layer.taskImageStorage.purgeExcept(emptySet())
+        }
+        remapLedgerPreferencesAfterRestore(
+            preferencesRepository = layer.preferencesRepository,
+            ledgerRepository = layer.ledgerRepository,
+            previousActiveLedgerUid = prevActiveUid,
+            previousAutoCaptureLedgerUid = prevAutoCaptureUid,
+        )
+        layer.rescheduleAllAlarms()
+        return "恢复完成：${summary.transactionCount} 笔账单、${summary.accountCount} 个账户"
+    }
+
+    /**
+     * Remaps `activeLedgerId` and `autoCaptureLedgerId` after a full backup restore reassigns
+     * SQLite AUTOINCREMENT ledger IDs. Matches each previously selected ledger by its stable
+     * `uid`, or resets to `0L` (default-ledger fallback) if that UID is absent from the snapshot.
+     */
+    internal suspend fun remapLedgerPreferencesAfterRestore(
+        preferencesRepository: AppPreferencesRepository,
+        ledgerRepository: LedgerRepositoryPort,
+        previousActiveLedgerUid: String?,
+        previousAutoCaptureLedgerUid: String?,
+    ) {
+        val prefs = preferencesRepository.awaitLoaded()
+        val newActiveId = previousActiveLedgerUid
+            ?.let { ledgerRepository.getByUid(it)?.id }
+            ?: 0L
+        if (prefs.activeLedgerId != newActiveId) {
+            preferencesRepository.setActiveLedgerId(newActiveId)
+        }
+        val newAutoCaptureId = previousAutoCaptureLedgerUid
+            ?.let { ledgerRepository.getByUid(it)?.id }
+            ?: 0L
+        if (prefs.autoCaptureLedgerId != newAutoCaptureId) {
+            preferencesRepository.setAutoCaptureLedgerId(newAutoCaptureId)
+        }
+    }
+
+    suspend fun commitImport(data: QingJianDataLayer?, preview: ImportPreview, ledgerId: Long): String {
+        val layer = data ?: error("数据库未就绪")
+        val res = layer.importBillsUseCase.commit(preview, ledgerId, skipDuplicates = true)
+        return "已导入 ${res.batch.importedCount} 笔账单（重复跳过 ${res.batch.duplicateCount}）"
+    }
+
+    suspend fun undoBatch(data: QingJianDataLayer?, batchId: Long): String {
+        val layer = data ?: error("数据库未就绪")
+        val summary = layer.importBillsUseCase.undoBatch(batchId)
+        return "已撤销该批次，删除 ${summary.deletedTransactionCount} 笔账单"
+    }
+
+    fun formatBatchLabel(format: ImportBatchFormat): String = when (format) {
+        ImportBatchFormat.QINGJIAN_CSV -> "青笺记 CSV"
+        ImportBatchFormat.WECHAT_CSV -> "微信账单 CSV"
+        ImportBatchFormat.ALIPAY_CSV -> "支付宝账单 CSV"
+        ImportBatchFormat.QIANJI_CSV -> "钱迹 CSV"
+        ImportBatchFormat.QINGJIAN_BACKUP_JSON -> "青笺记 JSON"
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
+}

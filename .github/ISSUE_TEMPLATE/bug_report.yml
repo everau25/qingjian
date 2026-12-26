@@ -1,0 +1,56 @@
+name: Bug 反馈
+description: 反馈闪退、识别漏记/误记、金额统计异常或界面问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量填写完整环境信息；如附带日志，**推荐使用应用内置的「零 PII 脱敏诊断包」**，请勿上传含真实姓名、手机号或完整银行卡号的截图原图。
+  - type: input
+    id: app_version
+    attributes:
+      label: 青笺记版本
+      placeholder: 例如：v1.2.1 (code 7)
+    validations:
+      required: true
+  - type: input
+    id: device_env
+    attributes:
+      label: 设备与系统环境
+      placeholder: 例如：Android 16 / arm64-v8a / SukiSU-Ultra（或无 Root 手动模式）
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类型
+      options:
+        - 支付页面离线 OCR 识别漏记 / 误记
+        - 银行 / 钱包 / 短信动账通知识别异常
+        - 跨 App 去重 / 优惠核销 / 互转合并异常
+        - 账单统计 / 资产余额 / 预算计算异常
+        - 备份恢复 / CSV 导入导出异常
+        - 界面交互 / 闪退崩溃
+        - 其他问题
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: 请描述触发场景、预期结果与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏诊断包 / 堆栈信息（可选）
+      placeholder: 请粘贴已脱敏的诊断 JSON 片段或崩溃黑匣子堆栈（切勿粘贴真实隐私信息）
+      render: text
+  - type: checkboxes
+    id: privacy_confirm
+    attributes:
+      label: 隐私自查
+      options:
+        - label: 我已确认提交内容不包含真实姓名、手机号、完整银行卡号或未打码账单原图
+          required: true

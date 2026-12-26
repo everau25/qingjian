@@ -1,0 +1,28 @@
+name: 功能建议 / 渠道适配
+description: 提出新功能想法，或申请适配新的支付页面 / 银行动账通知格式
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 建议类型
+      options:
+        - 适配新的支付 App 或银行通知
+        - 记账 / 预算 / 统计功能增强
+        - 导入导出格式支持
+        - 界面体验优化
+        - 其他建议
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 需求描述与使用场景
+      placeholder: 请说明希望解决的痛点与理想交互方式
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: 脱敏示例文本（若为新渠道适配，可选）
+      placeholder: 可将真实商户名/卡尾号/金额替换为示例值后粘贴通知文案或页面结构

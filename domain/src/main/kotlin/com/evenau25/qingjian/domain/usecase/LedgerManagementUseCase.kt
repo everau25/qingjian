@@ -1,0 +1,322 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.domain.usecase
+
+import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.MerchantMatchMode
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Account
+import com.evenau25.qingjian.domain.model.Budget
+import com.evenau25.qingjian.domain.model.Category
+import com.evenau25.qingjian.domain.model.DomainConstraintException
+import com.evenau25.qingjian.domain.model.DomainValidationException
+import com.evenau25.qingjian.domain.model.Ledger
+import com.evenau25.qingjian.domain.model.RecurringRule
+import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.port.AccountRepositoryPort
+import com.evenau25.qingjian.domain.port.BudgetRepositoryPort
+import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
+import com.evenau25.qingjian.domain.port.ChannelDefaultRepositoryPort
+import com.evenau25.qingjian.domain.port.ClockPort
+import com.evenau25.qingjian.domain.port.LedgerRepositoryPort
+import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
+import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
+import com.evenau25.qingjian.domain.port.SystemClockPort
+import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
+import com.evenau25.qingjian.domain.port.TransactionRunner
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Pure-JVM domain management facade consolidating validation, lifecycle, archive-fallback,
+ * batch-delete ordering, and edit-time merchant-learning rules across ledgers, accounts,
+ * categories, budgets, recurring rules, merchant rules, and transactions.
+ */
+class LedgerManagementUseCase(
+    private val txRunner: TransactionRunner,
+    private val ledgerRepo: LedgerRepositoryPort,
+    private val accountRepo: AccountRepositoryPort,
+    private val categoryRepo: CategoryRepositoryPort,
+    private val channelDefaultRepo: ChannelDefaultRepositoryPort,
+    private val txRepo: TransactionRepositoryPort,
+    private val budgetRepo: BudgetRepositoryPort,
+    private val recurringRepo: RecurringRepositoryPort,
+    private val merchantRuleRepo: MerchantRuleRepositoryPort,
+    private val commitTransaction: CommitTransactionUseCase,
+    private val capturePipeline: CapturePipelineUseCase,
+    private val clock: ClockPort = SystemClockPort,
+) {
+    suspend fun saveTransaction(draft: TransactionDraft, editTransactionId: Long?): Transaction =
+        saveTransactionWithLearning(
+            draft = draft,
+            editTransactionId = editTransactionId,
+            transactionRepository = txRepo,
+            commitAdd = { commitTransaction.add(it) },
+            commitUpdate = { id, updatedDraft -> commitTransaction.update(id, updatedDraft) },
+            learnMerchantCategory = { dir, merchant, categoryId ->
+                capturePipeline.learnMerchantPreference(
+                    direction = dir,
+                    merchant = merchant,
+                    categoryId = categoryId,
+                    accountId = null,
+                )
+            },
+        )
+
+    suspend fun deleteTransactionWithSnapshot(txId: Long): Transaction = txRunner.inTransaction {
+        val snapshot = txRepo.getById(txId)
+            ?: throw DomainValidationException("账单不存在或已被删除")
+        commitTransaction.deleteInTransaction(txId, cascadeRefunds = false)
+        snapshot
+    }
+
+    suspend fun restoreTransaction(tx: Transaction): Transaction =
+        commitTransaction.add(
+            TransactionDraft(
+                uid = tx.uid,
+                ledgerId = tx.ledgerId,
+                type = tx.type,
+                amountCents = tx.amountCents,
+                categoryId = tx.categoryId,
+                accountId = tx.accountId,
+                toAccountId = tx.toAccountId,
+                refundOfId = tx.refundOfId,
+                merchant = tx.merchant,
+                note = tx.note,
+                occurredAtMs = tx.occurredAtMs,
+                timeExplicit = tx.timeExplicit,
+                source = tx.source,
+                origin = tx.origin,
+                externalTxId = tx.externalTxId,
+                externalRefundId = tx.externalRefundId,
+                reviewState = tx.reviewState,
+                duplicateOfId = tx.duplicateOfId,
+                recurringRuleId = tx.recurringRuleId,
+                recurringDueDay = tx.recurringDueDay,
+                importBatchId = tx.importBatchId,
+                discountCents = tx.discountCents,
+            ),
+        )
+
+    suspend fun deleteTransactionsBatch(ids: Set<Long>): Int {
+        if (ids.isEmpty()) return 0
+        return txRunner.inTransaction {
+            val loaded = ids.mapNotNull { txRepo.getById(it) }
+            val ordered = loaded.filter { it.type == TransactionKind.REFUND } +
+                loaded.filter { it.type != TransactionKind.REFUND }
+            var count = 0
+            for (tx in ordered) {
+                if (commitTransaction.deleteInTransaction(tx.id, cascadeRefunds = false)) {
+                    count += 1
+                }
+            }
+            count
+        }
+    }
+
+    suspend fun saveAccount(account: Account): Long = saveAccountValidated(
+        account = account,
+        txRunner = txRunner,
+        accountRepository = accountRepo,
+        transactionRepository = txRepo,
+        nowMs = clock.nowMillis(),
+    )
+
+    suspend fun restoreAccount(accountId: Long): Account = restoreAccountById(
+        accountId = accountId,
+        accountRepository = accountRepo,
+        nowMs = clock.nowMillis(),
+    )
+
+    suspend fun setChannelDefault(channel: String, accountId: Long?) {
+        val normalizedChannel = channel.trim().lowercase(Locale.ROOT)
+        if (normalizedChannel !in CONFIGURABLE_CHANNELS) {
+            throw DomainValidationException("不支持配置该自动记账渠道：$channel")
+        }
+        txRunner.inTransaction {
+            if (accountId == null) {
+                channelDefaultRepo.clearChannelDefault(normalizedChannel)
+            } else {
+                val target = accountRepo.getById(accountId)
+                    ?: throw DomainValidationException("目标账户不存在")
+                if (target.isArchived) {
+                    throw DomainValidationException("已归档账户不可设为自动记账默认账户，请先恢复账户")
+                }
+                channelDefaultRepo.setChannelDefault(normalizedChannel, target.id)
+            }
+        }
+    }
+
+    suspend fun deleteOrArchiveAccount(accountId: Long): Boolean {
+        val existing = accountRepo.getById(accountId)
+            ?: throw DomainValidationException("账户不存在")
+        return try {
+            accountRepo.deleteById(accountId)
+            true
+        } catch (_: DomainConstraintException) {
+            txRunner.inTransaction {
+                val latest = accountRepo.getById(accountId) ?: existing
+                accountRepo.upsert(
+                    latest.copy(isArchived = true, updatedAtMs = clock.nowMillis()),
+                )
+                val boundChannels = channelDefaultRepo.getAll()
+                    .filter { it.accountId == accountId && it.channel != AccountChannelResolver.CHANNEL_DEFAULT }
+                for (binding in boundChannels) {
+                    channelDefaultRepo.clearChannelDefault(binding.channel)
+                }
+            }
+            false
+        }
+    }
+
+    suspend fun saveCategory(category: Category): Long {
+        val trimmed = category.name.trim()
+        if (trimmed.isEmpty()) throw DomainValidationException("请输入分类名称")
+        return txRunner.inTransaction {
+            val duplicate = categoryRepo.findByDirectionAndName(category.direction, trimmed)
+            if (duplicate != null && duplicate.id != category.id) {
+                val message = if (duplicate.isArchived) {
+                    "同方向下已存在已归档分类「$trimmed」，可在已归档列表中恢复"
+                } else {
+                    "同方向下已存在分类「$trimmed」"
+                }
+                throw DomainValidationException(message)
+            }
+            categoryRepo.upsert(
+                category.copy(
+                    uid = category.uid.ifBlank { "cat_${UUID.randomUUID()}" },
+                    name = trimmed,
+                ),
+            )
+        }
+    }
+
+    suspend fun restoreCategory(categoryId: Long): Category = restoreCategoryById(
+        categoryId = categoryId,
+        categoryRepository = categoryRepo,
+    )
+
+    suspend fun deleteCategory(categoryId: Long): Boolean {
+        val existing = categoryRepo.getById(categoryId)
+            ?: throw DomainValidationException("分类不存在")
+        if (existing.isSystem) throw DomainValidationException("系统默认兜底分类不可删除")
+        return try {
+            categoryRepo.deleteById(categoryId)
+            true
+        } catch (_: DomainConstraintException) {
+            categoryRepo.upsert(existing.copy(isArchived = true))
+            false
+        }
+    }
+
+    suspend fun saveLedger(ledger: Ledger): Long {
+        val trimmed = ledger.name.trim()
+        if (trimmed.isEmpty()) throw DomainValidationException("请输入账本名称")
+        return ledgerRepo.upsert(
+            ledger.copy(
+                uid = ledger.uid.ifBlank { "ledger_${UUID.randomUUID()}" },
+                name = trimmed,
+                createdAtMs = if (ledger.createdAtMs > 0L) ledger.createdAtMs else clock.nowMillis(),
+            ),
+        )
+    }
+
+    /** Deletes a non-default, empty ledger and returns the first remaining fallback ledger ID. */
+    suspend fun deleteLedger(ledgerId: Long): Long? {
+        val all = ledgerRepo.getAll()
+        if (all.size <= 1) throw DomainValidationException("至少保留一个账本")
+        val target = all.firstOrNull { it.id == ledgerId }
+            ?: throw DomainValidationException("账本不存在")
+        if (target.isDefault) throw DomainValidationException("默认账本不可删除")
+        try {
+            ledgerRepo.deleteById(ledgerId)
+        } catch (_: DomainConstraintException) {
+            throw DomainValidationException("该账本下仍有账单或规则，请先清空后再删除")
+        }
+        return all.firstOrNull { it.id != ledgerId }?.id
+    }
+
+    suspend fun saveBudget(budget: Budget): Long {
+        if (budget.limitCents <= 0L) throw DomainValidationException("预算金额必须大于 0")
+        return txRunner.inTransaction {
+            if (budget.id > 0L) {
+                val conflict = budgetRepo.getByLedger(budget.ledgerId).any { other ->
+                    other.id != budget.id &&
+                        other.categoryId == budget.categoryId &&
+                        other.periodType == budget.periodType &&
+                        other.yearMonth == budget.yearMonth
+                }
+                if (conflict) {
+                    throw DomainValidationException("该周期与分类下已存在预算，请直接编辑原预算")
+                }
+            }
+            budgetRepo.upsert(budget.copy(updatedAtMs = clock.nowMillis()))
+        }
+    }
+
+    suspend fun deleteBudget(budgetId: Long) {
+        budgetRepo.deleteById(budgetId)
+    }
+
+    suspend fun saveRecurringRule(rule: RecurringRule): Long {
+        val trimmed = rule.name.trim()
+        if (trimmed.isEmpty()) throw DomainValidationException("请输入规则名称")
+        if (rule.amountCents <= 0L) throw DomainValidationException("金额必须大于 0")
+        return recurringRepo.upsert(
+            rule.copy(
+                uid = rule.uid.ifBlank { "rec_${UUID.randomUUID()}" },
+                name = trimmed,
+                createdAtMs = if (rule.createdAtMs > 0L) rule.createdAtMs else clock.nowMillis(),
+            ),
+        )
+    }
+
+    suspend fun deleteRecurringRule(ruleId: Long) {
+        recurringRepo.deleteById(ruleId)
+    }
+
+    suspend fun toggleRecurringRule(ruleId: Long, enabled: Boolean) {
+        val existing = recurringRepo.getById(ruleId)
+            ?: throw DomainValidationException("周期规则不存在")
+        recurringRepo.upsert(existing.copy(isEnabled = enabled))
+    }
+
+    suspend fun saveMerchantRule(
+        id: Long,
+        direction: Direction,
+        matchMode: MerchantMatchMode,
+        pattern: String,
+        categoryId: Long?,
+        accountId: Long?,
+    ): Long = saveMerchantRuleValidated(
+        id = id,
+        direction = direction,
+        matchMode = matchMode,
+        pattern = pattern,
+        categoryId = categoryId,
+        accountId = accountId,
+        txRunner = txRunner,
+        merchantRuleRepository = merchantRuleRepo,
+        nowMs = clock.nowMillis(),
+    )
+
+    suspend fun deleteMerchantRule(ruleId: Long) {
+        merchantRuleRepo.deleteById(ruleId)
+    }
+
+    companion object {
+        const val CHANNEL_WECHAT: String = "wechat"
+        const val CHANNEL_ALIPAY: String = "alipay"
+        const val CHANNEL_ABC: String = "abc"
+
+        val CONFIGURABLE_CHANNELS: Set<String> = setOf(
+            CHANNEL_WECHAT,
+            CHANNEL_ALIPAY,
+            CHANNEL_ABC,
+        )
+    }
+}

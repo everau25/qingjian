@@ -1,0 +1,195 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.ui.state
+
+import android.database.sqlite.SQLiteConstraintException
+import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.MerchantMatchMode
+import com.evenau25.qingjian.data.QingJianDataLayer
+import com.evenau25.qingjian.data.prefs.AppPreferencesRepository
+import com.evenau25.qingjian.domain.model.Account
+import com.evenau25.qingjian.domain.model.Budget
+import com.evenau25.qingjian.domain.model.Category
+import com.evenau25.qingjian.domain.model.DomainConstraintException
+import com.evenau25.qingjian.domain.model.DomainValidationException
+import com.evenau25.qingjian.domain.model.Ledger
+import com.evenau25.qingjian.domain.model.RecurringRule
+import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.port.AccountRepositoryPort
+import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
+import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
+import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
+import com.evenau25.qingjian.domain.port.TransactionRunner
+import com.evenau25.qingjian.domain.usecase.TransactionDraft
+import com.evenau25.qingjian.domain.usecase.restoreAccountById as domainRestoreAccountById
+import com.evenau25.qingjian.domain.usecase.restoreCategoryById as domainRestoreCategoryById
+import com.evenau25.qingjian.domain.usecase.saveAccountValidated as domainSaveAccountValidated
+import com.evenau25.qingjian.domain.usecase.saveMerchantRuleValidated as domainSaveMerchantRuleValidated
+import com.evenau25.qingjian.domain.usecase.saveTransactionWithLearning as domainSaveTransactionWithLearning
+import com.evenau25.qingjian.domain.usecase.shouldLearnMerchantCategoryOnSave as domainShouldLearnMerchantCategoryOnSave
+
+/**
+ * Thin Android-layer IO mutation bridge invoked by [LedgerViewModel]:
+ * delegates all validation & business rules to `:domain` `LedgerManagementUseCase`
+ * while coordinating app-only side effects (`prefsRepo`, `rescheduleAllAlarms`, SQLite error copy).
+ */
+internal class LedgerMutations(
+    private val data: QingJianDataLayer,
+    private val prefsRepo: AppPreferencesRepository,
+) {
+    suspend fun saveTransaction(draft: TransactionDraft, editTransactionId: Long?): Transaction =
+        data.ledgerManagementUseCase.saveTransaction(draft, editTransactionId)
+
+    suspend fun deleteTransactionWithSnapshot(txId: Long): Transaction =
+        data.ledgerManagementUseCase.deleteTransactionWithSnapshot(txId)
+
+    suspend fun restoreTransaction(tx: Transaction): Transaction =
+        data.ledgerManagementUseCase.restoreTransaction(tx)
+
+    suspend fun deleteTransactionsBatch(ids: Set<Long>): Int =
+        data.ledgerManagementUseCase.deleteTransactionsBatch(ids)
+
+    suspend fun saveAccount(account: Account): Long =
+        data.ledgerManagementUseCase.saveAccount(account)
+
+    suspend fun restoreAccount(accountId: Long): Account =
+        data.ledgerManagementUseCase.restoreAccount(accountId)
+
+    suspend fun deleteOrArchiveAccount(accountId: Long): Boolean =
+        data.ledgerManagementUseCase.deleteOrArchiveAccount(accountId)
+
+    suspend fun setChannelDefault(channel: String, accountId: Long?) =
+        data.ledgerManagementUseCase.setChannelDefault(channel, accountId)
+
+    suspend fun saveCategory(category: Category): Long =
+        data.ledgerManagementUseCase.saveCategory(category)
+
+    suspend fun restoreCategory(categoryId: Long): Category =
+        data.ledgerManagementUseCase.restoreCategory(categoryId)
+
+    suspend fun deleteCategory(categoryId: Long): Boolean =
+        data.ledgerManagementUseCase.deleteCategory(categoryId)
+
+    suspend fun saveLedger(ledger: Ledger): Long =
+        data.ledgerManagementUseCase.saveLedger(ledger)
+
+    suspend fun deleteLedger(ledgerId: Long) {
+        val fallbackLedgerId = data.ledgerManagementUseCase.deleteLedger(ledgerId)
+        if (prefsRepo.current.activeLedgerId == ledgerId && fallbackLedgerId != null) {
+            prefsRepo.setActiveLedgerId(fallbackLedgerId)
+        }
+    }
+
+    suspend fun saveBudget(budget: Budget): Long =
+        data.ledgerManagementUseCase.saveBudget(budget)
+
+    suspend fun saveRecurringRule(rule: RecurringRule): Long {
+        val id = data.ledgerManagementUseCase.saveRecurringRule(rule)
+        data.rescheduleAllAlarms()
+        return id
+    }
+
+    suspend fun deleteRecurringRule(ruleId: Long) {
+        data.ledgerManagementUseCase.deleteRecurringRule(ruleId)
+        data.rescheduleAllAlarms()
+    }
+
+    suspend fun toggleRecurringRule(ruleId: Long, enabled: Boolean) {
+        data.ledgerManagementUseCase.toggleRecurringRule(ruleId, enabled)
+        data.rescheduleAllAlarms()
+    }
+
+    suspend fun saveMerchantRule(
+        id: Long,
+        direction: Direction,
+        matchMode: MerchantMatchMode,
+        pattern: String,
+        categoryId: Long?,
+        accountId: Long?,
+    ): Long = data.ledgerManagementUseCase.saveMerchantRule(
+        id = id,
+        direction = direction,
+        matchMode = matchMode,
+        pattern = pattern,
+        categoryId = categoryId,
+        accountId = accountId,
+    )
+
+    suspend fun deleteMerchantRule(ruleId: Long) =
+        data.ledgerManagementUseCase.deleteMerchantRule(ruleId)
+
+    fun friendlyErrorMessage(error: Throwable): String = when (error) {
+        is DomainValidationException -> error.message ?: "输入数据校验失败"
+        is DomainConstraintException,
+        is SQLiteConstraintException,
+        -> "操作违反数据约束，可能存在重名或关联记录"
+        else -> error.message?.ifBlank { null } ?: "操作失败，请稍后重试"
+    }
+}
+
+internal suspend fun saveAccountValidated(
+    account: Account,
+    txRunner: TransactionRunner,
+    accountRepository: AccountRepositoryPort,
+    transactionRepository: TransactionRepositoryPort,
+    nowMs: Long,
+): Long = domainSaveAccountValidated(account, txRunner, accountRepository, transactionRepository, nowMs)
+
+internal suspend fun restoreAccountById(
+    accountId: Long,
+    accountRepository: AccountRepositoryPort,
+    nowMs: Long,
+): Account = domainRestoreAccountById(accountId, accountRepository, nowMs)
+
+internal suspend fun restoreCategoryById(
+    categoryId: Long,
+    categoryRepository: CategoryRepositoryPort,
+): Category = domainRestoreCategoryById(categoryId, categoryRepository)
+
+internal fun shouldLearnMerchantCategoryOnSave(
+    previous: Transaction?,
+    saved: Transaction,
+    editTransactionId: Long?,
+): Boolean = domainShouldLearnMerchantCategoryOnSave(previous, saved, editTransactionId)
+
+internal suspend fun saveTransactionWithLearning(
+    draft: TransactionDraft,
+    editTransactionId: Long?,
+    transactionRepository: TransactionRepositoryPort,
+    commitAdd: suspend (TransactionDraft) -> Transaction,
+    commitUpdate: suspend (Long, TransactionDraft) -> Transaction,
+    learnMerchantCategory: suspend (Direction, String, Long) -> Unit,
+): Transaction = domainSaveTransactionWithLearning(
+    draft = draft,
+    editTransactionId = editTransactionId,
+    transactionRepository = transactionRepository,
+    commitAdd = commitAdd,
+    commitUpdate = commitUpdate,
+    learnMerchantCategory = learnMerchantCategory,
+)
+
+internal suspend fun saveMerchantRuleValidated(
+    id: Long,
+    direction: Direction,
+    matchMode: MerchantMatchMode,
+    pattern: String,
+    categoryId: Long?,
+    accountId: Long?,
+    txRunner: TransactionRunner,
+    merchantRuleRepository: MerchantRuleRepositoryPort,
+    nowMs: Long,
+): Long = domainSaveMerchantRuleValidated(
+    id = id,
+    direction = direction,
+    matchMode = matchMode,
+    pattern = pattern,
+    categoryId = categoryId,
+    accountId = accountId,
+    txRunner = txRunner,
+    merchantRuleRepository = merchantRuleRepository,
+    nowMs = nowMs,
+)

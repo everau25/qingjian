@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- China Construction Bank (#0066B3 double-C ancient coin with upper-right break) -->
+    <path
+        android:fillColor="#0066B3"
+        android:pathData="M 21.21 8.65 A 9.8 9.8 0 1 1 17.48 3.88 L 15.8 6.36 A 6.8 6.8 0 1 0 18.39 9.67 Z" />
+    <path
+        android:fillColor="#0066B3"
+        android:pathData="M 17.31 10.07 A 5.65 5.65 0 1 1 15.16 7.32 L 13.52 9.75 L 9.75 9.75 L 9.75 14.25 L 14.25 14.25 L 14.25 11.18 Z" />
+    <path
+        android:fillColor="#0066B3"
+        android:pathData="M 16 5.4 L 17.9 6.5 L 16.6 8.3 L 14.8 7.2 Z" />
+</vector>

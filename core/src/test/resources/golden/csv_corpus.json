@@ -1,0 +1,163 @@
+[
+  {
+    "id": "wechat_official_statement",
+    "description": "WeChat official CSV with preamble, expense, income, transfer, zero-amount, full-refund skip, and ambiguous withdrawal error",
+    "csvResource": "golden/csv/wechat_official.csv",
+    "expectedFormat": "WECHAT_OFFICIAL",
+    "testGb18030": true,
+    "testRoundTripExport": false,
+    "expectedTotalDataRows": 6,
+    "expectedErrorCount": 3,
+    "expectedRows": [
+      {
+        "kind": "EXPENSE",
+        "amountCents": 2850,
+        "category": "餐饮美食",
+        "accountName": "零钱",
+        "toAccountName": "",
+        "merchant": "瑞幸咖啡",
+        "transactionId": "WX2026061500000001"
+      },
+      {
+        "kind": "INCOME",
+        "amountCents": 12000,
+        "category": "转账收款",
+        "accountName": "零钱",
+        "toAccountName": "",
+        "merchant": "示例好友",
+        "transactionId": "WX2026061500000002"
+      },
+      {
+        "kind": "TRANSFER",
+        "amountCents": 50000,
+        "category": "转账",
+        "accountName": "示例储蓄卡(1001)",
+        "toAccountName": "微信零钱",
+        "merchant": "/",
+        "transactionId": "WX2026061500000003"
+      }
+    ]
+  },
+  {
+    "id": "alipay_official_statement",
+    "description": "Alipay official CSV with preamble, expense, standalone refund, Yuebao transfer, closed/zero errors, and official trailing footers",
+    "csvResource": "golden/csv/alipay_official.csv",
+    "expectedFormat": "ALIPAY_OFFICIAL",
+    "testGb18030": true,
+    "testRoundTripExport": false,
+    "expectedTotalDataRows": 5,
+    "expectedErrorCount": 2,
+    "expectedRows": [
+      {
+        "kind": "EXPENSE",
+        "amountCents": 3200,
+        "category": "餐饮美食",
+        "accountName": "余额宝",
+        "toAccountName": "",
+        "merchant": "星巴克咖啡",
+        "transactionId": "ALI2026061500000001"
+      },
+      {
+        "kind": "REFUND",
+        "amountCents": 1200,
+        "category": "餐饮美食",
+        "accountName": "余额宝",
+        "toAccountName": "",
+        "merchant": "星巴克咖啡",
+        "transactionId": "ALI2026061500000001_RF1"
+      },
+      {
+        "kind": "TRANSFER",
+        "amountCents": 20000,
+        "category": "投资理财",
+        "accountName": "支付宝",
+        "toAccountName": "余额宝",
+        "merchant": "天弘基金",
+        "transactionId": "ALI2026061500000002"
+      }
+    ]
+  },
+  {
+    "id": "qingjian_roundtrip_statement",
+    "description": "QingJian native CSV with formula-sanitized note, transfer, inline refund, standalone refund, and zero-amount error row",
+    "csvResource": "golden/csv/qingjian_roundtrip.csv",
+    "expectedFormat": "QINGJIAN",
+    "testGb18030": false,
+    "testRoundTripExport": true,
+    "expectedTotalDataRows": 5,
+    "expectedErrorCount": 1,
+    "expectedRows": [
+      {
+        "kind": "EXPENSE",
+        "amountCents": 3500,
+        "category": "餐饮美食",
+        "accountName": "微信零钱",
+        "toAccountName": "",
+        "merchant": "瑞幸咖啡",
+        "note": "=SUM(A1:A2)",
+        "transactionId": "WX2026061500000101"
+      },
+      {
+        "kind": "TRANSFER",
+        "amountCents": 10000,
+        "category": "转账",
+        "accountName": "微信零钱",
+        "toAccountName": "招行储蓄卡(1001)",
+        "merchant": "内部转入",
+        "note": "每月储蓄"
+      },
+      {
+        "kind": "EXPENSE",
+        "amountCents": 6000,
+        "category": "购物消费",
+        "accountName": "微信零钱",
+        "toAccountName": "",
+        "merchant": "示例书店",
+        "note": "部分退款",
+        "transactionId": "WX2026061500000103",
+        "refundOriginalCents": 8000,
+        "refundedCents": 2000
+      },
+      {
+        "kind": "REFUND",
+        "amountCents": 1500,
+        "category": "餐饮美食",
+        "accountName": "支付宝",
+        "toAccountName": "",
+        "merchant": "星巴克咖啡",
+        "note": "独立退款",
+        "transactionId": "ALI2026061500000104",
+        "externalRefundId": "RF2026061500000001"
+      }
+    ]
+  },
+  {
+    "id": "qianji_v10_statement",
+    "description": "Qianji V10 CSV with expense, transfer, non-zero fee error, unsupported mark error, and zero-amount error",
+    "csvResource": "golden/csv/qianji_v10.csv",
+    "expectedFormat": "QIANJI_V10",
+    "testGb18030": false,
+    "testRoundTripExport": false,
+    "expectedTotalDataRows": 5,
+    "expectedErrorCount": 3,
+    "expectedRows": [
+      {
+        "kind": "EXPENSE",
+        "amountCents": 2450,
+        "category": "餐饮/咖啡",
+        "accountName": "微信零钱",
+        "toAccountName": "",
+        "merchant": "瑞幸咖啡",
+        "transactionId": "QJ2026061500000001"
+      },
+      {
+        "kind": "TRANSFER",
+        "amountCents": 30000,
+        "category": "转账",
+        "accountName": "招行储蓄卡",
+        "toAccountName": "微信零钱",
+        "merchant": "内部转入"
+      }
+    ]
+  }
+]

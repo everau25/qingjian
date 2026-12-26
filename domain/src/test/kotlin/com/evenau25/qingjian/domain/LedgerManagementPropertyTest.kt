@@ -1,0 +1,715 @@
+/*
+ * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
+ * Copyright (C) 2026 evenau25
+ *
+ * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ */
+package com.evenau25.qingjian.domain
+
+import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.MerchantMatchMode
+import com.evenau25.qingjian.core.bookkeeping.AccountType
+import com.evenau25.qingjian.core.bookkeeping.RecurrenceFrequency
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Account
+import com.evenau25.qingjian.domain.model.Budget
+import com.evenau25.qingjian.domain.model.Category
+import com.evenau25.qingjian.domain.model.DomainValidationException
+import com.evenau25.qingjian.domain.model.Ledger
+import com.evenau25.qingjian.domain.model.RecurringRule
+import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.model.TransactionSource
+import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
+import com.evenau25.qingjian.domain.usecase.TransactionDraft
+import com.evenau25.qingjian.domain.usecase.saveAccountValidated
+import com.evenau25.qingjian.pbt.runBugProperty
+import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
+import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import io.kotest.property.Arb
+import io.kotest.property.arbitrary.boolean
+import io.kotest.property.arbitrary.element
+import io.kotest.property.arbitrary.enum
+import io.kotest.property.arbitrary.long
+import io.kotest.property.checkAll
+import kotlinx.coroutines.test.runTest
+import org.junit.Test
+import java.time.Instant
+import java.time.LocalDate
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Pure-JVM unit & property-based suite verifying [LedgerManagementUseCase] and
+ * `LedgerManagementRules` across accounts, categories, ledgers, budgets, recurring rules,
+ * merchant rules, batch-delete ordering/atomicity, undo-restore, and edit-time learning.
+ */
+class LedgerManagementPropertyTest {
+
+    private val baseMs = Instant.parse("2026-06-15T12:00:00Z").toEpochMilli()
+    private val baseEpochDay = LocalDate.of(2026, 6, 15).toEpochDay()
+
+    private fun sampleRecurring(
+        ledgerId: Long,
+        accountId: Long,
+        categoryId: Long?,
+        name: String = "月租",
+        amountCents: Long = 200_000L,
+        toAccountId: Long? = null,
+    ) = RecurringRule(
+        uid = "",
+        name = name,
+        ledgerId = ledgerId,
+        type = if (toAccountId != null) TransactionKind.TRANSFER else TransactionKind.EXPENSE,
+        amountCents = amountCents,
+        categoryId = categoryId,
+        accountId = accountId,
+        toAccountId = toAccountId,
+        frequency = RecurrenceFrequency.MONTHLY,
+        startEpochDay = baseEpochDay,
+        nextDueEpochDay = baseEpochDay,
+    )
+
+    @Test
+    fun `account save conserves balance delta strips ASSET liability fields enforces BUG-024 and handles delete-or-archive`() =
+        runBugProperty(
+            bugId = "PLAN-3A",
+            testName = "accountLifecycleBalanceDeltaTypeGuardAndArchiveFallback",
+            iterations = 60,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<AccountType>(),
+                Arb.long(-500_000L..500_000L),
+                Arb.long(-500_000L..500_000L),
+                Arb.long(100L..100_000L),
+                Arb.boolean(),
+            ) { origType, initialCents, editedInitialCents, spendCents, useAsToAccount ->
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+
+                // Blank name rejected
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveAccount(
+                        Account(uid = "", name = "   ", nameNormalized = "", accountType = origType),
+                    )
+                }.message shouldBe "请输入账户名称"
+
+                // Create strips liability-only fields when ASSET
+                val id = fixture.manage.saveAccount(
+                    Account(
+                        uid = "",
+                        name = "  主力账户  ",
+                        nameNormalized = "",
+                        accountType = origType,
+                        iconKey = "card",
+                        colorHex = "#112233",
+                        initialBalanceCents = initialCents,
+                        creditLimitCents = 800_000L,
+                        billDay = 12,
+                        repayDay = 28,
+                        note = "  备注  ",
+                    ),
+                )
+                val created = db.accountRepo.getById(id).shouldNotBeNull()
+                created.name shouldBe "主力账户"
+                created.note shouldBe "备注"
+                created.balanceCents shouldBe initialCents
+                created.uid.startsWith("acc_").shouldBeTrue()
+                if (origType == AccountType.ASSET) {
+                    created.creditLimitCents.shouldBeNull()
+                    created.billDay.shouldBeNull()
+                    created.repayDay.shouldBeNull()
+                } else {
+                    created.creditLimitCents shouldBe 800_000L
+                    created.billDay shouldBe 12
+                    created.repayDay shouldBe 28
+                }
+
+                // Duplicate normalized name rejected (active hint)
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveAccount(
+                        Account(uid = "", name = " 主力账户 ", nameNormalized = "", accountType = AccountType.ASSET),
+                    )
+                }.message.shouldNotBeNull().shouldContain("已存在同名账户")
+
+                // Post a transaction referencing this account (either accountId or toAccountId)
+                val other = db.seedAccount("acc_other", "备用卡", AccountType.ASSET, 500_000L)
+                if (useAsToAccount) {
+                    fixture.commit.add(
+                        TransactionDraft(
+                            ledgerId = basics.ledgerId,
+                            type = TransactionKind.TRANSFER,
+                            amountCents = spendCents,
+                            accountId = other.id,
+                            toAccountId = id,
+                            occurredAtMs = baseMs,
+                        ),
+                    )
+                } else {
+                    fixture.commit.add(
+                        TransactionDraft(
+                            ledgerId = basics.ledgerId,
+                            type = TransactionKind.EXPENSE,
+                            amountCents = spendCents,
+                            categoryId = basics.foodCategoryId,
+                            accountId = id,
+                            occurredAtMs = baseMs,
+                        ),
+                    )
+                }
+                val afterTx = db.accountRepo.getById(id).shouldNotBeNull()
+
+                // Edit initial balance preserves exact diff on balanceCents and keeps blank icon/color fallback
+                clock.advanceMillis(1_000L)
+                fixture.manage.saveAccount(
+                    afterTx.copy(
+                        iconKey = "",
+                        colorHex = "",
+                        initialBalanceCents = editedInitialCents,
+                    ),
+                )
+                val edited = db.accountRepo.getById(id).shouldNotBeNull()
+                edited.balanceCents shouldBe afterTx.balanceCents + (editedInitialCents - initialCents)
+                edited.iconKey shouldBe "card"
+                edited.colorHex shouldBe "#112233"
+
+                // BUG-024: switching ASSET <-> LIABILITY with history MUST fail
+                val flippedType = if (origType == AccountType.ASSET) AccountType.LIABILITY else AccountType.ASSET
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveAccount(edited.copy(accountType = flippedType))
+                }.message.shouldNotBeNull().shouldContain("历史流水")
+
+                // deleteOrArchiveAccount auto-archives referenced account (returns false)
+                clock.advanceMillis(1_000L)
+                fixture.manage.deleteOrArchiveAccount(id).shouldBeFalse()
+                val archived = db.accountRepo.getById(id).shouldNotBeNull()
+                archived.isArchived.shouldBeTrue()
+                archived.updatedAtMs shouldBe clock.nowMillis()
+
+                // Archived duplicate collision mentions recovery
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveAccount(
+                        Account(uid = "", name = "主力账户", nameNormalized = "", accountType = AccountType.ASSET),
+                    )
+                }.message.shouldNotBeNull().shouldContain("已归档")
+
+                // restoreAccount restores and is idempotent on already active account
+                clock.advanceMillis(1_000L)
+                val restored = fixture.manage.restoreAccount(id)
+                restored.isArchived.shouldBeFalse()
+                restored.updatedAtMs shouldBe clock.nowMillis()
+                val restoredAgain = fixture.manage.restoreAccount(id)
+                restoredAgain shouldBe restored
+
+                // Unreferenced account hard-deletes (returns true); recurring-referenced auto-archives
+                val freeAcc = db.seedAccount("acc_free", "临时钱包", AccountType.ASSET, 0L)
+                fixture.manage.deleteOrArchiveAccount(freeAcc.id).shouldBeTrue()
+                db.accountRepo.getById(freeAcc.id).shouldBeNull()
+
+                val recAcc = db.seedAccount("acc_rec", "周期扣款卡", AccountType.ASSET, 0L)
+                fixture.manage.saveRecurringRule(sampleRecurring(basics.ledgerId, recAcc.id, basics.foodCategoryId))
+                fixture.manage.deleteOrArchiveAccount(recAcc.id).shouldBeFalse()
+                db.accountRepo.getById(recAcc.id).shouldNotBeNull().isArchived.shouldBeTrue()
+            }
+        }
+
+    @Test
+    fun `category save uniqueness opposite-direction allowance system guard FK auto-archive and restore`() =
+        runBugProperty(
+            bugId = "PLAN-3A",
+            testName = "categoryLifecycleUniquenessSystemGuardAndArchive",
+            iterations = 40,
+        ) { config ->
+            checkAll(config, Arb.enum<Direction>()) { dir ->
+                val opposite = if (dir == Direction.EXPENSE) Direction.INCOME else Direction.EXPENSE
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val acc = db.seedAccount("acc_1", "钱包", AccountType.ASSET, 100_000L)
+
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveCategory(Category(uid = "", name = "  ", direction = dir))
+                }.message shouldBe "请输入分类名称"
+
+                val catId = fixture.manage.saveCategory(Category(uid = "", name = "  咖啡  ", direction = dir))
+                db.categoryRepo.getById(catId).shouldNotBeNull().name shouldBe "咖啡"
+
+                // Same name in same direction rejected
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveCategory(Category(uid = "", name = "咖啡", direction = dir))
+                }.message.shouldNotBeNull().shouldContain("已存在分类")
+
+                // Same name in opposite direction allowed
+                val oppId = fixture.manage.saveCategory(Category(uid = "", name = "咖啡", direction = opposite))
+                db.categoryRepo.getById(oppId).shouldNotBeNull().direction shouldBe opposite
+
+                // System category cannot be deleted
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.deleteCategory(basics.fallbackExpenseCategoryId)
+                }.message shouldBe "系统默认兜底分类不可删除"
+
+                // Unreferenced custom category hard-deletes (returns true)
+                fixture.manage.deleteCategory(oppId).shouldBeTrue()
+                db.categoryRepo.getById(oppId).shouldBeNull()
+
+                // Category with child category (parentId) auto-archives (returns false)
+                val childId = fixture.manage.saveCategory(
+                    Category(uid = "", name = "手冲咖啡", direction = dir, parentId = catId),
+                )
+                fixture.manage.deleteCategory(catId).shouldBeFalse()
+                db.categoryRepo.getById(catId).shouldNotBeNull().isArchived.shouldBeTrue()
+
+                // Archived duplicate collision hints recovery
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveCategory(Category(uid = "", name = "咖啡", direction = dir))
+                }.message.shouldNotBeNull().shouldContain("已归档分类")
+
+                // Restore works and is idempotent
+                fixture.manage.restoreCategory(catId).isArchived.shouldBeFalse()
+                fixture.manage.restoreCategory(catId).isArchived.shouldBeFalse()
+
+                // Category referenced by transaction auto-archives
+                fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = if (dir == Direction.INCOME) TransactionKind.INCOME else TransactionKind.EXPENSE,
+                        amountCents = 1_500L,
+                        categoryId = childId,
+                        accountId = acc.id,
+                        occurredAtMs = baseMs,
+                    ),
+                )
+                fixture.manage.deleteCategory(childId).shouldBeFalse()
+                db.categoryRepo.getById(childId).shouldNotBeNull().isArchived.shouldBeTrue()
+            }
+        }
+
+    @Test
+    fun `ledger save and delete enforce last-ledger default missing FK-restricted guards and return sorted fallback`() =
+        runTest {
+            val clock = TestClockPort(baseMs)
+            val db = FakeDomainDatabase()
+            val fixture = db.useCases(clock)
+            val basics = db.seedBasicLedgerAndCategories()
+            val acc = db.seedAccount("acc_1", "钱包", AccountType.ASSET, 50_000L)
+
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveLedger(Ledger(uid = "", name = "   "))
+            }.message shouldBe "请输入账本名称"
+
+            // Only 1 ledger -> blocked
+            shouldThrow<DomainValidationException> {
+                fixture.manage.deleteLedger(basics.ledgerId)
+            }.message shouldBe "至少保留一个账本"
+
+            val travelId = fixture.manage.saveLedger(Ledger(uid = "", name = "  差旅账本 ", sortOrder = 2))
+            val workId = fixture.manage.saveLedger(Ledger(uid = "", name = "工作账本", sortOrder = 1))
+            db.ledgerRepo.getById(travelId).shouldNotBeNull().let {
+                it.name shouldBe "差旅账本"
+                it.createdAtMs shouldBe baseMs
+                it.uid.startsWith("ledger_").shouldBeTrue()
+            }
+
+            // Missing ID -> blocked
+            shouldThrow<DomainValidationException> {
+                fixture.manage.deleteLedger(999_999L)
+            }.message shouldBe "账本不存在"
+
+            // Default ledger -> blocked
+            shouldThrow<DomainValidationException> {
+                fixture.manage.deleteLedger(basics.ledgerId)
+            }.message shouldBe "默认账本不可删除"
+
+            // Ledger with recurring rule -> FK restricted error
+            val ruleId = fixture.manage.saveRecurringRule(sampleRecurring(travelId, acc.id, basics.foodCategoryId))
+            shouldThrow<DomainValidationException> {
+                fixture.manage.deleteLedger(travelId)
+            }.message shouldBe "该账本下仍有账单或规则，请先清空后再删除"
+            db.ledgerRepo.getById(travelId).shouldNotBeNull()
+
+            // Remove rule, delete ledger -> succeeds and returns first remaining ledger by sortOrder
+            fixture.manage.deleteRecurringRule(ruleId)
+            val fallbackId = fixture.manage.deleteLedger(travelId)
+            fallbackId shouldBe basics.ledgerId
+            db.ledgerRepo.getById(travelId).shouldBeNull()
+            db.ledgerRepo.getById(workId).shouldNotBeNull()
+        }
+
+    @Test
+    fun `budget and recurring rule validation toggle and delete enforce exact guards`() = runTest {
+        val clock = TestClockPort(baseMs)
+        val db = FakeDomainDatabase()
+        val fixture = db.useCases(clock)
+        val basics = db.seedBasicLedgerAndCategories()
+        val acc = db.seedAccount("acc_1", "现金", AccountType.ASSET, 10_000L)
+
+        // Budget guard
+        shouldThrow<DomainValidationException> {
+            fixture.manage.saveBudget(Budget(ledgerId = basics.ledgerId, limitCents = 0L))
+        }.message shouldBe "预算金额必须大于 0"
+        val budgetId = fixture.manage.saveBudget(Budget(ledgerId = basics.ledgerId, limitCents = 100_000L))
+        db.budgetRepo.getByLedger(basics.ledgerId).single().let {
+            it.id shouldBe budgetId
+            it.updatedAtMs shouldBe baseMs
+        }
+        fixture.manage.deleteBudget(budgetId)
+        db.budgetRepo.getByLedger(basics.ledgerId).shouldBeEmpty()
+
+        // Recurring rule guards
+        shouldThrow<DomainValidationException> {
+            fixture.manage.saveRecurringRule(sampleRecurring(basics.ledgerId, acc.id, basics.foodCategoryId, name = "  "))
+        }.message shouldBe "请输入规则名称"
+        shouldThrow<DomainValidationException> {
+            fixture.manage.saveRecurringRule(sampleRecurring(basics.ledgerId, acc.id, basics.foodCategoryId, amountCents = 0L))
+        }.message shouldBe "金额必须大于 0"
+        shouldThrow<DomainValidationException> {
+            fixture.manage.toggleRecurringRule(999L, false)
+        }.message shouldBe "周期规则不存在"
+
+        val recId = fixture.manage.saveRecurringRule(
+            sampleRecurring(basics.ledgerId, acc.id, basics.foodCategoryId, name = "  房租  ", amountCents = 250_000L),
+        )
+        db.recurringRepo.getById(recId).shouldNotBeNull().let {
+            it.name shouldBe "房租"
+            it.uid.startsWith("rec_").shouldBeTrue()
+            it.isEnabled.shouldBeTrue()
+        }
+        fixture.manage.toggleRecurringRule(recId, false)
+        db.recurringRepo.getById(recId).shouldNotBeNull().isEnabled.shouldBeFalse()
+        fixture.manage.deleteRecurringRule(recId)
+        db.recurringRepo.getById(recId).shouldBeNull()
+    }
+
+    @Test
+    fun `batch delete orders REFUND first rolls back atomically and snapshot-restore preserves all fields and balance`() =
+        runBugProperty(
+            bugId = "PLAN-3A",
+            testName = "batchDeleteRefundFirstAtomicRollbackAndSnapshotRestore",
+            iterations = 50,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.long(5_000L..200_000L),
+                Arb.long(100L..4_999L),
+                Arb.long(100L..50_000L),
+            ) { expenseCents, refundCents, siblingCents ->
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val initialBalance = 1_000_000L
+                val acc = db.seedAccount("acc_1", "招行卡", AccountType.ASSET, initialBalance)
+
+                fixture.manage.deleteTransactionsBatch(emptySet()) shouldBe 0
+
+                val exp = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = expenseCents,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc.id,
+                        merchant = "盒马鲜生",
+                        note = "买菜",
+                        occurredAtMs = baseMs,
+                        source = TransactionSource.OCR,
+                        origin = "wechat",
+                        externalTxId = "ext-tx-1",
+                        reviewState = TransactionReviewState.POSTED,
+                    ),
+                )
+                val refund = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.REFUND,
+                        amountCents = refundCents,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc.id,
+                        refundOfId = exp.id,
+                        merchant = "盒马鲜生",
+                        occurredAtMs = baseMs + 60_000L,
+                    ),
+                )
+                val sibling = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = siblingCents,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc.id,
+                        merchant = "便利店",
+                        occurredAtMs = baseMs + 120_000L,
+                    ),
+                )
+                val snapBeforeFailedBatch = db.snapshot()
+
+                // Batch deleting sibling + parent WITHOUT refund MUST fail and roll back sibling too!
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.deleteTransactionsBatch(linkedSetOf(sibling.id, exp.id))
+                }.message.shouldNotBeNull().shouldContain("关联退款")
+                db.snapshot() shouldBe snapBeforeFailedBatch
+
+                // Batch deleting parent BEFORE refund in set order MUST succeed (REFUND-first) and conserve balance!
+                val deletedCount = fixture.manage.deleteTransactionsBatch(linkedSetOf(exp.id, refund.id))
+                deletedCount shouldBe 2
+                db.txRepo.getById(exp.id).shouldBeNull()
+                db.txRepo.getById(refund.id).shouldBeNull()
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance - siblingCents)
+
+                // deleteTransactionWithSnapshot + restoreTransaction round-trip preserves fields & balance
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.deleteTransactionWithSnapshot(999_999L)
+                }.message shouldBe "账单不存在或已被删除"
+
+                val snapshot = fixture.manage.deleteTransactionWithSnapshot(sibling.id)
+                snapshot.id shouldBe sibling.id
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe initialBalance
+
+                val restored = fixture.manage.restoreTransaction(snapshot)
+                restored.uid shouldBe snapshot.uid
+                restored.amountCents shouldBe snapshot.amountCents
+                restored.merchant shouldBe snapshot.merchant
+                restored.categoryId shouldBe snapshot.categoryId
+                restored.accountId shouldBe snapshot.accountId
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance - siblingCents)
+            }
+        }
+
+    @Test
+    fun `saveTransaction edit-learning and saveMerchantRule collision protection work end-to-end in pure domain`() =
+        runBugProperty(
+            bugId = "PLAN-3A",
+            testName = "endToEndEditLearningAndMerchantRuleCollisionGuard",
+            iterations = 40,
+        ) { config ->
+            val modeArb = Arb.element(MerchantMatchMode.EXACT_MERCHANT, MerchantMatchMode.CONTAINS_KEYWORD)
+            checkAll(config, Arb.enum<Direction>(), modeArb) { dir, mode ->
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val altCatId = fixture.manage.saveCategory(Category(uid = "", name = "饮品甜点", direction = Direction.EXPENSE))
+                val acc1 = db.seedAccount("acc_1", "微信零钱", AccountType.ASSET, 500_000L)
+                val acc2 = db.seedAccount("acc_2", "招行卡", AccountType.ASSET, 500_000L)
+
+                // 1. Adding a new transaction does NOT trigger edit-learning
+                val added = fixture.manage.saveTransaction(
+                    draft = TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = 2_800L,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc1.id,
+                        merchant = "瑞幸咖啡",
+                        occurredAtMs = baseMs,
+                    ),
+                    editTransactionId = null,
+                )
+                db.merchantRuleRepo.getAll().shouldBeEmpty()
+
+                // 2. Editing only note/amount/account does NOT learn
+                fixture.manage.saveTransaction(
+                    draft = TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = 3_200L,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc2.id,
+                        merchant = "瑞幸咖啡",
+                        note = "改备注",
+                        occurredAtMs = baseMs,
+                    ),
+                    editTransactionId = added.id,
+                )
+                db.merchantRuleRepo.getAll().shouldBeEmpty()
+
+                // 3. Changing category learns exact-merchant preference with accountId = null
+                fixture.manage.saveTransaction(
+                    draft = TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = 3_200L,
+                        categoryId = altCatId,
+                        accountId = acc2.id,
+                        merchant = "瑞幸咖啡",
+                        occurredAtMs = baseMs,
+                    ),
+                    editTransactionId = added.id,
+                )
+                val learned = db.merchantRuleRepo.getAll()
+                learned shouldHaveSize 1
+                learned.single().categoryId shouldBe altCatId
+                learned.single().accountId.shouldBeNull()
+                learned.single().isAutoLearned.shouldBeTrue()
+
+                // 4. Merchant rule CRUD: pure account rule succeeds; colliding edit fails & keeps both intact
+                val r1Id = fixture.manage.saveMerchantRule(
+                    id = 0L,
+                    direction = dir,
+                    matchMode = mode,
+                    pattern = "国家电网",
+                    categoryId = null,
+                    accountId = acc1.id,
+                )
+                val r2Id = fixture.manage.saveMerchantRule(
+                    id = 0L,
+                    direction = dir,
+                    matchMode = mode,
+                    pattern = "南方电网",
+                    categoryId = null,
+                    accountId = acc2.id,
+                )
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveMerchantRule(
+                        id = r2Id,
+                        direction = dir,
+                        matchMode = mode,
+                        pattern = " 国家电网 ",
+                        categoryId = null,
+                        accountId = acc2.id,
+                    )
+                }.message.shouldNotBeNull().shouldContain("已存在相同")
+                db.merchantRuleRepo.getAll().first { it.id == r1Id }.pattern shouldBe "国家电网"
+                db.merchantRuleRepo.getAll().first { it.id == r2Id }.pattern shouldBe "南方电网"
+
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveMerchantRule(
+                        id = 999_999L,
+                        direction = dir,
+                        matchMode = mode,
+                        pattern = "新商户",
+                        categoryId = null,
+                        accountId = acc1.id,
+                    )
+                }.message shouldBe "待编辑的商户规则不存在或已被删除"
+
+                fixture.manage.deleteMerchantRule(r1Id)
+                db.merchantRuleRepo.getAll().none { it.id == r1Id }.shouldBeTrue()
+            }
+        }
+
+    @Test
+    fun `P1-1b saveAccountValidated checks hasAnyForAccount without getAll across zero-tx accountId and toAccountId legs`() =
+        runBugProperty(
+            bugId = "P1-1b",
+            testName = "saveAccountValidatedUsesSqlExistsHasAnyForAccountWithoutGetAll",
+            iterations = 40,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<AccountType>(),
+                Arb.boolean(),
+            ) { origType, useToAccountLeg ->
+                val flippedType = if (origType == AccountType.ASSET) AccountType.LIABILITY else AccountType.ASSET
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val target = db.seedAccount("acc_target", "目标卡", origType, 100_000L)
+                val other = db.seedAccount("acc_other", "关联卡", AccountType.ASSET, 500_000L)
+                val third = db.seedAccount("acc_third", "无关卡", AccountType.ASSET, 300_000L)
+
+                // Unrelated transaction exists in table so non-empty DB still permits switching target with zero history.
+                fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = 1_200L,
+                        categoryId = basics.foodCategoryId,
+                        accountId = third.id,
+                        occurredAtMs = baseMs,
+                    ),
+                )
+
+                val hasAnyCalls = mutableListOf<Long>()
+                val getAllCalls = AtomicInteger(0)
+                val spyTxRepo = object : TransactionRepositoryPort by db.txRepo {
+                    override suspend fun getAll(): List<Transaction> {
+                        getAllCalls.incrementAndGet()
+                        throw AssertionError("saveAccountValidated must not call TransactionRepositoryPort.getAll()")
+                    }
+
+                    override suspend fun hasAnyForAccount(accountId: Long): Boolean {
+                        hasAnyCalls += accountId
+                        return db.txRepo.hasAnyForAccount(accountId)
+                    }
+                }
+
+                // 1. Account with zero transactions can switch ASSET <-> LIABILITY freely via hasAnyForAccount.
+                saveAccountValidated(
+                    account = target.copy(accountType = flippedType),
+                    txRunner = db.txRunner,
+                    accountRepository = db.accountRepo,
+                    transactionRepository = spyTxRepo,
+                    nowMs = baseMs + 1_000L,
+                )
+                db.accountRepo.getById(target.id).shouldNotBeNull().accountType shouldBe flippedType
+                hasAnyCalls shouldBe listOf(target.id)
+                getAllCalls.get() shouldBe 0
+
+                // 2. Post a transaction referencing target as accountId OR toAccountId (transfer leg).
+                if (useToAccountLeg) {
+                    fixture.commit.add(
+                        TransactionDraft(
+                            ledgerId = basics.ledgerId,
+                            type = TransactionKind.TRANSFER,
+                            amountCents = 5_000L,
+                            accountId = other.id,
+                            toAccountId = target.id,
+                            occurredAtMs = baseMs + 2_000L,
+                        ),
+                    )
+                } else {
+                    fixture.commit.add(
+                        TransactionDraft(
+                            ledgerId = basics.ledgerId,
+                            type = TransactionKind.EXPENSE,
+                            amountCents = 5_000L,
+                            categoryId = basics.foodCategoryId,
+                            accountId = target.id,
+                            occurredAtMs = baseMs + 2_000L,
+                        ),
+                    )
+                }
+
+                // 3. Switching back MUST be rejected via hasAnyForAccount without ever invoking getAll().
+                hasAnyCalls.clear()
+                val current = db.accountRepo.getById(target.id).shouldNotBeNull()
+                shouldThrow<DomainValidationException> {
+                    saveAccountValidated(
+                        account = current.copy(accountType = origType),
+                        txRunner = db.txRunner,
+                        accountRepository = db.accountRepo,
+                        transactionRepository = spyTxRepo,
+                        nowMs = baseMs + 3_000L,
+                    )
+                }.message.shouldNotBeNull().shouldContain("历史流水")
+                db.accountRepo.getById(target.id).shouldNotBeNull().accountType shouldBe flippedType
+                hasAnyCalls shouldBe listOf(target.id)
+                getAllCalls.get() shouldBe 0
+
+                // 4. Same-type edit skips hasAnyForAccount and getAll completely.
+                hasAnyCalls.clear()
+                saveAccountValidated(
+                    account = current.copy(name = "重命名目标卡"),
+                    txRunner = db.txRunner,
+                    accountRepository = db.accountRepo,
+                    transactionRepository = spyTxRepo,
+                    nowMs = baseMs + 4_000L,
+                )
+                db.accountRepo.getById(target.id).shouldNotBeNull().name shouldBe "重命名目标卡"
+                hasAnyCalls.shouldBeEmpty()
+                getAllCalls.get() shouldBe 0
+            }
+        }
+}

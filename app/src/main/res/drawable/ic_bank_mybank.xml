@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- MYbank (#00B5B5 cyan-teal rounded badge with geometric infinity-grid knot) -->
+    <path
+        android:fillColor="#00B5B5"
+        android:pathData="M 6.6 2 L 17.4 2 A 4.6 4.6 0 0 1 22 6.6 L 22 17.4 A 4.6 4.6 0 0 1 17.4 22 L 6.6 22 A 4.6 4.6 0 0 1 2 17.4 L 2 6.6 A 4.6 4.6 0 0 1 6.6 2 Z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.85"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M 12.0 12.0 L 9.2 9.2 C 7.8 7.8 5.6 8.8 5.6 10.8 L 5.6 13.2 C 5.6 15.2 7.8 16.2 9.2 14.8 Z M 12.0 12.0 L 14.8 9.2 C 16.2 7.8 18.4 8.8 18.4 10.8 L 18.4 13.2 C 18.4 15.2 16.2 16.2 14.8 14.8 Z" />
+    <path
+        android:strokeColor="#A6F4F4"
+        android:strokeWidth="1.45"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M 9.6 7.4 L 12.0 9.8 L 14.4 7.4 M 9.6 16.6 L 12.0 14.2 L 14.4 16.6" />
+</vector>

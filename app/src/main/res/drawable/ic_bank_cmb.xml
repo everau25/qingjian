@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- China Merchants Bank (#C8161D crimson sunflower/M-crown ring with center dot) -->
+    <path
+        android:fillColor="#C8161D"
+        android:pathData="M 2.2 12 A 9.8 9.8 0 1 1 21.8 12 A 9.8 9.8 0 1 1 2.2 12 Z M 3.9 12 A 8.1 8.1 0 1 0 20.1 12 A 8.1 8.1 0 1 0 3.9 12 Z" />
+    <path
+        android:fillColor="#C8161D"
+        android:pathData="M 7.13 11.79 L 4.64 11.53 L 4.96 10.01 L 7.34 10.79 Z M 7.84 9.7 L 5.72 8.38 L 6.68 7.16 L 8.48 8.9 Z M 9.4 8.14 L 8.08 6.02 L 9.47 5.35 L 10.32 7.7 Z M 11.49 7.43 L 11.23 4.94 L 12.77 4.94 L 12.51 7.43 Z M 13.68 7.7 L 14.53 5.35 L 15.92 6.02 L 14.6 8.14 Z M 15.52 8.9 L 17.32 7.16 L 18.28 8.38 L 16.16 9.7 Z M 16.66 10.79 L 19.04 10.01 L 19.36 11.53 L 16.87 11.79 Z" />
+    <path
+        android:fillColor="#C8161D"
+        android:pathData="M 9.95 11.9 A 2.05 2.05 0 1 1 14.05 11.9 A 2.05 2.05 0 1 1 9.95 11.9 Z" />
+    <path
+        android:strokeColor="#C8161D"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M 6.9 16.2 L 9.2 14.4 L 12.0 16.5 L 14.8 14.4 L 17.1 16.2" />
+</vector>
