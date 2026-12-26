@@ -772,6 +772,61 @@ class CsvCodecsPropertyTest {
             }
         }
 
+    @Test
+    fun `P0-3 WeChat official CSV parses paired full and partial refunds as REFUND instead of INCOME`() =
+        runBugProperty(
+            bugId = "P0-3",
+            testName = "wechat_csv_refund_rows_classified_as_refund_not_income",
+            iterations = 40,
+        ) { config ->
+            val zone = ZoneId.of("Asia/Shanghai")
+            val wechatHeader = listOf(
+                "交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)",
+                "支付方式", "当前状态", "交易单号", "商户单号", "备注",
+            )
+            checkAll(
+                config,
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.syntheticNumericTxId(),
+            ) { rawAmt, txId ->
+                val origAmt = rawAmt.coerceAtLeast(200L)
+                val partialRefundAmt = (origAmt / 3L).coerceAtLeast(1L)
+                val fullRefundAmt = origAmt + 100L
+                val rows = listOf(
+                    // WeChat CSV exports newest-first: partial refund row appears above its original expense
+                    listOf("2026-06-15 12:30:00", "商户消费-退款", "美团外卖", "牛肉面套餐", "收入", "¥${Money.format(partialRefundAmt)}", "/", "已存入零钱", "${txId}PR1", "M_PART_$txId", "/"),
+                    listOf("2026-06-15 12:00:00", "商户消费", "美团外卖", "牛肉面套餐", "支出", "¥${Money.format(origAmt)}", "零钱", "已退款￥${Money.format(partialRefundAmt)}", "${txId}PE1", "M_PART_$txId", "/"),
+                    // Paired full refund: refund row has 收/支=收入 & 当前状态=已存入零钱, original row has 已全额退款
+                    listOf("2026-06-15 11:50:00", "商户消费-退款", "示例书店", "精装书", "收入", "¥${Money.format(fullRefundAmt)}", "零钱", "已存入零钱", "${txId}FR1", "M_FULL_$txId", "/"),
+                    listOf("2026-06-15 11:40:00", "商户消费", "示例书店", "精装书", "支出", "¥${Money.format(fullRefundAmt)}", "零钱", "已全额退款", "${txId}FE1", "M_FULL_$txId", "/"),
+                    // Genuine friend transfer income must STILL parse as INCOME
+                    listOf("2026-06-15 10:00:00", "微信转账", "示例好友", "聚餐AA", "收入", "¥${Money.format(origAmt)}", "零钱", "已收钱", "${txId}INC1", "M_INC_$txId", "/"),
+                )
+
+                val result = CsvImportParsers.parseText(
+                    "微信支付账单明细\r\n----\r\n" + buildCsvMulti(wechatHeader, rows),
+                    zone,
+                )
+                result.format shouldBe CsvImportFormat.WECHAT_OFFICIAL
+                // Only the skipped full-refund original expense is an error row
+                result.errors shouldHaveSize 1
+                result.rows shouldHaveSize 4
+
+                val incomes = result.rows.filter { it.kind == TransactionKind.INCOME }
+                incomes shouldHaveSize 1
+                incomes.single().transactionId shouldBe "${txId}INC1"
+
+                val refunds = result.rows.filter { it.kind == TransactionKind.REFUND }
+                refunds shouldHaveSize 2
+                val partialRefund = refunds.single { it.amountCents == partialRefundAmt }
+                partialRefund.accountName shouldBe ""
+                partialRefund.externalRefundId shouldBe "${txId}PR1"
+                val fullRefund = refunds.single { it.amountCents == fullRefundAmt }
+                fullRefund.transactionId shouldBe "${txId}FE1"
+                fullRefund.externalRefundId shouldBe "${txId}FR1"
+            }
+        }
+
     private fun buildCsv(cols: List<Pair<String, String>>): String =
         buildCsvMulti(cols.map { it.first }, listOf(cols.map { it.second }))
 

@@ -201,6 +201,7 @@ internal object ImportPreviewSupport {
                 recordedAtMs = row.recordedAtMs,
                 timeExplicit = row.timeExplicit,
                 refund = row.refund,
+                refundOfUid = row.refundOfUid,
                 externalRefundId = row.externalRefundId,
                 discountCents = row.discountCents,
             )

@@ -66,6 +66,7 @@ data class ImportedCsvRow(
     val ledgerName: String = "默认账本",
     val externalRefundId: String? = null,
     val discountCents: Long = 0L,
+    val refundOfUid: String? = null,
 )
 
 data class CsvRowError(val rowNumber: Int, val message: String)

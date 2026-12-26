@@ -1763,4 +1763,99 @@ class ImportBillsAuditPropertyTest {
                 aliDb.accountRepo.getById(aliAcc.id)!!.balanceCents shouldBe (500_000L - origAmt + r1Amt + r2Amt)
             }
         }
+
+    @Test
+    fun `P0-3 WeChat CSV import conserves net spend and balances for full and partial refunds without inflating income`() =
+        runBugProperty(
+            bugId = "P0-3",
+            testName = "wechat_csv_full_and_partial_refunds_balance_and_stats_conservation",
+            iterations = 30,
+        ) { config ->
+            checkAll(
+                config,
+                SyntheticArbs.wholeSecondEpochMs(),
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.syntheticNumericTxId(),
+            ) { ts, rawAmt, txId ->
+                val origAmt = rawAmt.coerceAtLeast(300L)
+                val partialRefundAmt = (origAmt / 3L).coerceAtLeast(1L)
+                val fullRefundAmt = origAmt + 100L
+                val ts1 = Instant.ofEpochMilli(ts).atZone(shanghai).format(CsvCodecSupport.exportTimestampFormatter)
+                val ts2 = Instant.ofEpochMilli(ts + 60_000L).atZone(shanghai).format(CsvCodecSupport.exportTimestampFormatter)
+                val ts3 = Instant.ofEpochMilli(ts + 120_000L).atZone(shanghai).format(CsvCodecSupport.exportTimestampFormatter)
+                val ts4 = Instant.ofEpochMilli(ts + 180_000L).atZone(shanghai).format(CsvCodecSupport.exportTimestampFormatter)
+                val ts5 = Instant.ofEpochMilli(ts + 240_000L).atZone(shanghai).format(CsvCodecSupport.exportTimestampFormatter)
+
+                // 1. Fresh DB import with:
+                //    - Full refund pair (45.00 skipped original + paired 商户消费-退款) -> net effect 0!
+                //    - Unrelated valid expense at the SAME merchant & amount as the full refund -> must NOT be hit by full refund!
+                //    - Partial refund pair (DESC order: refund row above expense row, payment method "/" on refund) -> net = origAmt - partialRefundAmt!
+                val wxCsv = buildString {
+                    append("微信支付账单明细\r\n----\r\n")
+                    append("交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\r\n")
+                    append("$ts5,商户消费-退款,示例书店,精装书,收入,¥${Money.format(fullRefundAmt)},零钱,已存入零钱,${txId}FR1,M_FULL_$txId,/\r\n")
+                    append("$ts4,商户消费,示例书店,精装书,支出,¥${Money.format(fullRefundAmt)},零钱,已全额退款,${txId}FE1,M_FULL_$txId,/\r\n")
+                    append("$ts3,商户消费,示例书店,精装书,支出,¥${Money.format(fullRefundAmt)},零钱,支付成功,${txId}VALID1,M_VALID_$txId,/\r\n")
+                    append("$ts2,商户消费-退款,美团外卖,牛肉面,收入,¥${Money.format(partialRefundAmt)},/,已存入零钱,${txId}PR1,M_PART_$txId,/\r\n")
+                    append("$ts1,商户消费,美团外卖,牛肉面,支出,¥${Money.format(origAmt)},农业银行信用卡(1375),已退款￥${Money.format(partialRefundAmt)},${txId}PE1,M_PART_$txId,/\r\n")
+                }.toByteArray(Charsets.UTF_8)
+
+                val clock = TestClockPort(ts, shanghai)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val wxAcc = db.seedAccount("u_wx_cash", "零钱", AccountType.ASSET, 500_000L)
+                val abcCc = db.seedAccount("u_abc_1375", "农业银行信用卡(1375)", AccountType.LIABILITY, 0L)
+
+                val preview = fixture.importer.preview(wxCsv, "wechat-refunds.csv")
+                preview.format shouldBe ImportBatchFormat.WECHAT_CSV
+                val commit = fixture.importer.commit(preview, basics.ledgerId, skipDuplicates = true)
+
+                // Full refund pair skips orphan refund cleanly; partial refund links to PE1; VALID1 stays intact.
+                commit.batch.importedCount shouldBe 3
+                commit.batch.skippedCount shouldBe 1
+                commit.linkedRefundCount shouldBe 1
+                db.txRepo.getAll().none { it.type == TransactionKind.INCOME }.shouldBeTrue()
+
+                val expectedNetSpend = (origAmt - partialRefundAmt) + fullRefundAmt
+                db.accountRepo.getById(wxAcc.id)!!.balanceCents shouldBe (500_000L - fullRefundAmt)
+                db.accountRepo.getById(abcCc.id)!!.balanceCents shouldBe (origAmt - partialRefundAmt)
+
+                val stats = fixture.stats.loadForPeriod(
+                    basics.ledgerId,
+                    com.evenau25.qingjian.domain.model.StatsPeriodType.MONTH,
+                    Instant.ofEpochMilli(ts).atZone(shanghai).toLocalDate(),
+                )
+                stats.totalIncomeCents shouldBe 0L
+                stats.netExpenseCents shouldBe expectedNetSpend
+
+                // Re-importing the same CSV must produce 0 new rows and keep exact balances!
+                val reimportPreview = fixture.importer.preview(wxCsv, "wechat-refunds.csv")
+                val reimportCommit = fixture.importer.commit(reimportPreview, basics.ledgerId, skipDuplicates = true)
+                reimportCommit.batch.importedCount shouldBe 0
+                db.accountRepo.getById(wxAcc.id)!!.balanceCents shouldBe (500_000L - fullRefundAmt)
+                db.accountRepo.getById(abcCc.id)!!.balanceCents shouldBe (origAmt - partialRefundAmt)
+
+                // Undoing the import batch restores exact pre-import balances!
+                fixture.importer.undoBatch(commit.batch.id).deletedTransactionCount shouldBe 3
+                db.accountRepo.getById(wxAcc.id)!!.balanceCents shouldBe 500_000L
+                db.accountRepo.getById(abcCc.id)!!.balanceCents shouldBe 0L
+
+                // 2. Full-refund-only CSV imported into fresh DB -> 0 balance delta, 0 INCOME!
+                val fullOnlyCsv = buildString {
+                    append("微信支付账单明细\r\n----\r\n")
+                    append("交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\r\n")
+                    append("$ts2,商户消费-退款,示例书店,精装书,收入,¥${Money.format(fullRefundAmt)},零钱,已存入零钱,${txId}OF_R,M_OF_$txId,/\r\n")
+                    append("$ts1,商户消费,示例书店,精装书,支出,¥${Money.format(fullRefundAmt)},零钱,已全额退款,${txId}OF_E,M_OF_$txId,/\r\n")
+                }.toByteArray(Charsets.UTF_8)
+                val fullOnlyCommit = fixture.importer.commit(
+                    fixture.importer.preview(fullOnlyCsv, "wechat-full-only.csv"),
+                    basics.ledgerId,
+                    skipDuplicates = true,
+                )
+                fullOnlyCommit.batch.importedCount shouldBe 0
+                db.txRepo.getAll().size shouldBe 0
+                db.accountRepo.getById(wxAcc.id)!!.balanceCents shouldBe 500_000L
+            }
+        }
 }

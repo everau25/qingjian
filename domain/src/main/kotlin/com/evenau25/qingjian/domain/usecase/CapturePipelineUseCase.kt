@@ -120,6 +120,7 @@ class CapturePipelineUseCase(
                 txRepo = txRepo,
                 categoryRepo = categoryRepo,
                 accountRepo = accountRepo,
+                channelDefaultRepo = channelDefaultRepo,
             )
         }
 

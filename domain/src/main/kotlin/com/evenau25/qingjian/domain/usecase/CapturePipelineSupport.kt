@@ -41,6 +41,7 @@ import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
+import com.evenau25.qingjian.domain.port.ChannelDefaultRepositoryPort
 import com.evenau25.qingjian.domain.port.IdentityRepositoryPort
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
@@ -82,6 +83,8 @@ internal object CapturePipelineSupport {
         identities: List<TransactionIdentity>,
         identityRepo: IdentityRepositoryPort,
         txRepo: TransactionRepositoryPort,
+        channelDefaultRepo: ChannelDefaultRepositoryPort? = null,
+        accountRepo: AccountRepositoryPort? = null,
     ): Transaction? {
         findExistingByScopedIdentity(identities, identityRepo, txRepo)
             ?.takeIf { it.type == TransactionKind.EXPENSE && it.refundOfId == null }
@@ -95,6 +98,17 @@ internal object CapturePipelineSupport {
             sinceMs = (bill.occurredAt - REFUND_LOOKBACK_MS).coerceAtLeast(0L),
             limit = 300,
         )
+        if (capture.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX)) {
+            return BankRefundOriginalMatcher.findOriginalExpense(
+                capture = capture,
+                bill = bill,
+                refund = refund,
+                recent = recent,
+                txRepo = txRepo,
+                channelDefaultRepo = channelDefaultRepo,
+                accountRepo = accountRepo,
+            )
+        }
         return recent.firstOrNull { tx ->
             tx.type == TransactionKind.EXPENSE &&
                 tx.refundOfId == null &&
@@ -349,6 +363,7 @@ internal object CapturePipelineSupport {
         txRepo: TransactionRepositoryPort,
         categoryRepo: CategoryRepositoryPort,
         accountRepo: AccountRepositoryPort,
+        channelDefaultRepo: ChannelDefaultRepositoryPort? = null,
     ): CapturePrepOutcome {
         if (refund.originalAmountCents !in 1L..Money.MAX_CENTS ||
             refund.refundedCents !in 1L..refund.originalAmountCents
@@ -362,6 +377,8 @@ internal object CapturePipelineSupport {
             identities = identities,
             identityRepo = identityRepo,
             txRepo = txRepo,
+            channelDefaultRepo = channelDefaultRepo,
+            accountRepo = accountRepo,
         ) ?: return CapturePrepOutcome.Skipped("未找到对应的原支出账单")
         val existingRefunds = txRepo.getLinkedRefunds(orig.id)
         val existingSum = existingRefunds.sumOf { it.amountCents }
@@ -403,7 +420,9 @@ internal object CapturePipelineSupport {
                 categoryName = catName,
                 accountId = orig.accountId,
                 accountName = accName,
-                merchant = bill.merchant.ifBlank { orig.merchant },
+                merchant = if (bill.merchant.isBlank() ||
+                    (capture.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX) && bill.merchant.endsWith("退款"))
+                ) orig.merchant else bill.merchant,
                 note = "自动关联退款",
                 occurredAtMs = bill.occurredAt,
                 timeExplicit = bill.timeExplicit,

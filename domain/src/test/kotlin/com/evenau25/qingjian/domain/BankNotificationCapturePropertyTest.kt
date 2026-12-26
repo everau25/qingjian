@@ -423,4 +423,98 @@ class BankNotificationCapturePropertyTest {
                 }
             }
         }
+
+    @Test
+    fun `P0-3 bank refund notification links matching card expense as REVIEW refund and skips orphan refund without inflating income`() =
+        runBugProperty(
+            bugId = "P0-3",
+            testName = "bank_refund_notification_domain_linkage_and_no_fake_income",
+            iterations = 30,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.int(1000..9999),
+                SyntheticArbs.realisticBillCents(),
+            ) { tailNum, cents ->
+                val tail = tailNum.toString()
+                val baseMs = Instant.parse("2026-12-17T06:01:00Z").toEpochMilli()
+
+                // 1. Matching original expense on the same bank card -> links as REVIEW REFUND, never INCOME!
+                run {
+                    val clock = TestClockPort(baseMs, zone)
+                    val db = FakeDomainDatabase()
+                    val fixture = db.useCases(clock)
+                    val basics = db.seedBasicLedgerAndCategories()
+                    val abcCc = db.seedAccount("a_abc_cc", "农行信用卡 $tail", AccountType.LIABILITY, 0L)
+
+                    val origBank = BankNotificationParser.parse(
+                        packageName = "com.android.bankabc",
+                        title = "中国农业银行",
+                        body = "您尾号为${tail}的农行信用卡于12月17日14:01发生一笔消费${Money.format(cents)}元",
+                        postedAtMs = baseMs,
+                        zoneId = zone,
+                    ).parsed!!
+                    val origPrep = fixture.capture.prepareCandidate(
+                        origBank.toCapture(baseMs), origBank.toParsedBill(), origBank.eventIdentity, false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val origSaved = fixture.capture.commitCandidate(origPrep.candidate, null)
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    db.accountRepo.getById(abcCc.id)!!.balanceCents shouldBe cents
+
+                    val refundMs = baseMs + 3_600_000L
+                    clock.advanceMillis(3_600_000L)
+                    val refundBank = BankNotificationParser.parse(
+                        packageName = "com.android.bankabc",
+                        title = "中国农业银行",
+                        body = "您尾号为${tail}的农行信用卡于12月17日15:01消费退款${Money.format(cents)}元",
+                        postedAtMs = refundMs,
+                        zoneId = zone,
+                    ).parsed!!
+                    val refundPrep = fixture.capture.prepareCandidate(
+                        refundBank.toCapture(refundMs), refundBank.toParsedBill(), refundBank.eventIdentity, false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    refundPrep.candidate.type shouldBe com.evenau25.qingjian.core.bookkeeping.TransactionKind.REFUND
+                    refundPrep.candidate.refundOfId shouldBe origSaved.summary.transactionId
+                    refundPrep.candidate.reviewState shouldBe com.evenau25.qingjian.domain.model.TransactionReviewState.REVIEW
+
+                    // Confirming the refund posts it cleanly, restores card balance to 0, and keeps income == 0!
+                    val refundSaved = fixture.capture.commitCandidate(
+                        refundPrep.candidate,
+                        com.evenau25.qingjian.domain.port.CaptureUserOverrides(confirmPosted = true),
+                    ).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    refundSaved.isRefundDelta.shouldBeTrue()
+                    db.accountRepo.getById(abcCc.id)!!.balanceCents shouldBe 0L
+
+                    val stats = fixture.stats.loadForPeriod(
+                        basics.ledgerId,
+                        com.evenau25.qingjian.domain.model.StatsPeriodType.MONTH,
+                        Instant.ofEpochMilli(refundMs).atZone(zone).toLocalDate(),
+                    )
+                    stats.totalIncomeCents shouldBe 0L
+                    stats.netExpenseCents shouldBe 0L
+                }
+
+                // 2. Orphan bank refund with NO matching original expense -> safely skipped, ZERO INCOME created!
+                run {
+                    val clock = TestClockPort(baseMs, zone)
+                    val db = FakeDomainDatabase()
+                    val fixture = db.useCases(clock)
+                    db.seedBasicLedgerAndCategories()
+                    val abcDebit = db.seedAccount("a_abc_db", "农行储蓄卡 $tail", AccountType.ASSET, 50_000L)
+
+                    val orphanRefund = BankNotificationParser.parse(
+                        packageName = "com.android.bankabc",
+                        title = "中国农业银行",
+                        body = "您尾号为${tail}的农行储蓄卡于12月17日15:01退货入账${Money.format(cents)}元，当前余额50000.00元。",
+                        postedAtMs = baseMs,
+                        zoneId = zone,
+                    ).parsed!!
+                    fixture.capture.prepareCandidate(
+                        orphanRefund.toCapture(baseMs), orphanRefund.toParsedBill(), orphanRefund.eventIdentity, false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.Skipped>()
+                    db.txRepo.getAll().size shouldBe 0
+                    db.accountRepo.getById(abcDebit.id)!!.balanceCents shouldBe 50_000L
+                }
+            }
+        }
 }

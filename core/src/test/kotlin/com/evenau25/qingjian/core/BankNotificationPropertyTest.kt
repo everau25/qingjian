@@ -95,7 +95,7 @@ class BankNotificationPropertyTest {
         testName = "bank_notification_income_and_noise_rejection",
     ) { config ->
         val bankArb = Arb.element(BankNotificationApp.orderedEntries.filter { !it.isSmsCarrier && !it.isWalletNotify })
-        val incomeVerbArb = Arb.of("入账", "到账", "转入", "代发工资", "收入", "退款到账")
+        val incomeVerbArb = Arb.of("入账", "到账", "转入", "代发工资", "收入", "报销入账")
         val noiseArb = Arb.of(
             "【中国农业银行】您的验证码为847291，切勿告知他人，支付16.99元验证。",
             "您的农行信用卡12月账单已出，本期账单应还金额1699.00元，最后还款日1月10日。",
@@ -134,10 +134,11 @@ class BankNotificationPropertyTest {
         val genericInc = BankNotificationParser.parse(
             packageName = "com.icbc",
             title = "中国工商银行",
-            body = "您尾号为8812的工行储蓄卡于12月17日09:30退款到账88.00元，当前余额22588.00元。",
+            body = "您尾号为8812的工行储蓄卡于12月17日09:30入账88.00元，当前余额22588.00元。",
             postedAtMs = postedAtMs,
             zoneId = zone,
         )
+        genericInc.reason shouldBe "matched_income"
         genericInc.parsed.shouldNotBeNull().toParsedBill().category shouldBe "其他"
     }
 
@@ -371,7 +372,17 @@ class BankNotificationPropertyTest {
                 psbcSms.reason shouldBe "matched_expense"
                 psbcSms.parsed.shouldNotBeNull().toParsedBill().category shouldBe expectedCat
 
-                // 2. Salary debit card ("工资卡") receiving a generic refund must NOT trigger "工资薪酬".
+                // 2. Salary debit card ("工资卡") receiving a generic inflow or refund must NOT trigger "工资薪酬".
+                val salaryCardInflow = BankNotificationParser.parse(
+                    packageName = "com.icbc",
+                    title = "中国工商银行",
+                    body = "您尾号${tail}的工资卡于12月17日09:30入账${amt}元，当前余额22588.00元。",
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                )
+                salaryCardInflow.reason shouldBe "matched_income"
+                salaryCardInflow.parsed.shouldNotBeNull().toParsedBill().category shouldBe "其他"
+
                 val salaryCardRefund = BankNotificationParser.parse(
                     packageName = "com.icbc",
                     title = "中国工商银行",
@@ -379,12 +390,98 @@ class BankNotificationPropertyTest {
                     postedAtMs = postedAtMs,
                     zoneId = zone,
                 )
-                salaryCardRefund.reason shouldBe "matched_income"
+                salaryCardRefund.reason shouldBe "matched_refund"
                 salaryCardRefund.parsed.shouldNotBeNull().toParsedBill().category shouldBe "其他"
 
                 // 3. Genuine postal courier still maps cleanly to "通讯网络".
                 MerchantLexicon.inferCategory("中国邮政快递寄件", Direction.EXPENSE) shouldBe "通讯网络"
                 MerchantLexicon.inferCategory("中国邮政储蓄银行消费", Direction.EXPENSE) shouldBe "其他"
+            }
+        }
+
+    @Test
+    fun `P0-3 bank refund notifications parse as REFUND instead of INCOME while salary and transfers remain INCOME`() =
+        runBugProperty(
+            bugId = "P0-3",
+            testName = "bank_notification_refund_separated_from_income",
+        ) { config ->
+            val bankArb = Arb.element(BankNotificationApp.orderedEntries.filter { !it.isSmsCarrier && !it.isWalletNotify })
+            val refundPhraseArb = Arb.of(
+                "消费退款",
+                "退款到账",
+                "退款入账",
+                "退货入账",
+                "消费退货",
+                "交易撤销退回",
+                "原路退回",
+            )
+            val incomePhraseArb = Arb.of("代发工资", "报销入账", "转入", "收款")
+            val tailArb = Arb.int(1000..9999)
+
+            checkAll(
+                config,
+                bankArb,
+                refundPhraseArb,
+                incomePhraseArb,
+                tailArb,
+                SyntheticArbs.realisticBillCents(),
+            ) { bank, refundPhrase, incomePhrase, tailNum, cents ->
+                val tail = tailNum.toString()
+                val amt = Money.format(cents)
+                val pkg = bank.packageNames.first()
+
+                // 1. Bank App & SMS refund notifications MUST parse as REFUND (never INCOME).
+                val refundBody = "您尾号为${tail}的${bank.label}信用卡于12月17日14:01发生一笔${refundPhrase}${amt}元，当前余额5000.00元。"
+                val appRefund = BankNotificationParser.parse(pkg, bank.bankName, refundBody, postedAtMs, zone)
+                appRefund.reason shouldBe "matched_refund"
+                val parsedRefund = appRefund.parsed.shouldNotBeNull()
+                parsedRefund.amountCents shouldBe cents
+                parsedRefund.cardTail shouldBe tail
+                val refundBill = parsedRefund.toParsedBill()
+                refundBill.direction shouldBe Direction.EXPENSE
+                refundBill.reliable.shouldBeFalse()
+                val refundInfo = refundBill.refund.shouldNotBeNull()
+                refundInfo.refundedCents shouldBe cents
+                refundInfo.mode shouldBe "single"
+
+                val smsRefund = BankNotificationParser.parse(
+                    "com.oplus.mms",
+                    "95599",
+                    "【${bank.bankName}】$refundBody",
+                    postedAtMs,
+                    zone,
+                )
+                smsRefund.reason shouldBe "matched_refund"
+                smsRefund.parsed.shouldNotBeNull().toParsedBill().refund.shouldNotBeNull().refundedCents shouldBe cents
+
+                // 2. Comma-separated "退款，入账XX元" MUST also parse as REFUND, never INCOME.
+                val splitRefund = BankNotificationParser.parse(
+                    pkg,
+                    bank.bankName,
+                    "您尾号为${tail}的${bank.label}储蓄卡消费退款，入账${amt}元，当前余额5000.00元。",
+                    postedAtMs,
+                    zone,
+                )
+                splitRefund.reason shouldBe "matched_refund"
+                splitRefund.parsed.shouldNotBeNull().toParsedBill().refund.shouldNotBeNull().refundedCents shouldBe cents
+
+                // 3. Failed or pending refund notices MUST be rejected as noise.
+                BankNotificationParser.parse(
+                    pkg,
+                    bank.bankName,
+                    "您尾号为${tail}的${bank.label}信用卡退款失败${amt}元，请联系商户。",
+                    postedAtMs,
+                    zone,
+                ).parsed.shouldBeNull()
+
+                // 4. Genuine salary / reimbursement / transfer inflows MUST remain INCOME without refund metadata.
+                val incomeBody = "您尾号为${tail}的${bank.label}储蓄卡于12月17日09:30${incomePhrase}${amt}元，账户余额98000.00元。"
+                val incRes = BankNotificationParser.parse(pkg, bank.bankName, incomeBody, postedAtMs, zone)
+                incRes.reason shouldBe "matched_income"
+                val parsedInc = incRes.parsed.shouldNotBeNull()
+                parsedInc.direction shouldBe Direction.INCOME
+                parsedInc.amountCents shouldBe cents
+                parsedInc.toParsedBill().refund.shouldBeNull()
             }
         }
 }

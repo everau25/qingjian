@@ -11,7 +11,9 @@ import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.MerchantLexicon
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.ParsedBill
+import com.evenau25.qingjian.core.RefundInfo
 import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.core.normalize
 import java.security.MessageDigest
 import java.time.Instant
@@ -50,7 +52,15 @@ data class ParsedBankNotification(
     val rawTitle: String,
     val rawBody: String,
     val discountCents: Long = 0L,
+    val isRefund: Boolean = false,
 ) {
+    val kind: TransactionKind
+        get() = when {
+            isRefund -> TransactionKind.REFUND
+            direction == Direction.INCOME -> TransactionKind.INCOME
+            else -> TransactionKind.EXPENSE
+        }
+
     fun toCapture(receivedAtMs: Long): Capture = Capture(
         source = Source.NOTIFICATION,
         origin = "$ORIGIN_PREFIX$packageName",
@@ -61,18 +71,32 @@ data class ParsedBankNotification(
         receivedAt = receivedAtMs,
     )
 
-    fun toParsedBill(): ParsedBill = ParsedBill(
-        amountCents = amountCents,
-        direction = direction,
-        merchant = merchant,
-        category = inferBankCategory(merchant, rawBody, direction),
-        occurredAt = occurredAtMs,
-        transactionId = null,
-        reliable = true,
-        reason = "已解析银行动账通知",
-        timeExplicit = timeExplicit,
-        discountCents = if (direction == Direction.EXPENSE) discountCents.coerceAtLeast(0L) else 0L,
-    )
+    fun toParsedBill(): ParsedBill {
+        val effectiveDirection = if (isRefund) Direction.EXPENSE else direction
+        return ParsedBill(
+            amountCents = amountCents,
+            direction = effectiveDirection,
+            merchant = merchant,
+            category = inferBankCategory(merchant, rawBody, effectiveDirection),
+            occurredAt = occurredAtMs,
+            transactionId = null,
+            reliable = !isRefund,
+            reason = if (isRefund) "已解析银行退款通知" else "已解析银行动账通知",
+            timeExplicit = timeExplicit,
+            refund = if (isRefund) {
+                RefundInfo(
+                    provider = bankId,
+                    originalAmountCents = amountCents,
+                    refundedCents = amountCents,
+                    mode = "single",
+                    refundId = eventIdentity,
+                )
+            } else {
+                null
+            },
+            discountCents = if (!isRefund && direction == Direction.EXPENSE) discountCents.coerceAtLeast(0L) else 0L,
+        )
+    }
 
     companion object {
         const val ORIGIN_PREFIX: String = "bank_notify:"
@@ -152,73 +176,12 @@ object BankCardHintExtractor {
  * balance queries, and promotional pushes; parses both completed expenses and clear inflows.
  */
 object BankNotificationParser {
-    private val hardNoiseKeywords = listOf(
-        "验证码", "校验码", "动态码", "动态密码", "确认码", "安全码", "切勿告知", "请勿泄露", "切勿泄露",
-        "账单已出", "本期账单", "应还金额", "最低还款", "最后还款日", "还款提醒", "到期还款", "即将到期",
-        "额度调整", "额度提升", "固定额度", "临时额度", "提额", "预审批", "分期邀请", "账单分期",
-        "登录提醒", "登录成功", "密码修改", "修改密码", "重置密码", "绑定成功", "解绑成功", "签约成功",
-        "余额不足", "交易失败", "支付失败", "扣款失败", "转账失败", "汇款失败", "未成功", "已撤销", "已冲正",
-        "抽奖", "福利", "免费领", "回T", "回复TD", "退订", "积分兑换", "限时活动",
-    )
-
-    private val balanceClauseRegex = Regex(
-        "(?:当前|可用|账户|活期|卡内)?(?:余额|可用额度|剩余额度|本期应还|最低还款)[：:为是]?\\s*(?:人民币|RMB|CNY|¥|￥)?\\s*[+-]?[0-9,]+(?:\\.[0-9]{1,2})?\\s*元?",
-    )
-
     /**
      * Right-hand numeric/date/time boundary preventing date/time tokens (e.g. `04月`, `12:00`,
      * `2026-04-01`, `100%`, or partial thousands `1,234`) from being misread as money amounts.
      */
     internal const val AMOUNT_RIGHT_BOUNDARY = "(?![0-9.%年月日时時分秒:/]|-[0-9]|,[0-9]{3}|\\s*[年月日时時分秒])"
     internal const val AMOUNT_NUMBER_BODY = "([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.([0-9]{1,2}))?$AMOUNT_RIGHT_BOUNDARY"
-
-    private val smsBankShortcodeMap: Map<String, BankNotificationApp> = mapOf(
-        "95599" to BankNotificationApp.ABC,
-        "95588" to BankNotificationApp.ICBC,
-        "95533" to BankNotificationApp.CCB,
-        "95566" to BankNotificationApp.BOC,
-        "95559" to BankNotificationApp.BOCOM,
-        "95555" to BankNotificationApp.CMB,
-        "95580" to BankNotificationApp.PSBC,
-        "95558" to BankNotificationApp.CITIC,
-        "95528" to BankNotificationApp.SPDB,
-        "95561" to BankNotificationApp.CIB,
-        "95595" to BankNotificationApp.CEB,
-        "95568" to BankNotificationApp.CMBC,
-        "95511" to BankNotificationApp.PINGAN,
-        "95508" to BankNotificationApp.CGB,
-        "95577" to BankNotificationApp.HXB,
-    )
-
-    private val expenseAmountPatterns = listOf(
-        Regex("(?:发生一笔|完成一笔|成功)?(?:消费|刷卡消费|快捷支付|网上支付|线上支付|扫码支付|POS消费|预授权完成|支出|支取|扣款|扣费|代扣|转出|汇出|转账支出|付款|支付|缴费|取款|取现|消费支出)(?:金额)?(?:人民币|RMB|CNY|¥|￥|为|：|:|\\s|[-－]){0,7}$AMOUNT_NUMBER_BODY\\s*元?"),
-        Regex("(?:[-－]\\s*)?(?:人民币|RMB|CNY|¥|￥)\\s*(?:[-－]\\s*)?$AMOUNT_NUMBER_BODY\\s*元?\\s*(?:消费|支出|扣款|扣费|转出|付款|支付)"),
-        Regex("[-－]\\s*$AMOUNT_NUMBER_BODY\\s*元\\s*(?:消费|支出|扣款|扣费|转出|付款|支付)"),
-    )
-
-    private val incomeAmountPatterns = listOf(
-        Regex("(?:发生一笔|完成一笔|成功)?(?:收入|入账|到账|转入|汇入|收款|存入|代发工资|工资入账|奖金入账|退款入账|退款到账|退货入账|消费退货|撤消退货|银联入账|网银转入|跨行转入)(?:金额)?(?:人民币|RMB|CNY|¥|￥|为|：|:|\\s|[+＋]){0,7}$AMOUNT_NUMBER_BODY\\s*元?"),
-        Regex("(?:[+＋]\\s*)?(?:人民币|RMB|CNY|¥|￥)\\s*(?:[+＋]\\s*)?$AMOUNT_NUMBER_BODY\\s*元?\\s*(?:收入|入账|到账|转入|汇入|收款|存入|退款)"),
-        Regex("[+＋]\\s*$AMOUNT_NUMBER_BODY\\s*元\\s*(?:收入|入账|到账|转入|汇入|收款|存入|退款)"),
-    )
-
-    private val expenseVerbCue = Regex("消费|支出|支取|扣款|扣费|代扣|转出|汇出|快捷支付|网上支付|扫码支付|付款|缴费|取款|取现")
-    private val incomeVerbCue = Regex("收入|入账|到账|转入|汇入|收款|存入|工资|退款入账|退款到账|退货")
-
-    private val fullDateTimeRegex = Regex(
-        "(20[0-9]{2})[年/.-]([0-9]{1,2})[月/.-]([0-9]{1,2})日?\\s*([0-9]{1,2})[:：]([0-9]{2})(?:[:：]([0-9]{2}))?",
-    )
-    private val monthDayTimeRegex = Regex(
-        "([0-9]{1,2})月([0-9]{1,2})日\\s*([0-9]{1,2})[:：]([0-9]{2})(?:[:：]([0-9]{2}))?",
-    )
-
-    private val merchantPatterns = listOf(
-        Regex("(?:商户|商家|收款方|对方户名|对方账户|交易对方)[：:]\\s*([^，,。.;；\\n]{2,36})"),
-        Regex("在\\s*([^，,。.;；\\n]{2,28})\\s*(?:消费|支付|付款|刷卡)"),
-        Regex("向\\s*([^，,。.;；\\n]{2,28})\\s*(?:转账|汇款|支付|付款)"),
-    )
-
-    private val genericMerchantTrim = Regex("^(?:网上|快捷|POS|银联|移动)?(?:消费|支付|付款|交易)$")
 
     fun parse(
         packageName: String,
@@ -235,7 +198,7 @@ object BankNotificationParser {
         val carrier = BankNotificationApp.byPackage(packageName)
             ?: return BankNotificationParseResult(null, "unsupported_package")
 
-        val noiseHit = hardNoiseKeywords.firstOrNull(combined::contains)
+        val noiseHit = BankNotificationPatterns.hardNoiseKeywords.firstOrNull(combined::contains)
             ?: NotificationDiscountExtractor.promoCouponNoiseReason(combined)
         if (noiseHit != null) {
             return BankNotificationParseResult(null, "noise_keyword:$noiseHit")
@@ -285,34 +248,52 @@ object BankNotificationParser {
         val explicitActualPaid = NotificationDiscountExtractor.extractExplicitActualPaidCents(strippedForAmount)
         val strippedForFallback = NotificationDiscountExtractor.stripDiscountClauses(strippedForAmount)
 
+        val refundAmounts = extractAmounts(strippedForFallback, BankNotificationPatterns.refundAmountPatterns)
         val expenseAmounts = if (explicitActualPaid != null) {
             listOf(explicitActualPaid)
         } else {
-            extractAmounts(strippedForFallback, expenseAmountPatterns)
+            extractAmounts(strippedForFallback, BankNotificationPatterns.expenseAmountPatterns)
         }
-        val incomeAmounts = extractAmounts(strippedForFallback, incomeAmountPatterns)
+        val incomeAmounts = extractAmounts(strippedForFallback, BankNotificationPatterns.incomeAmountPatterns)
+        val hasRefundCue = refundAmounts.isNotEmpty() ||
+            BankNotificationPatterns.refundCueRegex.containsMatchIn(strippedForFallback)
 
-        val (direction, amountCents) = when {
-            expenseAmounts.size == 1 && incomeAmounts.isEmpty() -> Direction.EXPENSE to expenseAmounts.single()
-            incomeAmounts.size == 1 && expenseAmounts.isEmpty() -> Direction.INCOME to incomeAmounts.single()
-            expenseAmounts.size == 1 && incomeAmounts.size == 1 -> {
-                // Disambiguate rare phrasing like "退款入账" vs "消费扣款"
-                if (combined.contains("退款") || combined.contains("退货") || combined.contains("入账")) {
-                    Direction.INCOME to incomeAmounts.single()
-                } else {
-                    return BankNotificationParseResult(null, "ambiguous_direction")
-                }
+        val (direction, amountCents, isRefund) = if (hasRefundCue) {
+            val refundCents = when {
+                refundAmounts.size == 1 && (incomeAmounts.isEmpty() || incomeAmounts == refundAmounts) ->
+                    refundAmounts.single()
+                refundAmounts.isEmpty() && incomeAmounts.size == 1 && expenseAmounts.isEmpty() ->
+                    incomeAmounts.single()
+                refundAmounts.size > 1 || incomeAmounts.size > 1 ->
+                    return BankNotificationParseResult(null, "ambiguous_amounts")
+                else ->
+                    return BankNotificationParseResult(null, "no_tx_amount")
             }
-            expenseAmounts.size > 1 || incomeAmounts.size > 1 ->
-                return BankNotificationParseResult(null, "ambiguous_amounts")
-            else -> {
-                // Reject notifications without an explicit transaction verb + amount
-                val hasVerb = expenseVerbCue.containsMatchIn(strippedForAmount) ||
-                    incomeVerbCue.containsMatchIn(strippedForAmount)
-                return BankNotificationParseResult(
-                    null,
-                    if (hasVerb) "no_tx_amount" else "no_tx_verb",
-                )
+            Triple(Direction.EXPENSE, refundCents, true)
+        } else {
+            when {
+                expenseAmounts.size == 1 && incomeAmounts.isEmpty() ->
+                    Triple(Direction.EXPENSE, expenseAmounts.single(), false)
+                incomeAmounts.size == 1 && expenseAmounts.isEmpty() ->
+                    Triple(Direction.INCOME, incomeAmounts.single(), false)
+                expenseAmounts.size == 1 && incomeAmounts.size == 1 -> {
+                    if (combined.contains("入账")) {
+                        Triple(Direction.INCOME, incomeAmounts.single(), false)
+                    } else {
+                        return BankNotificationParseResult(null, "ambiguous_direction")
+                    }
+                }
+                expenseAmounts.size > 1 || incomeAmounts.size > 1 ->
+                    return BankNotificationParseResult(null, "ambiguous_amounts")
+                else -> {
+                    // Reject notifications without an explicit transaction verb + amount
+                    val hasVerb = BankNotificationPatterns.expenseVerbCue.containsMatchIn(strippedForAmount) ||
+                        BankNotificationPatterns.incomeVerbCue.containsMatchIn(strippedForAmount)
+                    return BankNotificationParseResult(
+                        null,
+                        if (hasVerb) "no_tx_amount" else "no_tx_verb",
+                    )
+                }
             }
         }
 
@@ -325,7 +306,7 @@ object BankNotificationParser {
         val cardKind = hint?.cardKind ?: BankCardKind.UNKNOWN
         val parsedTime = parseNotificationTimestamp(combined, postedAtMs, zoneId)
         val occurredAtMs = parsedTime ?: postedAtMs
-        val merchant = extractMerchant(combined, bankLabel, cardKind, direction)
+        val merchant = extractMerchant(combined, bankLabel, cardKind, direction, isRefund)
         val identity = buildEventIdentity(
             packageName = packageName,
             bankId = bankId,
@@ -335,14 +316,19 @@ object BankNotificationParser {
             occurredAtMs = occurredAtMs,
             timeExplicit = parsedTime != null,
             normBody = normBody,
+            isRefund = isRefund,
         )
 
-        val discountCents = NotificationDiscountExtractor.extractDiscountCents(
-            strippedBalanceText = strippedForAmount,
-            direction = direction,
-            actualAmountCents = amountCents,
-            hadExplicitActualPaid = explicitActualPaid != null,
-        )
+        val discountCents = if (isRefund) {
+            0L
+        } else {
+            NotificationDiscountExtractor.extractDiscountCents(
+                strippedBalanceText = strippedForAmount,
+                direction = direction,
+                actualAmountCents = amountCents,
+                hadExplicitActualPaid = explicitActualPaid != null,
+            )
+        }
 
         val parsed = ParsedBankNotification(
             packageName = packageName,
@@ -360,20 +346,22 @@ object BankNotificationParser {
             rawTitle = normTitle,
             rawBody = normBody,
             discountCents = discountCents,
+            isRefund = isRefund,
         )
-        return BankNotificationParseResult(parsed, "matched_${direction.name.lowercase()}")
+        val outcomeReason = if (isRefund) "matched_refund" else "matched_${direction.name.lowercase()}"
+        return BankNotificationParseResult(parsed, outcomeReason)
     }
 
     private fun matchSmsSenderBank(title: String): BankNotificationApp? {
         val digits = title.filter(Char::isDigit)
         if (digits.isEmpty()) return null
-        return smsBankShortcodeMap.entries.firstOrNull { (code, _) ->
+        return BankNotificationPatterns.smsBankShortcodeMap.entries.firstOrNull { (code, _) ->
             digits == code || digits.endsWith(code)
         }?.value
     }
 
     internal fun stripBalanceClauses(text: String): String =
-        balanceClauseRegex.replace(text, " ")
+        BankNotificationPatterns.balanceClauseRegex.replace(text, " ")
 
     internal fun extractAmounts(text: String, patterns: List<Regex>): List<Long> {
         val found = LinkedHashSet<Long>()
@@ -389,7 +377,7 @@ object BankNotificationParser {
     }
 
     internal fun parseNotificationTimestamp(text: String, postedAtMs: Long, zoneId: ZoneId): Long? {
-        fullDateTimeRegex.find(text)?.let { m ->
+        BankNotificationPatterns.fullDateTimeRegex.find(text)?.let { m ->
             val g = m.groupValues
             return runCatching {
                 LocalDateTime.of(
@@ -402,7 +390,7 @@ object BankNotificationParser {
                 ).atZone(zoneId).toInstant().toEpochMilli()
             }.getOrNull()
         }
-        monthDayTimeRegex.find(text)?.let { m ->
+        BankNotificationPatterns.monthDayTimeRegex.find(text)?.let { m ->
             val g = m.groupValues
             val postedLocal = Instant.ofEpochMilli(postedAtMs).atZone(zoneId).toLocalDateTime()
             val month = g[1].toIntOrNull() ?: return null
@@ -429,11 +417,12 @@ object BankNotificationParser {
         bankLabel: String,
         cardKind: BankCardKind,
         direction: Direction,
+        isRefund: Boolean,
     ): String {
-        for (pattern in merchantPatterns) {
+        for (pattern in BankNotificationPatterns.merchantPatterns) {
             val candidate = pattern.find(text)?.groupValues?.get(1)?.trim().orEmpty()
             if (candidate.length in 2..40 &&
-                !genericMerchantTrim.matches(candidate) &&
+                !BankNotificationPatterns.genericMerchantTrim.matches(candidate) &&
                 !candidate.contains("您尾号") &&
                 !candidate.contains("尾号")
             ) {
@@ -445,7 +434,11 @@ object BankNotificationParser {
             BankCardKind.DEBIT -> "储蓄卡"
             BankCardKind.UNKNOWN -> ""
         }
-        val suffix = if (direction == Direction.INCOME) "入账" else "消费"
+        val suffix = when {
+            isRefund -> "退款"
+            direction == Direction.INCOME -> "入账"
+            else -> "消费"
+        }
         return "$bankLabel$cardLabel$suffix"
     }
 
@@ -458,6 +451,7 @@ object BankNotificationParser {
         occurredAtMs: Long,
         timeExplicit: Boolean,
         normBody: String,
+        isRefund: Boolean = false,
     ): String {
         val timeKey = if (timeExplicit) {
             // Minute precision matches the bank notification timestamp (e.g. 12月17日14:01).
@@ -465,7 +459,8 @@ object BankNotificationParser {
         } else {
             "b:${occurredAtMs / 120_000L}"
         }
-        val raw = "bank_notify|$packageName|$bankId|${cardTail.orEmpty()}|${direction.name}|$amountCents|$timeKey|${normBody.take(96)}"
+        val kindTag = if (isRefund) "REFUND" else direction.name
+        val raw = "bank_notify|$packageName|$bankId|${cardTail.orEmpty()}|$kindTag|$amountCents|$timeKey|${normBody.take(96)}"
         return "bank_notify:${sha256Hex(raw)}"
     }
 
@@ -474,12 +469,10 @@ object BankNotificationParser {
             .joinToString("") { "%02x".format(it) }
 }
 
-private val smsBracketHeaderRegex = Regex("【[^】]{1,24}】")
-
 private fun inferBankCategory(merchant: String, rawBody: String, direction: Direction): String {
     val byMerchant = MerchantLexicon.inferCategory(merchant, direction)
     if (byMerchant != "其他") return byMerchant
-    val cleanedBody = smsBracketHeaderRegex.replace(
+    val cleanedBody = BankNotificationPatterns.smsBracketHeaderRegex.replace(
         BankNotificationParser.stripBalanceClauses(rawBody),
         " ",
     )
