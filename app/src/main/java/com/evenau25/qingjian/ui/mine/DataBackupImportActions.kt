@@ -17,8 +17,12 @@ import com.evenau25.qingjian.core.bookkeeping.PlainBackupCodec
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.data.QingJianDataLayer
 import com.evenau25.qingjian.data.prefs.AppPreferencesRepository
+import com.evenau25.qingjian.domain.model.Account
+import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.ImportBatchFormat
 import com.evenau25.qingjian.domain.model.ImportPreview
+import com.evenau25.qingjian.domain.model.Ledger
+import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.toCoreSource
 import com.evenau25.qingjian.domain.port.LedgerRepositoryPort
 import com.evenau25.qingjian.ui.components.DurableOperationGate
@@ -60,7 +64,26 @@ internal object DataBackupImportActions {
         val accountsById = data.accountRepository.getAll(includeArchived = true).associateBy { it.id }
         val catsById = data.categoryRepository.getAll(includeArchived = true).associateBy { it.id }
         val txs = data.transactionRepository.getAll()
-        val rows = txs.map { tx ->
+        val rows = buildCsvExportRows(
+            txs = txs,
+            ledgersById = ledgersById,
+            accountsById = accountsById,
+            catsById = catsById,
+        )
+        val count = appContext.contentResolver.openTruncatingOutputStream(uri)?.use { out ->
+            CsvExporter.export(rows, out, zoneId)
+        } ?: error("无法写入 CSV 文件")
+        return "已导出 $count 笔账单（UTF-8 BOM CSV）"
+    }
+
+    internal fun buildCsvExportRows(
+        txs: List<Transaction>,
+        ledgersById: Map<Long, Ledger>,
+        accountsById: Map<Long, Account>,
+        catsById: Map<Long, Category>,
+    ): List<CsvExportRow> {
+        val txUidById = txs.associate { it.id to it.uid }
+        return txs.map { tx ->
             CsvExportRow(
                 uid = tx.uid,
                 occurredAtMs = tx.occurredAtMs,
@@ -79,12 +102,10 @@ internal object DataBackupImportActions {
                 ledgerName = ledgersById[tx.ledgerId]?.name ?: "日常账本",
                 externalRefundId = if (tx.type == TransactionKind.REFUND) tx.externalRefundId else null,
                 discountCents = tx.discountCents,
+                refundOfUid = if (tx.type == TransactionKind.REFUND) tx.refundOfId?.let(txUidById::get) else null,
+                reviewState = tx.reviewState.name,
             )
         }
-        val count = appContext.contentResolver.openTruncatingOutputStream(uri)?.use { out ->
-            CsvExporter.export(rows, out, zoneId)
-        } ?: error("无法写入 CSV 文件")
-        return "已导出 $count 笔账单（UTF-8 BOM CSV）"
     }
 
     suspend fun previewImportFile(appContext: Context, data: QingJianDataLayer, uri: Uri): ImportPreview {

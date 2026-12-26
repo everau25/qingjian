@@ -21,7 +21,7 @@ import java.time.ZoneId
  * - NEVER closes the caller's [OutputStream] and NEVER exports `rawOcrText`.
  */
 object CsvExporter {
-    private val numericIdentifierColumns = setOf(10, 11, 20)
+    private val numericIdentifierColumns = setOf(10, 11, 20, 22)
 
     /** Writes QingJian CSV rows to [output] without closing it, returning the exported row count. */
     fun export(
@@ -39,6 +39,12 @@ object CsvExporter {
                 amountCents = row.refund?.originalAmountCents ?: row.amountCents,
                 discountCents = row.discountCents,
             )
+            val cleanRefundOfUid = row.refundOfUid?.trim()?.ifBlank { null }
+            if (cleanRefundOfUid != null) {
+                require(row.kind == TransactionKind.REFUND) { "仅退款类型可填写关联原单UID" }
+                require(cleanRefundOfUid != row.uid) { "退款关联原单UID不能指向自身" }
+            }
+            CsvCodecSupport.reviewStateLabel(row.reviewState)
         }
 
         val writer = OutputStreamWriter(output, Charsets.UTF_8)
@@ -77,6 +83,8 @@ object CsvExporter {
                 refund?.mode.orEmpty(),
                 (refund?.refundId ?: if (row.kind == TransactionKind.REFUND) row.externalRefundId else null).orEmpty(),
                 if (row.discountCents > 0L) Money.format(row.discountCents) else "",
+                if (row.kind == TransactionKind.REFUND) row.refundOfUid?.trim().orEmpty() else "",
+                CsvCodecSupport.reviewStateLabel(row.reviewState),
             )
             writer.write(CsvCodecSupport.formatCsvRow(cells, numericIdentifierColumns))
             writer.write("\r\n")

@@ -20,6 +20,7 @@ import com.evenau25.qingjian.domain.model.ImportBatchFormat
 import com.evenau25.qingjian.domain.model.ImportPreview
 import com.evenau25.qingjian.domain.model.ImportPreviewRow
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.IdentityRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import java.io.ByteArrayInputStream
@@ -204,6 +205,7 @@ internal object ImportPreviewSupport {
                 refundOfUid = row.refundOfUid,
                 externalRefundId = row.externalRefundId,
                 discountCents = row.discountCents,
+                reviewState = parseReviewState(row.reviewState),
             )
         }
         val (rows, dupCount) = ImportRefundDedupMatcher.evaluatePreviewRows(
@@ -265,6 +267,7 @@ internal object ImportPreviewSupport {
                 refundOfUid = tx.refundOfUid,
                 externalRefundId = tx.externalRefundId?.trim()?.ifBlank { null },
                 discountCents = if (tx.kind == TransactionKind.EXPENSE) tx.discountCents else 0L,
+                reviewState = parseReviewState(tx.reviewState),
             )
         }
         val (rows, dupCount) = ImportRefundDedupMatcher.evaluatePreviewRows(
@@ -284,4 +287,7 @@ internal object ImportPreviewSupport {
             backupSnapshot = snapshot,
         )
     }
+
+    private fun parseReviewState(raw: String): TransactionReviewState =
+        if (raw == TransactionReviewState.REVIEW.name) TransactionReviewState.REVIEW else TransactionReviewState.POSTED
 }

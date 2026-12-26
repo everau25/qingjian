@@ -232,7 +232,7 @@ class ImportBillsUseCase(
                             source = TransactionSource.IMPORT,
                             origin = row.origin,
                             externalTxId = row.externalTxId,
-                            reviewState = TransactionReviewState.POSTED,
+                            reviewState = row.reviewState,
                             importBatchId = batchId,
                             identities = effectiveIdentities,
                         ),
@@ -291,7 +291,11 @@ class ImportBillsUseCase(
                             origin = row.origin,
                             externalTxId = row.externalTxId,
                             externalRefundId = ImportPreviewSupport.resolveEffectiveExternalRefundId(row, parent.externalTxId),
-                            reviewState = parent.reviewState,
+                            reviewState = if (parent.reviewState == TransactionReviewState.REVIEW) {
+                                TransactionReviewState.REVIEW
+                            } else {
+                                row.reviewState
+                            },
                             importBatchId = batchId,
                             identities = effectiveIdentities,
                         ),
@@ -324,7 +328,7 @@ class ImportBillsUseCase(
                             source = TransactionSource.IMPORT,
                             origin = row.origin,
                             externalTxId = row.externalTxId,
-                            reviewState = TransactionReviewState.POSTED,
+                            reviewState = row.reviewState,
                             importBatchId = batchId,
                             identities = effectiveIdentities,
                             discountCents = row.discountCents,
@@ -356,7 +360,7 @@ class ImportBillsUseCase(
                             source = TransactionSource.IMPORT,
                             origin = row.origin,
                             externalRefundId = refund.refundId,
-                            reviewState = TransactionReviewState.POSTED,
+                            reviewState = row.reviewState,
                             importBatchId = batchId,
                         ),
                     )
@@ -387,7 +391,7 @@ class ImportBillsUseCase(
                             source = TransactionSource.IMPORT,
                             origin = row.origin,
                             externalTxId = row.externalTxId,
-                            reviewState = TransactionReviewState.POSTED,
+                            reviewState = row.reviewState,
                             importBatchId = batchId,
                             identities = effectiveIdentities,
                             discountCents = if (row.kind == TransactionKind.EXPENSE) row.discountCents else 0L,

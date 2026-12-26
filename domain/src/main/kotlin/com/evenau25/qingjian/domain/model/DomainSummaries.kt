@@ -100,6 +100,7 @@ data class ImportPreviewRow(
     val refundOfUid: String? = null,
     val externalRefundId: String? = null,
     val discountCents: Long = 0L,
+    val reviewState: TransactionReviewState = TransactionReviewState.POSTED,
 )
 
 /** Step-1 import preview report before modifying the database. */

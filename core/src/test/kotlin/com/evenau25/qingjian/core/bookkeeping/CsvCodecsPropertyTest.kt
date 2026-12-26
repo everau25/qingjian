@@ -11,6 +11,7 @@ import com.evenau25.qingjian.core.RefundInfo
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.pbt.SyntheticArbs
 import com.evenau25.qingjian.pbt.runBugProperty
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -824,6 +825,199 @@ class CsvCodecsPropertyTest {
                 val fullRefund = refunds.single { it.amountCents == fullRefundAmt }
                 fullRefund.transactionId shouldBe "${txId}FE1"
                 fullRefund.externalRefundId shouldBe "${txId}FR1"
+            }
+        }
+
+    @Test
+    fun `P0-6 QingJian CSV header and parser preserve refundOfUid and reviewState while rejecting invalid values and keeping legacy compat`() =
+        runBugProperty(
+            bugId = "P0-6",
+            testName = "qingjian_csv_refund_of_uid_and_review_state_codec",
+            iterations = 40,
+        ) { config ->
+            val zone = ZoneId.of("Asia/Shanghai")
+            val expectedHeader = CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + listOf("优惠金额", "关联原单UID", "复核状态")
+            CsvCodecSupport.QINGJIAN_HEADER shouldBe expectedHeader
+
+            checkAll(
+                config,
+                SyntheticArbs.wholeSecondEpochMs(),
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.syntheticMerchant(),
+                SyntheticArbs.syntheticUuid(),
+                SyntheticArbs.syntheticUuid(),
+                SyntheticArbs.syntheticNumericTxId(),
+                SyntheticArbs.shuffled(expectedHeader.indices.toList()),
+            ) { ts, rawAmt, merchant, expUid, refUid, numericParentUid, perm ->
+                val origAmt = rawAmt.coerceAtLeast(200L)
+                val refundAmt = (origAmt / 2L).coerceAtLeast(1L)
+                val numericRefUid = "${numericParentUid}9"
+
+                // 1. Export -> parse lossless round-trip (including 15+ digit numeric refundOfUid Excel protection + REVIEW state)
+                val exportRows = listOf(
+                    CsvExportRow(
+                        uid = expUid,
+                        occurredAtMs = ts,
+                        kind = TransactionKind.EXPENSE,
+                        amountCents = origAmt,
+                        category = "餐饮美食",
+                        accountName = "微信零钱",
+                        merchant = merchant,
+                        note = "原消费",
+                        source = Source.MANUAL,
+                        origin = "manual:test",
+                        recordedAtMs = ts,
+                        reviewState = CsvCodecSupport.REVIEW_STATE_POSTED,
+                    ),
+                    CsvExportRow(
+                        uid = refUid,
+                        occurredAtMs = ts + 60_000L,
+                        kind = TransactionKind.REFUND,
+                        amountCents = refundAmt,
+                        category = "餐饮美食",
+                        accountName = "微信零钱",
+                        merchant = merchant,
+                        note = "待核对部分退款",
+                        source = Source.NOTIFICATION,
+                        origin = "bank:cmb",
+                        recordedAtMs = ts + 60_000L,
+                        refundOfUid = expUid,
+                        reviewState = CsvCodecSupport.REVIEW_STATE_REVIEW,
+                    ),
+                    CsvExportRow(
+                        uid = numericRefUid,
+                        occurredAtMs = ts + 120_000L,
+                        kind = TransactionKind.REFUND,
+                        amountCents = refundAmt,
+                        category = "餐饮美食",
+                        accountName = "微信零钱",
+                        merchant = merchant,
+                        note = "长数字UID退款",
+                        source = Source.MANUAL,
+                        origin = "manual:test",
+                        recordedAtMs = ts + 120_000L,
+                        refundOfUid = numericParentUid,
+                        reviewState = CsvCodecSupport.REVIEW_STATE_POSTED,
+                    ),
+                )
+                val exportedBytes = CsvExporter.exportToBytes(exportRows, zone)
+                val exportedText = exportedBytes.toString(Charsets.UTF_8).removePrefix(CsvCodecSupport.UTF8_BOM)
+                val grid = CsvCodecSupport.parseRfc4180Rows(exportedText)
+                grid.first() shouldBe expectedHeader
+                // Long numeric parent UID in col 22 must be apostrophe-escaped against Excel precision loss.
+                grid[3][22] shouldBe "'$numericParentUid"
+                grid[1][23] shouldBe "已入账"
+                grid[2][23] shouldBe "待核对"
+
+                val reimported = CsvImportParsers.parseBytes(exportedBytes, zone)
+                reimported.format shouldBe CsvImportFormat.QINGJIAN
+                reimported.errors.shouldBeEmpty()
+                reimported.rows shouldHaveSize 3
+                reimported.rows[0].refundOfUid shouldBe null
+                reimported.rows[0].reviewState shouldBe CsvCodecSupport.REVIEW_STATE_POSTED
+                reimported.rows[1].refundOfUid shouldBe expUid
+                reimported.rows[1].reviewState shouldBe CsvCodecSupport.REVIEW_STATE_REVIEW
+                reimported.rows[2].refundOfUid shouldBe numericParentUid
+                reimported.rows[2].reviewState shouldBe CsvCodecSupport.REVIEW_STATE_POSTED
+
+                // Column-order permutation invariance on 24-col QingJian CSV
+                val shuffledCsv = buildCsvMulti(
+                    perm.map { grid.first()[it] },
+                    grid.drop(1).map { r -> perm.map { r[it] } },
+                )
+                val shuffledParsed = CsvImportParsers.parseText(shuffledCsv, zone)
+                shuffledParsed.errors.shouldBeEmpty()
+                shuffledParsed.rows shouldBe reimported.rows
+            }
+
+            // 2. Review state label aliases (POSTED/REVIEW/已入账/待核对/待复核/blank) + legacy 21/22-col compat
+            val aliasRows = listOf(
+                listOf("2026-06-15 12:00:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店A", "", "u-alias-1", "", "手动记账", "manual", "2026-06-15 12:00:00", "交易时间", "", "", "", "", "", "", "", ""),
+                listOf("2026-06-15 12:01:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店B", "", "u-alias-2", "", "手动记账", "manual", "2026-06-15 12:01:00", "交易时间", "", "", "", "", "", "", "", "POSTED"),
+                listOf("2026-06-15 12:02:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店C", "", "u-alias-3", "", "手动记账", "manual", "2026-06-15 12:02:00", "交易时间", "", "", "", "", "", "", "", "REVIEW"),
+                listOf("2026-06-15 12:03:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店D", "", "u-alias-4", "", "手动记账", "manual", "2026-06-15 12:03:00", "交易时间", "", "", "", "", "", "", "", "待复核"),
+            )
+            val aliasParsed = CsvImportParsers.parseText(buildCsvMulti(expectedHeader, aliasRows), zone)
+            aliasParsed.errors.shouldBeEmpty()
+            aliasParsed.rows.map { it.reviewState } shouldBe listOf("POSTED", "POSTED", "REVIEW", "REVIEW")
+
+            val legacy21Header = CsvCodecSupport.QINGJIAN_REQUIRED_HEADER
+            val legacy21Row = listOf(
+                "2026-06-15 12:00:00", "默认账本", "支出", "餐饮美食", "20.00", "CNY",
+                "微信零钱", "", "老版本21列", "", "u-legacy-21", "",
+                "手动记账", "manual", "2026-06-15 12:00:00", "交易时间",
+                "", "", "", "", "",
+            )
+            val legacy21Parsed = CsvImportParsers.parseText(buildCsvMulti(legacy21Header, listOf(legacy21Row)), zone)
+            legacy21Parsed.errors.shouldBeEmpty()
+            legacy21Parsed.rows.single().refundOfUid shouldBe null
+            legacy21Parsed.rows.single().reviewState shouldBe CsvCodecSupport.REVIEW_STATE_POSTED
+
+            val legacy22Header = CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + "优惠金额"
+            val legacy22Parsed = CsvImportParsers.parseText(buildCsvMulti(legacy22Header, listOf(legacy21Row + "2.00")), zone)
+            legacy22Parsed.errors.shouldBeEmpty()
+            legacy22Parsed.rows.single().discountCents shouldBe 200L
+            legacy22Parsed.rows.single().refundOfUid shouldBe null
+            legacy22Parsed.rows.single().reviewState shouldBe CsvCodecSupport.REVIEW_STATE_POSTED
+
+            // 3. Invalid refundOfUid / reviewState rows must be counted in errors (never silently accepted)
+            val invalidRows = listOf(
+                // Non-refund carrying refundOfUid
+                listOf("2026-06-15 12:00:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店", "", "u-bad-1", "", "手动记账", "manual", "2026-06-15 12:00:00", "交易时间", "", "", "", "", "", "", "u-parent", "已入账"),
+                // Refund referencing itself
+                listOf("2026-06-15 12:01:00", "默认账本", "退款", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店", "", "u-self", "", "手动记账", "manual", "2026-06-15 12:01:00", "交易时间", "", "", "", "", "", "", "u-self", "已入账"),
+                // Unknown reviewState
+                listOf("2026-06-15 12:02:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店", "", "u-bad-3", "", "手动记账", "manual", "2026-06-15 12:02:00", "交易时间", "", "", "", "", "", "", "", "未知状态"),
+            )
+            val badParsed = CsvImportParsers.parseText(buildCsvMulti(expectedHeader, invalidRows), zone)
+            badParsed.rows.shouldBeEmpty()
+            badParsed.errors shouldHaveSize 3
+
+            // 4. CsvExporter rejects invalid refundOfUid / reviewState upfront
+            shouldThrow<IllegalArgumentException> {
+                CsvExporter.exportToBytes(
+                    listOf(
+                        CsvExportRow(
+                            uid = "exp-bad-ref",
+                            occurredAtMs = 1_750_000_000_000L,
+                            kind = TransactionKind.EXPENSE,
+                            amountCents = 1_000L,
+                            category = "餐饮美食",
+                            refundOfUid = "other-uid",
+                        ),
+                    ),
+                    zone,
+                )
+            }
+            shouldThrow<IllegalArgumentException> {
+                CsvExporter.exportToBytes(
+                    listOf(
+                        CsvExportRow(
+                            uid = "ref-self",
+                            occurredAtMs = 1_750_000_000_000L,
+                            kind = TransactionKind.REFUND,
+                            amountCents = 1_000L,
+                            category = "餐饮美食",
+                            refundOfUid = "ref-self",
+                        ),
+                    ),
+                    zone,
+                )
+            }
+            shouldThrow<IllegalArgumentException> {
+                CsvExporter.exportToBytes(
+                    listOf(
+                        CsvExportRow(
+                            uid = "exp-bad-review",
+                            occurredAtMs = 1_750_000_000_000L,
+                            kind = TransactionKind.EXPENSE,
+                            amountCents = 1_000L,
+                            category = "餐饮美食",
+                            reviewState = "INVALID",
+                        ),
+                    ),
+                    zone,
+                )
             }
         }
 

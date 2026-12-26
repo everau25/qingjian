@@ -30,6 +30,7 @@ import com.evenau25.qingjian.domain.model.ImportPreviewRow
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
+import com.evenau25.qingjian.domain.model.toCoreSource
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.pbt.SyntheticArbs
@@ -1857,5 +1858,331 @@ class ImportBillsAuditPropertyTest {
                 db.txRepo.getAll().size shouldBe 0
                 db.accountRepo.getById(wxAcc.id)!!.balanceCents shouldBe 500_000L
             }
+        }
+
+    @Test
+    fun `P0-6 QingJian CSV end-to-end import preserves refundOfUid without externalTxId and reviewState with exact balance conservation`() =
+        runBugProperty(
+            bugId = "P0-6",
+            testName = "qingjian_csv_round_trip_preserves_refund_of_uid_and_review_state",
+            iterations = 30,
+        ) { config ->
+            checkAll(
+                config,
+                SyntheticArbs.wholeSecondEpochMs(),
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.syntheticMerchant(),
+            ) { ts, rawOrigAmt, reviewExpAmt, transferAmt, merchant ->
+                val origAmt = rawOrigAmt.coerceAtLeast(400L)
+                val postedRefundAmt = (origAmt / 4L).coerceAtLeast(1L)
+                val reviewRefundAmt = (origAmt / 4L).coerceAtLeast(1L)
+                val reviewParentRefundAmt = (reviewExpAmt / 2L).coerceAtLeast(1L).coerceAtMost(reviewExpAmt)
+
+                val clock = TestClockPort(ts, shanghai)
+                val srcDb = FakeDomainDatabase()
+                val src = srcDb.useCases(clock)
+                val srcBasics = srcDb.seedBasicLedgerAndCategories()
+                val srcWx = srcDb.seedAccount("src_wx", "微信零钱", AccountType.ASSET, 1_000_000L)
+                val srcCard = srcDb.seedAccount("src_card", "信用花销", AccountType.LIABILITY, 200_000L)
+
+                // 1. Populate source ledger: POSTED expense + POSTED refund (no externalTxId) + REVIEW refund on POSTED expense
+                //    + REVIEW expense + REVIEW refund on REVIEW expense + POSTED transfer + REVIEW transfer.
+                val expPosted = src.commit.add(
+                    TransactionDraft(
+                        uid = UUID.nameUUIDFromBytes("p06-exp-posted-$ts-$origAmt".toByteArray()).toString(),
+                        ledgerId = srcBasics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = origAmt,
+                        categoryId = srcBasics.foodCategoryId,
+                        accountId = srcWx.id,
+                        merchant = merchant,
+                        note = "手动支出无单号",
+                        occurredAtMs = ts,
+                        reviewState = TransactionReviewState.POSTED,
+                    ),
+                )
+                val refPosted = src.commit.add(
+                    TransactionDraft(
+                        uid = UUID.nameUUIDFromBytes("p06-ref-posted-$ts-$postedRefundAmt".toByteArray()).toString(),
+                        ledgerId = srcBasics.ledgerId,
+                        type = TransactionKind.REFUND,
+                        amountCents = postedRefundAmt,
+                        categoryId = srcBasics.foodCategoryId,
+                        accountId = srcWx.id,
+                        refundOfId = expPosted.id,
+                        merchant = merchant,
+                        note = "手动关联退款无单号",
+                        occurredAtMs = ts + 10_000L,
+                        reviewState = TransactionReviewState.POSTED,
+                    ),
+                )
+                val refReviewOnPosted = src.commit.add(
+                    TransactionDraft(
+                        uid = UUID.nameUUIDFromBytes("p06-ref-review-on-posted-$ts-$reviewRefundAmt".toByteArray()).toString(),
+                        ledgerId = srcBasics.ledgerId,
+                        type = TransactionKind.REFUND,
+                        amountCents = reviewRefundAmt,
+                        categoryId = srcBasics.foodCategoryId,
+                        accountId = srcWx.id,
+                        refundOfId = expPosted.id,
+                        merchant = merchant,
+                        note = "已入账支出上的待核对退款",
+                        occurredAtMs = ts + 20_000L,
+                        source = TransactionSource.NOTIFICATION,
+                        origin = "bank:cmb",
+                        reviewState = TransactionReviewState.REVIEW,
+                    ),
+                )
+                val expReview = src.commit.add(
+                    TransactionDraft(
+                        uid = UUID.nameUUIDFromBytes("p06-exp-review-$ts-$reviewExpAmt".toByteArray()).toString(),
+                        ledgerId = srcBasics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = reviewExpAmt,
+                        categoryId = srcBasics.foodCategoryId,
+                        accountId = srcWx.id,
+                        merchant = "$merchant-待核对",
+                        note = "待核对消费",
+                        occurredAtMs = ts + 30_000L,
+                        source = TransactionSource.OCR,
+                        origin = "ocr:wechat",
+                        reviewState = TransactionReviewState.REVIEW,
+                    ),
+                )
+                val refOnReview = src.commit.add(
+                    TransactionDraft(
+                        uid = UUID.nameUUIDFromBytes("p06-ref-on-review-$ts-$reviewParentRefundAmt".toByteArray()).toString(),
+                        ledgerId = srcBasics.ledgerId,
+                        type = TransactionKind.REFUND,
+                        amountCents = reviewParentRefundAmt,
+                        categoryId = srcBasics.foodCategoryId,
+                        accountId = srcWx.id,
+                        refundOfId = expReview.id,
+                        merchant = "$merchant-待核对",
+                        note = "待核对支出上的退款",
+                        occurredAtMs = ts + 40_000L,
+                        source = TransactionSource.NOTIFICATION,
+                        origin = "bank:cmb",
+                        reviewState = TransactionReviewState.REVIEW,
+                    ),
+                )
+                val transferPosted = src.commit.add(
+                    TransactionDraft(
+                        uid = UUID.nameUUIDFromBytes("p06-tr-posted-$ts-$transferAmt".toByteArray()).toString(),
+                        ledgerId = srcBasics.ledgerId,
+                        type = TransactionKind.TRANSFER,
+                        amountCents = transferAmt,
+                        accountId = srcWx.id,
+                        toAccountId = srcCard.id,
+                        merchant = "已入账还款",
+                        occurredAtMs = ts + 50_000L,
+                        reviewState = TransactionReviewState.POSTED,
+                    ),
+                )
+                val transferReview = src.commit.add(
+                    TransactionDraft(
+                        uid = UUID.nameUUIDFromBytes("p06-tr-review-$ts-$transferAmt".toByteArray()).toString(),
+                        ledgerId = srcBasics.ledgerId,
+                        type = TransactionKind.TRANSFER,
+                        amountCents = transferAmt,
+                        accountId = srcWx.id,
+                        toAccountId = srcCard.id,
+                        merchant = "待核对还款",
+                        occurredAtMs = ts + 60_000L,
+                        source = TransactionSource.NOTIFICATION,
+                        origin = "bank:cmb",
+                        reviewState = TransactionReviewState.REVIEW,
+                    ),
+                )
+
+                val expectedWxBalance = srcDb.accountRepo.getById(srcWx.id)!!.balanceCents
+                val expectedCardBalance = srcDb.accountRepo.getById(srcCard.id)!!.balanceCents
+                expectedWxBalance shouldBe (1_000_000L - origAmt + postedRefundAmt - transferAmt)
+                expectedCardBalance shouldBe (200_000L - transferAmt)
+
+                // 2. Export via CsvExporter in Room's DESC order (refunds appear BEFORE their parent expenses).
+                val srcLedgers = srcDb.ledgerRepo.getAll().associateBy { it.id }
+                val srcAccounts = srcDb.accountRepo.getAll(includeArchived = true).associateBy { it.id }
+                val srcCategories = srcDb.categoryRepo.getAll(includeArchived = true).associateBy { it.id }
+                val srcTxsDesc = srcDb.txRepo.getAll().sortedByDescending { it.occurredAtMs }
+                val srcUidById = srcTxsDesc.associate { it.id to it.uid }
+                val exportRows = srcTxsDesc.map { tx ->
+                    CsvExportRow(
+                        uid = tx.uid,
+                        occurredAtMs = tx.occurredAtMs,
+                        kind = tx.type,
+                        amountCents = tx.amountCents,
+                        category = tx.categoryId?.let { srcCategories[it]?.name } ?: "其他",
+                        accountName = tx.accountId?.let { srcAccounts[it]?.name }.orEmpty(),
+                        toAccountName = tx.toAccountId?.let { srcAccounts[it]?.name }.orEmpty(),
+                        merchant = tx.merchant,
+                        note = tx.note,
+                        source = tx.source.toCoreSource(),
+                        origin = tx.origin,
+                        transactionId = tx.externalTxId,
+                        recordedAtMs = tx.createdAtMs,
+                        timeExplicit = tx.timeExplicit,
+                        ledgerName = srcLedgers[tx.ledgerId]?.name ?: "日常账本",
+                        externalRefundId = if (tx.type == TransactionKind.REFUND) tx.externalRefundId else null,
+                        discountCents = tx.discountCents,
+                        refundOfUid = if (tx.type == TransactionKind.REFUND) tx.refundOfId?.let(srcUidById::get) else null,
+                        reviewState = tx.reviewState.name,
+                    )
+                }
+                val csvBytes = CsvExporter.exportToBytes(exportRows, shanghai)
+
+                // 3. Import into a fresh empty DB: verify exact count, reviewState, refundOfId, and balances!
+                val dstDb = FakeDomainDatabase()
+                val dst = dstDb.useCases(clock)
+                val dstBasics = dstDb.seedBasicLedgerAndCategories()
+                val dstWx = dstDb.seedAccount("dst_wx", "微信零钱", AccountType.ASSET, 1_000_000L)
+                val dstCard = dstDb.seedAccount("dst_card", "信用花销", AccountType.LIABILITY, 200_000L)
+
+                val preview = dst.importer.preview(csvBytes, "qingjian-v24.csv")
+                preview.format shouldBe ImportBatchFormat.QINGJIAN_CSV
+                preview.errorCount shouldBe 0
+                preview.duplicateCount shouldBe 0
+                preview.newRowCount shouldBe 7
+
+                val commit = dst.importer.commit(preview, dstBasics.ledgerId, skipDuplicates = true)
+                commit.batch.importedCount shouldBe 7
+                commit.batch.skippedCount shouldBe 0
+                commit.linkedRefundCount shouldBe 3
+
+                val impExpPosted = dstDb.txRepo.getByUid(expPosted.uid)!!
+                val impRefPosted = dstDb.txRepo.getByUid(refPosted.uid)!!
+                val impRefReviewOnPosted = dstDb.txRepo.getByUid(refReviewOnPosted.uid)!!
+                val impExpReview = dstDb.txRepo.getByUid(expReview.uid)!!
+                val impRefOnReview = dstDb.txRepo.getByUid(refOnReview.uid)!!
+                val impTrPosted = dstDb.txRepo.getByUid(transferPosted.uid)!!
+                val impTrReview = dstDb.txRepo.getByUid(transferReview.uid)!!
+
+                impExpPosted.reviewState shouldBe TransactionReviewState.POSTED
+                impRefPosted.reviewState shouldBe TransactionReviewState.POSTED
+                impRefPosted.refundOfId shouldBe impExpPosted.id
+
+                impRefReviewOnPosted.reviewState shouldBe TransactionReviewState.REVIEW
+                impRefReviewOnPosted.refundOfId shouldBe impExpPosted.id
+                impRefReviewOnPosted.accountEffectCents shouldBe 0L
+
+                impExpReview.reviewState shouldBe TransactionReviewState.REVIEW
+                impExpReview.accountEffectCents shouldBe 0L
+                impRefOnReview.reviewState shouldBe TransactionReviewState.REVIEW
+                impRefOnReview.refundOfId shouldBe impExpReview.id
+                impRefOnReview.accountEffectCents shouldBe 0L
+
+                impTrPosted.reviewState shouldBe TransactionReviewState.POSTED
+                impTrReview.reviewState shouldBe TransactionReviewState.REVIEW
+                impTrReview.accountEffectCents shouldBe 0L
+                impTrReview.toAccountEffectCents shouldBe 0L
+
+                dstDb.accountRepo.getById(dstWx.id)!!.balanceCents shouldBe expectedWxBalance
+                dstDb.accountRepo.getById(dstCard.id)!!.balanceCents shouldBe expectedCardBalance
+
+                // 4. Re-importing the exact same CSV detects all 7 as duplicates; undo restores initial balances.
+                val dupPreview = dst.importer.preview(csvBytes, "qingjian-v24.csv")
+                dupPreview.duplicateCount shouldBe 7
+                dupPreview.newRowCount shouldBe 0
+                val dupCommit = dst.importer.commit(dupPreview, dstBasics.ledgerId, skipDuplicates = true)
+                dupCommit.batch.importedCount shouldBe 0
+                dupCommit.batch.duplicateCount shouldBe 7
+
+                val undo = dst.importer.undoBatch(commit.batch.id)
+                undo.found.shouldBeTrue()
+                undo.deletedTransactionCount shouldBe 7
+                dstDb.txRepo.getAll().isEmpty().shouldBeTrue()
+                dstDb.accountRepo.getById(dstWx.id)!!.balanceCents shouldBe 1_000_000L
+                dstDb.accountRepo.getById(dstCard.id)!!.balanceCents shouldBe 200_000L
+
+                // 5. Invariant guardrail: REVIEW parent + POSTED refund in CSV downgrades refund to REVIEW (never throws).
+                val guardCsv = CsvExporter.exportToBytes(
+                    listOf(
+                        CsvExportRow(
+                            uid = "p06-guard-ref-$ts",
+                            occurredAtMs = ts + 5_000L,
+                            kind = TransactionKind.REFUND,
+                            amountCents = reviewParentRefundAmt,
+                            category = "餐饮美食",
+                            accountName = "微信零钱",
+                            merchant = merchant,
+                            recordedAtMs = ts + 5_000L,
+                            refundOfUid = "p06-guard-exp-$ts",
+                            reviewState = CsvCodecSupport.REVIEW_STATE_POSTED,
+                        ),
+                        CsvExportRow(
+                            uid = "p06-guard-exp-$ts",
+                            occurredAtMs = ts,
+                            kind = TransactionKind.EXPENSE,
+                            amountCents = reviewExpAmt,
+                            category = "餐饮美食",
+                            accountName = "微信零钱",
+                            merchant = merchant,
+                            recordedAtMs = ts,
+                            reviewState = CsvCodecSupport.REVIEW_STATE_REVIEW,
+                        ),
+                    ),
+                    shanghai,
+                )
+                val guardCommit = dst.importer.commit(
+                    dst.importer.preview(guardCsv, "guard.csv"),
+                    dstBasics.ledgerId,
+                    skipDuplicates = true,
+                )
+                guardCommit.batch.importedCount shouldBe 2
+                dstDb.txRepo.getByUid("p06-guard-exp-$ts")!!.reviewState shouldBe TransactionReviewState.REVIEW
+                dstDb.txRepo.getByUid("p06-guard-ref-$ts")!!.reviewState shouldBe TransactionReviewState.REVIEW
+                dstDb.accountRepo.getById(dstWx.id)!!.balanceCents shouldBe 1_000_000L
+
+                // 6. JSON backup imported via ImportBillsUseCase also preserves REVIEW state without altering balance.
+                val jsonBytes = src.backup.exportJson(appVersion = "1.2.1").toByteArray(Charsets.UTF_8)
+                val jsonDb = FakeDomainDatabase()
+                val jsonFixture = jsonDb.useCases(clock)
+                val jsonBasics = jsonDb.seedBasicLedgerAndCategories()
+                val jsonWx = jsonDb.seedAccount("json_wx", "微信零钱", AccountType.ASSET, 1_000_000L)
+                val jsonCard = jsonDb.seedAccount("json_card", "信用花销", AccountType.LIABILITY, 200_000L)
+                val jsonCommit = jsonFixture.importer.commit(
+                    jsonFixture.importer.preview(jsonBytes, "backup.json"),
+                    jsonBasics.ledgerId,
+                    skipDuplicates = true,
+                )
+                jsonCommit.batch.importedCount shouldBe 7
+                jsonDb.txRepo.getByUid(expReview.uid)!!.reviewState shouldBe TransactionReviewState.REVIEW
+                jsonDb.txRepo.getByUid(refReviewOnPosted.uid)!!.reviewState shouldBe TransactionReviewState.REVIEW
+                jsonDb.txRepo.getByUid(transferReview.uid)!!.reviewState shouldBe TransactionReviewState.REVIEW
+                jsonDb.accountRepo.getById(jsonWx.id)!!.balanceCents shouldBe expectedWxBalance
+                jsonDb.accountRepo.getById(jsonCard.id)!!.balanceCents shouldBe expectedCardBalance
+            }
+
+            // 7. Legacy 21-col & 22-col QingJian CSV (without 关联原单UID / 复核状态) still imports cleanly as POSTED.
+            val legacyClock = TestClockPort(1_750_000_000_000L, shanghai)
+            val legacyDb = FakeDomainDatabase()
+            val legacyFixture = legacyDb.useCases(legacyClock)
+            val legacyBasics = legacyDb.seedBasicLedgerAndCategories()
+            val legacyWx = legacyDb.seedAccount("leg_wx", "微信零钱", AccountType.ASSET, 100_000L)
+            val legacy22Header = CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + "优惠金额"
+            val legacy22Bytes = buildString {
+                append(CsvCodecSupport.UTF8_BOM)
+                append(CsvCodecSupport.formatCsvRow(legacy22Header)).append("\r\n")
+                append(
+                    CsvCodecSupport.formatCsvRow(
+                        listOf(
+                            "2026-06-15 12:00:00", "日常账本", "支出", "餐饮美食", "35.00", "CNY",
+                            "微信零钱", "", "旧版22列商户", "", "p06-legacy-22-uid", "",
+                            "手动记账", "manual", "2026-06-15 12:00:00", "交易时间",
+                            "", "", "", "", "", "5.00",
+                        ),
+                    ),
+                ).append("\r\n")
+            }.toByteArray(Charsets.UTF_8)
+            val legacyPreview = legacyFixture.importer.preview(legacy22Bytes, "legacy-22.csv")
+            legacyPreview.errorCount shouldBe 0
+            val legacyCommit = legacyFixture.importer.commit(legacyPreview, legacyBasics.ledgerId)
+            legacyCommit.batch.importedCount shouldBe 1
+            val legacyTx = legacyDb.txRepo.getByUid("p06-legacy-22-uid")!!
+            legacyTx.reviewState shouldBe TransactionReviewState.POSTED
+            legacyTx.discountCents shouldBe 500L
+            legacyDb.accountRepo.getById(legacyWx.id)!!.balanceCents shouldBe (100_000L - 3_500L)
         }
 }

@@ -45,6 +45,8 @@ data class CsvExportRow(
     val ledgerName: String = "默认账本",
     val externalRefundId: String? = null,
     val discountCents: Long = 0L,
+    val refundOfUid: String? = null,
+    val reviewState: String = CsvCodecSupport.REVIEW_STATE_POSTED,
 )
 
 data class ImportedCsvRow(
@@ -67,6 +69,7 @@ data class ImportedCsvRow(
     val externalRefundId: String? = null,
     val discountCents: Long = 0L,
     val refundOfUid: String? = null,
+    val reviewState: String = CsvCodecSupport.REVIEW_STATE_POSTED,
 )
 
 data class CsvRowError(val rowNumber: Int, val message: String)
@@ -85,6 +88,8 @@ object CsvCodecSupport {
     const val UTF8_BOM: String = "\uFEFF"
     const val MAX_ROWS: Int = 50_000
     const val MAX_EPOCH_MS: Long = 4_102_444_800_000L
+    const val REVIEW_STATE_POSTED: String = "POSTED"
+    const val REVIEW_STATE_REVIEW: String = "REVIEW"
 
     private val formulaInjectionPattern = Regex("^[ \\t\\r\\n]*[=+\\-@']")
     private val plainDecimalAmount = Regex("[0-9]+(?:\\.[0-9]{1,2})?")
@@ -96,7 +101,7 @@ object CsvCodecSupport {
         "原付款金额", "已退款金额", "退款渠道", "退款模式", "退款单号",
     )
 
-    val QINGJIAN_HEADER: List<String> = QINGJIAN_REQUIRED_HEADER + "优惠金额"
+    val QINGJIAN_HEADER: List<String> = QINGJIAN_REQUIRED_HEADER + listOf("优惠金额", "关联原单UID", "复核状态")
 
     private val timestampParsers: List<DateTimeFormatter> = listOf(
         "uuuu-MM-dd HH:mm:ss",
@@ -207,6 +212,18 @@ object CsvCodecSupport {
         "转账" -> TransactionKind.TRANSFER
         "退款" -> TransactionKind.REFUND
         else -> throw IllegalArgumentException("交易类型不支持：$label")
+    }
+
+    fun reviewStateLabel(state: String): String = when (state) {
+        REVIEW_STATE_POSTED -> "已入账"
+        REVIEW_STATE_REVIEW -> "待核对"
+        else -> throw IllegalArgumentException("复核状态不支持：$state")
+    }
+
+    fun parseReviewStateLabel(label: String): String = when (label.trim().uppercase(Locale.ROOT)) {
+        "", "已入账", REVIEW_STATE_POSTED -> REVIEW_STATE_POSTED
+        "待核对", "待复核", REVIEW_STATE_REVIEW -> REVIEW_STATE_REVIEW
+        else -> throw IllegalArgumentException("复核状态不支持：$label")
     }
 
     /** Strict RFC 4180 CSV parser supporting CRLF/LF, quoted commas/newlines, and escaped `""`. */

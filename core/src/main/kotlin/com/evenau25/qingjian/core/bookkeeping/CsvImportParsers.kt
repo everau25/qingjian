@@ -34,7 +34,7 @@ import java.util.UUID
 object CsvImportParsers {
     const val MAX_BYTES: Int = 16 * 1024 * 1024
 
-    private val qingJianOptionalColumns = setOf("标签", "需要报销", "优惠金额")
+    private val qingJianOptionalColumns = setOf("标签", "需要报销", "优惠金额", "关联原单UID", "复核状态")
 
     private val qianjiV10Header = listOf(
         "时间", "分类", "二级分类", "类型", "金额", "账户1", "账户2",
@@ -160,6 +160,16 @@ object CsvImportParsers {
                 val timeExplicit = field("时间来源").also {
                     require(it in setOf("交易时间", "识别时间")) { "时间来源无效" }
                 } == "交易时间"
+                val rawRefundOfUid = f["关联原单UID"]?.trim().orEmpty()
+                require(rawRefundOfUid.length <= 160) { "关联原单UID 过长" }
+                val refundOfUid = rawRefundOfUid.ifBlank { null }
+                if (refundOfUid != null) {
+                    require(kind == TransactionKind.REFUND) { "仅退款类型可填写关联原单UID" }
+                    require(refundOfUid != uid) { "退款关联原单UID不能指向自身" }
+                }
+                val rawReviewState = f["复核状态"]?.trim().orEmpty()
+                require(rawReviewState.length <= 32) { "复核状态 过长" }
+                val reviewState = CsvCodecSupport.parseReviewStateLabel(rawReviewState)
                 parsed += ImportedCsvRow(
                     uid = uid,
                     occurredAtMs = occurredAt,
@@ -179,6 +189,8 @@ object CsvImportParsers {
                     ledgerName = field("账本", 80).ifBlank { "默认账本" },
                     externalRefundId = if (kind == TransactionKind.REFUND) rawRefundId else null,
                     discountCents = discountCents,
+                    refundOfUid = refundOfUid,
+                    reviewState = reviewState,
                 )
             } catch (e: IllegalArgumentException) {
                 errors += CsvRowError(index + 2, e.message ?: "字段无效")

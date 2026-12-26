@@ -209,8 +209,8 @@ class DiscountInvariantsPropertyTest {
 
             // Legacy 21-column CSV without "优惠金额" still parses cleanly with discountCents == 0L.
             CsvCodecSupport.QINGJIAN_REQUIRED_HEADER shouldHaveSize 21
-            CsvCodecSupport.QINGJIAN_HEADER shouldHaveSize 22
-            CsvCodecSupport.QINGJIAN_HEADER.last() shouldBe "优惠金额"
+            CsvCodecSupport.QINGJIAN_HEADER shouldHaveSize 24
+            CsvCodecSupport.QINGJIAN_HEADER.takeLast(3) shouldBe listOf("优惠金额", "关联原单UID", "复核状态")
 
             val legacy21Csv = buildString {
                 append(CsvCodecSupport.formatCsvRow(CsvCodecSupport.QINGJIAN_REQUIRED_HEADER)).append("\r\n")
@@ -233,8 +233,9 @@ class DiscountInvariantsPropertyTest {
             legacyParsed.rows.single().discountCents shouldBe 0L
 
             // Invalid discount rows in 22-col CSV (non-EXPENSE with discount, negative discount) counted in errors.
+            val legacy22Header = CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + "优惠金额"
             val invalid22Csv = buildString {
-                append(CsvCodecSupport.formatCsvRow(CsvCodecSupport.QINGJIAN_HEADER)).append("\r\n")
+                append(CsvCodecSupport.formatCsvRow(legacy22Header)).append("\r\n")
                 append(
                     CsvCodecSupport.formatCsvRow(
                         listOf(
