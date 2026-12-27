@@ -60,6 +60,29 @@ internal fun applySecureWindowFlag(
 }
 
 /**
+ * Resolves the strongest available platform authenticator bitmask:
+ * 1) `BIOMETRIC_STRONG | DEVICE_CREDENTIAL` (preferred),
+ * 2) `DEVICE_CREDENTIAL` alone (fallback when strong biometrics are unavailable but a system
+ *    screen-lock PIN/pattern/password is still configured),
+ * 3) `null` when neither biometric nor device credential is available.
+ */
+internal fun resolveAllowedBiometricAuthenticators(
+    canAuthenticate: (Int) -> Int,
+    strongOrCredentialMask: Int = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+        BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+    deviceCredentialMask: Int = BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+    successCode: Int = BiometricManager.BIOMETRIC_SUCCESS,
+): Int? {
+    if (runCatching { canAuthenticate(strongOrCredentialMask) == successCode }.getOrDefault(false)) {
+        return strongOrCredentialMask
+    }
+    if (runCatching { canAuthenticate(deviceCredentialMask) == successCode }.getOrDefault(false)) {
+        return deviceCredentialMask
+    }
+    return null
+}
+
+/**
  * Single [ComponentActivity] host (no `FragmentActivity` or `androidx.biometric`).
  * Drives edge-to-edge system bar luminance strictly from [resolveIsAppDark], routes deep-link
  * intents, and invokes platform `android.hardware.biometrics.BiometricPrompt` directly.
@@ -263,14 +286,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun canAuthenticateBiometric(): Boolean {
-        val manager = getSystemService(BiometricManager::class.java) ?: return false
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        return runCatching {
-            manager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
-        }.getOrDefault(false)
+    private fun resolvePlatformAuthenticators(): Int? {
+        val manager = getSystemService(BiometricManager::class.java) ?: return null
+        return resolveAllowedBiometricAuthenticators(manager::canAuthenticate)
     }
+
+    fun canAuthenticateBiometric(): Boolean = resolvePlatformAuthenticators() != null
 
     fun authenticateWithPlatformBiometric(
         title: String = "解锁青笺记",
@@ -278,14 +299,17 @@ class MainActivity : ComponentActivity() {
         onSuccess: () -> Unit,
         onFailure: (String?) -> Unit,
     ) {
-        if (isFinishing || isDestroyed || !canAuthenticateBiometric()) {
+        if (isFinishing || isDestroyed) {
             onFailure(null)
+            return
+        }
+        val authenticators = resolvePlatformAuthenticators()
+        if (authenticators == null) {
+            onFailure("当前设备未启用生物识别或系统锁屏凭证")
             return
         }
         activePromptSignal?.cancel()
         val signal = CancellationSignal().also { activePromptSignal = it }
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
         val prompt = BiometricPrompt.Builder(this)
             .setTitle(title)
             .setSubtitle(subtitle)

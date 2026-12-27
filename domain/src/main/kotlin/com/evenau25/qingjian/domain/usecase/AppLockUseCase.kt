@@ -12,6 +12,7 @@ import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.SystemClockPort
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 
 /** Outcome of a single PIN or biometric verification attempt. */
 sealed class PinVerifyResult {
@@ -150,7 +151,11 @@ class AppLockUseCase(
     @Volatile
     private var sessionUnlocked: Boolean = false
 
+    private val lockGeneration = AtomicLong(0L)
+
     private var monotonicLockoutUntilMs: Long = 0L
+
+    fun currentLockGeneration(): Long = lockGeneration.get()
 
     suspend fun currentState(): AppLockState = verifyMutex.withLock { readCurrentStateLocked() }
 
@@ -317,8 +322,56 @@ class AppLockUseCase(
         )
     }
 
+    /**
+     * Marks the active foreground session as unlocked immediately after the user enables app lock
+     * or saves a PIN from an already-unlocked session, preventing immediate relock on subsequent
+     * configuration changes (rotation / dark mode).
+     *
+     * Guarded by [expectedLockGeneration] and active lockout checks so a concurrent [lockSession]
+     * (e.g. non-config exit during async PBKDF2 persistence) can never be overwritten.
+     */
+    suspend fun markSessionUnlockedOnEnable(
+        expectedLockGeneration: Long = lockGeneration.get(),
+    ): AppLockState = verifyMutex.withLock {
+        val remainingLockout = resolveAndSyncRemainingLockout(
+            storedWallUntil = repo.getLockoutUntilMs(),
+            storedElapsedUntil = repo.getLockoutUntilElapsedMs(),
+            nowWall = clock.nowMillis(),
+            nowElapsed = clock.elapsedRealtimeMs(),
+        )
+        if (remainingLockout == 0L && lockGeneration.get() == expectedLockGeneration) {
+            monotonicLockoutUntilMs = 0L
+            sessionUnlocked = true
+            if (lockGeneration.get() != expectedLockGeneration) {
+                sessionUnlocked = false
+            }
+        }
+        readCurrentStateLocked()
+    }
+
+    /**
+     * Safe legacy-deadlock recovery: disables app lock ONLY when lock is enabled, NO backup PIN
+     * exists (`!repo.hasPin()`), AND the host confirms NO biometric or device-credential lock is
+     * available (`!canUseBiometric`). Always fails closed when a PIN or biometric/screen lock exists.
+     */
+    suspend fun recoverFromNoCredentialDeadlock(canUseBiometric: Boolean): Boolean = verifyMutex.withLock {
+        if (canUseBiometric) return@withLock false
+        if (!repo.isLockEnabled()) {
+            monotonicLockoutUntilMs = 0L
+            sessionUnlocked = true
+            return@withLock false
+        }
+        if (repo.hasPin()) return@withLock false
+        repo.setLockEnabled(false)
+        repo.resetFailures()
+        monotonicLockoutUntilMs = 0L
+        sessionUnlocked = true
+        true
+    }
+
     fun lockSession() {
         sessionUnlocked = false
+        lockGeneration.incrementAndGet()
     }
 
     private fun resolveAndSyncRemainingLockout(

@@ -179,6 +179,8 @@ interface DiagnosticRepositoryPort {
 
 interface AppLockRepositoryPort {
     suspend fun isLockEnabled(): Boolean
+    suspend fun hasPin(): Boolean = true
+    suspend fun setLockEnabled(enabled: Boolean) {}
     suspend fun getFailedAttempts(): Int
     suspend fun getLockoutUntilMs(): Long
     suspend fun getLockoutUntilElapsedMs(): Long = 0L

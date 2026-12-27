@@ -16,6 +16,7 @@ import com.evenau25.qingjian.domain.usecase.RootHealthSnapshot
 import com.evenau25.qingjian.domain.usecase.RootHealthStateMachine
 import com.evenau25.qingjian.domain.usecase.RootHealthStatus
 import com.evenau25.qingjian.pbt.runBugProperty
+import io.kotest.common.ExperimentalKotest
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.longs.shouldBeLessThanOrEqual
@@ -24,6 +25,7 @@ import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.kotest.property.Arb
+import io.kotest.property.Exhaustive
 import io.kotest.property.arbitrary.bind
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.choice
@@ -34,6 +36,7 @@ import io.kotest.property.arbitrary.long
 import io.kotest.property.arbitrary.map
 import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
+import io.kotest.property.exhaustive.boolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -328,6 +331,84 @@ class AppLockAndRootHealthPropertyTest {
             unlocked.state.failedAttempts shouldBe 0
         }
     }
+
+    @Test
+    fun `P0-2 markSessionUnlockedOnEnable keeps foreground session unlocked after enable while honoring concurrent lockSession and lockout`() =
+        runBugProperty(
+            bugId = "P0-2",
+            testName = "app_lock_mark_session_unlocked_on_enable_and_race_guard",
+            iterations = 1,
+        ) { _ ->
+            val clock = TestClockPort(initialEpochMs = 1_760_000_000_000L, initialElapsedMs = 20_000L)
+            val repo = FakeAppLockRepository(enabled = false, correctPin = "1234", pinPresent = true)
+            val useCase = AppLockUseCase(repo = repo, clock = clock)
+
+            // Cold start with lock OFF -> unlocked.
+            useCase.currentState().isLocked.shouldBeFalse()
+
+            // Enabling lock + marking session unlocked on the same lock generation stays unlocked (survives rotation).
+            val genBeforeEnable = useCase.currentLockGeneration()
+            repo.setLockEnabled(true)
+            val stateAfterEnable = useCase.markSessionUnlockedOnEnable(genBeforeEnable)
+            stateAfterEnable.isEnabled.shouldBeTrue()
+            stateAfterEnable.isLocked.shouldBeFalse()
+            useCase.currentState().isLocked.shouldBeFalse()
+
+            // A genuine lockSession() (exit / screen-off / >=30s background) still relocks immediately.
+            useCase.lockSession()
+            useCase.currentState().isLocked.shouldBeTrue()
+
+            // Stale generation from before lockSession() must NEVER overwrite a concurrent relock.
+            val staleResult = useCase.markSessionUnlockedOnEnable(genBeforeEnable)
+            staleResult.isLocked.shouldBeTrue()
+            useCase.currentState().isLocked.shouldBeTrue()
+
+            // Active 30s lockout must also block markSessionUnlockedOnEnable even with a fresh generation.
+            repeat(5) { useCase.verifyPin("0000") }
+            val lockedOutGen = useCase.currentLockGeneration()
+            val duringLockout = useCase.markSessionUnlockedOnEnable(lockedOutGen)
+            duringLockout.isLocked.shouldBeTrue()
+            duringLockout.isLockedOut.shouldBeTrue()
+        }
+
+    @OptIn(ExperimentalKotest::class)
+    @Test
+    fun `P0-2 recoverFromNoCredentialDeadlock only disables legacy PIN-less lock without biometrics and never bypasses valid credentials`() =
+        runBugProperty(
+            bugId = "P0-2",
+            testName = "app_lock_no_credential_deadlock_recovery_fail_closed",
+        ) { config ->
+            checkAll(
+                config.copy(iterations = 8),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+            ) { lockEnabled, hasPin, canUseBiometric ->
+                val clock = TestClockPort(initialEpochMs = 1_760_000_000_000L, initialElapsedMs = 30_000L)
+                val repo = FakeAppLockRepository(
+                    enabled = lockEnabled,
+                    correctPin = "2468",
+                    pinPresent = hasPin,
+                )
+                val useCase = AppLockUseCase(repo = repo, clock = clock)
+                val beforeLocked = useCase.currentState().isLocked
+                beforeLocked shouldBe lockEnabled
+
+                val recovered = useCase.recoverFromNoCredentialDeadlock(canUseBiometric = canUseBiometric)
+                val expectedRecover = lockEnabled && !hasPin && !canUseBiometric
+
+                recovered shouldBe expectedRecover
+                if (expectedRecover) {
+                    repo.enabled.shouldBeFalse()
+                    useCase.currentState().isEnabled.shouldBeFalse()
+                    useCase.currentState().isLocked.shouldBeFalse()
+                } else {
+                    // Fail-closed: NEVER disables lock or unlocks when PIN exists or biometric/screen-lock exists.
+                    repo.enabled shouldBe lockEnabled
+                    useCase.currentState().isLocked shouldBe beforeLocked
+                }
+            }
+        }
 
     private sealed class HealthStep {
         data class Fail(val kind: Int, val dtMs: Long) : HealthStep()

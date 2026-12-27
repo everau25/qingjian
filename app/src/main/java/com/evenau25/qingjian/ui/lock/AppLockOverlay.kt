@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -48,6 +49,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.domain.model.AppLockState
 import com.evenau25.qingjian.ui.theme.JadeRadii
@@ -63,6 +65,23 @@ internal fun isPinKeypadEnabled(lockedOut: Boolean, isVerifying: Boolean): Boole
 internal fun shouldResetPinDots(errorSeq: Long, lastHandledSeq: Long, isLockedOut: Boolean): Boolean =
     (errorSeq > 0L && errorSeq != lastHandledSeq) || isLockedOut
 
+internal enum class AppLockOverlayMode {
+    PIN_AND_BIOMETRIC,
+    PIN_ONLY,
+    BIOMETRIC_ONLY,
+    NO_CREDENTIAL_RECOVERY,
+}
+
+internal fun resolveAppLockOverlayMode(
+    hasPin: Boolean,
+    canUseBiometric: Boolean,
+): AppLockOverlayMode = when {
+    hasPin && canUseBiometric -> AppLockOverlayMode.PIN_AND_BIOMETRIC
+    hasPin -> AppLockOverlayMode.PIN_ONLY
+    canUseBiometric -> AppLockOverlayMode.BIOMETRIC_ONLY
+    else -> AppLockOverlayMode.NO_CREDENTIAL_RECOVERY
+}
+
 /**
  * Full-screen cold-start/background lock gate supporting platform `android.hardware.biometrics.BiometricPrompt`
  * and an offline 4-digit PBKDF2-verified PIN keypad with 5-attempt / 30s monotonic lockout countdown.
@@ -77,6 +96,7 @@ fun AppLockOverlay(
     onSubmitPin: (String) -> Unit,
     onRefreshLockState: () -> Unit,
     onExitApp: () -> Unit,
+    onRecoverNoCredential: () -> Unit = {},
     errorSeq: Long = 0L,
     isVerifying: Boolean = false,
 ) {
@@ -126,6 +146,7 @@ fun AppLockOverlay(
 
     val lockedOut = remainSec > 0L
     val keypadEnabled = isPinKeypadEnabled(lockedOut = lockedOut, isVerifying = isVerifying)
+    val overlayMode = resolveAppLockOverlayMode(hasPin = hasPin, canUseBiometric = canUseBiometric)
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -180,13 +201,16 @@ fun AppLockOverlay(
                     lockedOut -> "输错次数过多，请 ${remainSec}s 后重试"
                     isVerifying -> "正在验证 PIN 码…"
                     !errorText.isNullOrBlank() -> errorText
-                    hasPin && canUseBiometric -> "请验证生物识别或输入 4 位 PIN"
-                    canUseBiometric -> "请验证指纹、面容或设备锁屏"
+                    overlayMode == AppLockOverlayMode.PIN_AND_BIOMETRIC -> "请验证生物识别或输入 4 位 PIN"
+                    overlayMode == AppLockOverlayMode.BIOMETRIC_ONLY -> "请验证指纹、面容或设备锁屏"
+                    overlayMode == AppLockOverlayMode.NO_CREDENTIAL_RECOVERY ->
+                        "未设置备用 PIN，且当前系统无可用生物识别或锁屏凭证"
                     else -> "请输入 4 位 PIN 码解锁"
                 }
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
                     color = if (lockedOut || !errorText.isNullOrBlank()) {
                         jade.statusError
                     } else {
@@ -215,49 +239,82 @@ fun AppLockOverlay(
                 }
             }
 
-            if (hasPin) {
-                PinKeypad(
-                    enabled = keypadEnabled,
-                    showBiometric = canUseBiometric,
-                    onDigit = { digit ->
-                        if (keypadEnabled && pin.length < PIN_LENGTH) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            val next = pin + digit
-                            pin = next
-                            if (next.length == PIN_LENGTH) {
-                                onSubmitPin(next)
+            when (overlayMode) {
+                AppLockOverlayMode.PIN_AND_BIOMETRIC,
+                AppLockOverlayMode.PIN_ONLY,
+                -> {
+                    PinKeypad(
+                        enabled = keypadEnabled,
+                        showBiometric = canUseBiometric,
+                        onDigit = { digit ->
+                            if (keypadEnabled && pin.length < PIN_LENGTH) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val next = pin + digit
+                                pin = next
+                                if (next.length == PIN_LENGTH) {
+                                    onSubmitPin(next)
+                                }
+                            }
+                        },
+                        onBackspace = {
+                            if (keypadEnabled && pin.isNotEmpty()) pin = pin.dropLast(1)
+                        },
+                        onBiometric = { if (keypadEnabled) onRequestBiometric() },
+                    )
+                }
+
+                AppLockOverlayMode.BIOMETRIC_ONLY -> {
+                    Column(
+                        modifier = Modifier.padding(bottom = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(JadeSpacing.md),
+                    ) {
+                        Surface(
+                            onClick = { if (keypadEnabled) onRequestBiometric() },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            shadowElevation = if (jade.isDark) 0.dp else 4.dp,
+                            modifier = Modifier.size(72.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Fingerprint,
+                                    contentDescription = "生物识别解锁",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(36.dp),
+                                )
                             }
                         }
-                    },
-                    onBackspace = {
-                        if (keypadEnabled && pin.isNotEmpty()) pin = pin.dropLast(1)
-                    },
-                    onBiometric = { if (keypadEnabled) onRequestBiometric() },
-                )
-            } else {
-                Column(
-                    modifier = Modifier.padding(bottom = 48.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(JadeSpacing.md),
-                ) {
-                    Surface(
-                        onClick = { if (keypadEnabled) onRequestBiometric() },
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        shadowElevation = if (jade.isDark) 0.dp else 4.dp,
-                        modifier = Modifier.size(72.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Fingerprint,
-                                contentDescription = "生物识别解锁",
-                                tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(36.dp),
-                            )
+                        TextButton(onClick = onExitApp) {
+                            Text("退出应用")
                         }
                     }
-                    TextButton(onClick = onExitApp) {
-                        Text("退出应用")
+                }
+
+                AppLockOverlayMode.NO_CREDENTIAL_RECOVERY -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 36.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(JadeSpacing.md),
+                    ) {
+                        Text(
+                            text = "为避免永久无法访问本地账本，可安全关闭应用锁并进入，随后请在「外观与安全」重新设置 4 位 PIN。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onRecoverNoCredential,
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("安全关闭应用锁并进入")
+                        }
+                        TextButton(onClick = onExitApp) {
+                            Text("退出应用")
+                        }
                     }
                 }
             }

@@ -10,14 +10,17 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.evenau25.qingjian.domain.port.AppLockRepositoryPort
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -35,19 +38,26 @@ class DataStoreAppLockRepository(
 ) : AppLockRepositoryPort {
     private val secureRandom = SecureRandom()
 
+    private suspend fun readPreferences(): Preferences =
+        dataStore.data
+            .catch { error ->
+                if (error is IOException) emit(emptyPreferences()) else throw error
+            }
+            .first()
+
     override suspend fun isLockEnabled(): Boolean {
-        val prefs = dataStore.data.first()
+        val prefs = readPreferences()
         return prefs[KEY_LOCK_ENABLED] == true
     }
 
     override suspend fun getFailedAttempts(): Int =
-        (dataStore.data.first()[KEY_FAILED_ATTEMPTS] ?: 0).coerceAtLeast(0)
+        (readPreferences()[KEY_FAILED_ATTEMPTS] ?: 0).coerceAtLeast(0)
 
     override suspend fun getLockoutUntilMs(): Long =
-        (dataStore.data.first()[KEY_LOCKOUT_UNTIL_MS] ?: 0L).coerceAtLeast(0L)
+        (readPreferences()[KEY_LOCKOUT_UNTIL_MS] ?: 0L).coerceAtLeast(0L)
 
     override suspend fun getLockoutUntilElapsedMs(): Long =
-        (dataStore.data.first()[KEY_LOCKOUT_UNTIL_ELAPSED_MS] ?: 0L).coerceAtLeast(0L)
+        (readPreferences()[KEY_LOCKOUT_UNTIL_ELAPSED_MS] ?: 0L).coerceAtLeast(0L)
 
     override suspend fun saveFailureState(failedAttempts: Int, lockoutUntilMs: Long) {
         saveFailureState(failedAttempts, lockoutUntilMs, 0L)
@@ -75,7 +85,7 @@ class DataStoreAppLockRepository(
 
     override suspend fun verifyPin(pin: String): Boolean {
         if (pin.isEmpty()) return false
-        val prefs = dataStore.data.first()
+        val prefs = readPreferences()
         val encodedSalt = prefs[KEY_PIN_SALT] ?: return false
         val encodedHash = prefs[KEY_PIN_HASH] ?: return false
         val salt = runCatching { Base64.getDecoder().decode(encodedSalt) }.getOrNull() ?: return false
@@ -85,8 +95,8 @@ class DataStoreAppLockRepository(
         return MessageDigest.isEqual(expected, actual)
     }
 
-    suspend fun hasPin(): Boolean {
-        val prefs = dataStore.data.first()
+    override suspend fun hasPin(): Boolean {
+        val prefs = readPreferences()
         return !prefs[KEY_PIN_HASH].isNullOrEmpty() && !prefs[KEY_PIN_SALT].isNullOrEmpty()
     }
 
@@ -105,7 +115,7 @@ class DataStoreAppLockRepository(
         }
     }
 
-    suspend fun setLockEnabled(enabled: Boolean) {
+    override suspend fun setLockEnabled(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[KEY_LOCK_ENABLED] = enabled
             if (!enabled) {

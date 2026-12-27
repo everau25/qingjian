@@ -907,11 +907,16 @@ class FakeAppLockRepository(
     var correctPin: String = "123456",
     var failedAttempts: Int = 0,
     var lockoutUntilMs: Long = 0L,
+    var pinPresent: Boolean = true,
 ) : AppLockRepositoryPort {
     var verifyPinCallCount: Int = 0
         private set
 
     override suspend fun isLockEnabled(): Boolean = enabled
+    override suspend fun hasPin(): Boolean = pinPresent
+    override suspend fun setLockEnabled(enabled: Boolean) {
+        this.enabled = enabled
+    }
     override suspend fun getFailedAttempts(): Int = failedAttempts
     override suspend fun getLockoutUntilMs(): Long = lockoutUntilMs
     override suspend fun saveFailureState(failedAttempts: Int, lockoutUntilMs: Long) {

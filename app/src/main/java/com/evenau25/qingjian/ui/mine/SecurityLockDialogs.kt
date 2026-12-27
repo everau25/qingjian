@@ -118,11 +118,15 @@ internal fun planSecuritySensitiveAction(
     SecurityReauthMode.PIN_OR_BIOMETRIC -> SecurityReauthActionPlan.PROMPT_PIN_OR_BIOMETRIC
 }
 
+/** Clearing backup PIN while app lock is active always disables lock to prevent PIN-less deadlocks. */
+@Suppress("UNUSED_PARAMETER")
 internal fun shouldDisableLockOnClearPin(lockEnabled: Boolean, liveCanUseBiometric: Boolean): Boolean =
-    lockEnabled && !liveCanUseBiometric
+    lockEnabled
 
+/** Enabling app lock always requires a backup 4-digit PIN even when biometrics are enrolled. */
+@Suppress("UNUSED_PARAMETER")
 internal fun canEnableLockDirectly(hasPin: Boolean, liveCanUseBiometric: Boolean): Boolean =
-    hasPin || liveCanUseBiometric
+    hasPin
 
 internal fun persistSecurityChangeInScope(
     scope: CoroutineScope,

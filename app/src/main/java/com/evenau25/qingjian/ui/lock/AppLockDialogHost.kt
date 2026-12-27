@@ -145,6 +145,7 @@ internal fun AppLockGateDialog(
     onSubmitPin: (String) -> Unit,
     onRefreshLockState: () -> Unit,
     onExitApp: () -> Unit,
+    onRecoverNoCredential: () -> Unit = {},
 ) {
     if (!shouldShowLockDialog(lockGate)) return
     AppLockDialogHost(
@@ -172,6 +173,7 @@ internal fun AppLockGateDialog(
                         onSubmitPin = onSubmitPin,
                         onRefreshLockState = onRefreshLockState,
                         onExitApp = onExitApp,
+                        onRecoverNoCredential = onRecoverNoCredential,
                     )
                 } else {
                     Box(

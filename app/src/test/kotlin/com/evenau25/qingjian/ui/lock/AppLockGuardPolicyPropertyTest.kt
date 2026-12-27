@@ -6,9 +6,11 @@
  */
 package com.evenau25.qingjian.ui.lock
 
+import android.hardware.biometrics.BiometricManager
 import com.evenau25.qingjian.BackgroundRelockTracker
 import com.evenau25.qingjian.MainActivity
 import com.evenau25.qingjian.QingJianApp
+import com.evenau25.qingjian.resolveAllowedBiometricAuthenticators
 import com.evenau25.qingjian.domain.model.AppLockState
 import com.evenau25.qingjian.domain.port.AppLockRepositoryPort
 import com.evenau25.qingjian.domain.port.ClockPort
@@ -198,9 +200,10 @@ class AppLockGuardPolicyPropertyTest {
                 }
             }
 
-            // Clearing backup PIN after biometrics were removed MUST disable active lock to avoid permanent lockout.
-            shouldDisableLockOnClearPin(lockEnabled, liveBio) shouldBe (lockEnabled && !liveBio)
-            canEnableLockDirectly(hasPin, liveBio) shouldBe (hasPin || liveBio)
+            // Clearing backup PIN while lock is enabled MUST disable active lock to avoid PIN-less lockout.
+            shouldDisableLockOnClearPin(lockEnabled, liveBio) shouldBe lockEnabled
+            // Enabling app lock ALWAYS requires a backup PIN even when biometrics are available.
+            canEnableLockDirectly(hasPin, liveBio) shouldBe hasPin
         }
     }
 
@@ -956,6 +959,151 @@ class AppLockGuardPolicyPropertyTest {
             mainActivity shouldContain "BiometricPrompt.Builder(this)"
         }
 
+    @OptIn(ExperimentalKotest::class)
+    @Test
+    fun `P0-2 enabling lock requires backup PIN, clearing PIN disables active lock, and no-credential deadlock has safe recovery`() =
+        runBugProperty(
+            bugId = "P0-2",
+            testName = "app_lock_backup_pin_mandatory_and_deadlock_recovery",
+        ) { config ->
+            // New activations must always require a backup PIN even when biometrics are enrolled.
+            canEnableLockDirectly(hasPin = false, liveCanUseBiometric = true).shouldBeFalse()
+            canEnableLockDirectly(hasPin = false, liveCanUseBiometric = false).shouldBeFalse()
+            canEnableLockDirectly(hasPin = true, liveCanUseBiometric = true).shouldBeTrue()
+            canEnableLockDirectly(hasPin = true, liveCanUseBiometric = false).shouldBeTrue()
+
+            // Clearing backup PIN while lock is enabled must disable lock regardless of biometric state.
+            shouldDisableLockOnClearPin(lockEnabled = true, liveCanUseBiometric = true).shouldBeTrue()
+            shouldDisableLockOnClearPin(lockEnabled = true, liveCanUseBiometric = false).shouldBeTrue()
+            shouldDisableLockOnClearPin(lockEnabled = false, liveCanUseBiometric = true).shouldBeFalse()
+            shouldDisableLockOnClearPin(lockEnabled = false, liveCanUseBiometric = false).shouldBeFalse()
+
+            // Exhaustive overlay mode resolution guarantees zero dead fingerprint / misleading PIN screen.
+            checkAll(
+                config.copy(iterations = 4),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+            ) { hasPin, canUseBio ->
+                val expectedMode = when {
+                    hasPin && canUseBio -> AppLockOverlayMode.PIN_AND_BIOMETRIC
+                    hasPin -> AppLockOverlayMode.PIN_ONLY
+                    canUseBio -> AppLockOverlayMode.BIOMETRIC_ONLY
+                    else -> AppLockOverlayMode.NO_CREDENTIAL_RECOVERY
+                }
+                resolveAppLockOverlayMode(hasPin = hasPin, canUseBiometric = canUseBio) shouldBe expectedMode
+            }
+
+            // Platform authenticator resolution prefers BIOMETRIC_STRONG|DEVICE_CREDENTIAL,
+            // falls back to DEVICE_CREDENTIAL alone when strong biometric fails, and returns null only when both fail.
+            val strongOrCred = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            val credOnly = BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            val ok = BiometricManager.BIOMETRIC_SUCCESS
+            val errNone = BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+
+            resolveAllowedBiometricAuthenticators(
+                canAuthenticate = { mask -> if (mask == strongOrCred) ok else errNone },
+            ) shouldBe strongOrCred
+            resolveAllowedBiometricAuthenticators(
+                canAuthenticate = { mask -> if (mask == credOnly) ok else errNone },
+            ) shouldBe credOnly
+            resolveAllowedBiometricAuthenticators(
+                canAuthenticate = { mask ->
+                    if (mask == strongOrCred) throw SecurityException("sensor unavailable") else ok
+                },
+            ) shouldBe credOnly
+            resolveAllowedBiometricAuthenticators(
+                canAuthenticate = { errNone },
+            ) shouldBe null
+
+            // End-to-end enable-lock -> config-change stays unlocked, while screen-off / 30s bg / finish still relock.
+            val clock = MutableRelockClock(initialElapsedMs = 40_000L)
+            val repo = InMemoryAppLockRepo(correctPin = "1234", initialEnabled = false)
+            val useCase = AppLockUseCase(repo = repo, clock = clock)
+            val tracker = BackgroundRelockTracker()
+
+            tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 1L).shouldBeFalse()
+            useCase.currentState().isLocked.shouldBeFalse()
+
+            val lockGen = useCase.currentLockGeneration()
+            repo.setLockEnabled(true)
+            useCase.markSessionUnlockedOnEnable(lockGen).isLocked.shouldBeFalse()
+
+            // Rotation / dark-mode config change immediately after enabling lock MUST NOT trigger lock overlay.
+            tracker.onActivityStop(
+                elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                isChangingConfigurations = true,
+                isBiometricPromptActive = false,
+                isScreenInteractive = true,
+                isFinishing = false,
+                lockUseCase = useCase,
+                instanceId = 1L,
+            ).shouldBeFalse()
+            tracker.onActivityDestroy(
+                isFinishing = false,
+                isChangingConfigurations = true,
+                lockUseCase = useCase,
+                instanceId = 1L,
+            ).shouldBeFalse()
+            tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 2L).shouldBeFalse()
+            useCase.currentState().isLocked.shouldBeFalse()
+
+            // Normal >=30s background still relocks.
+            tracker.onActivityStop(
+                elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                isChangingConfigurations = false,
+                isBiometricPromptActive = false,
+                isScreenInteractive = true,
+                isFinishing = false,
+                lockUseCase = useCase,
+                instanceId = 2L,
+            ).shouldBeFalse()
+            clock.advanceMs(BackgroundRelockTracker.DEFAULT_GRACE_PERIOD_MS)
+            tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 2L).shouldBeTrue()
+            useCase.currentState().isLocked.shouldBeTrue()
+
+            // Unlock again, then screen-off still relocks immediately.
+            (useCase.verifyPin("1234") is PinVerifyResult.Unlocked).shouldBeTrue()
+            tracker.onActivityStop(
+                elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                isChangingConfigurations = false,
+                isBiometricPromptActive = false,
+                isScreenInteractive = false,
+                isFinishing = false,
+                lockUseCase = useCase,
+                instanceId = 2L,
+            ).shouldBeFalse()
+            tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 2L).shouldBeTrue()
+            useCase.currentState().isLocked.shouldBeTrue()
+
+            val repoRoot = locateRepoRoot()
+            val securityPrefs = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/mine/SecurityPrefsScreen.kt",
+            ).readText(Charsets.UTF_8)
+            securityPrefs shouldContain "markSessionUnlockedOnEnable"
+
+            val lockOverlay = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/lock/AppLockOverlay.kt",
+            ).readText(Charsets.UTF_8)
+            lockOverlay shouldContain "resolveAppLockOverlayMode"
+            lockOverlay shouldContain "onRecoverNoCredential"
+
+            val appRoot = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/nav/AppRoot.kt",
+            ).readText(Charsets.UTF_8)
+            appRoot shouldContain "recoverFromNoCredentialDeadlock"
+            appRoot shouldContain "Lifecycle.Event.ON_RESUME"
+
+            val mainActivity = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/MainActivity.kt",
+            ).readText(Charsets.UTF_8)
+            mainActivity shouldContain "resolveAllowedBiometricAuthenticators"
+        }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {
@@ -997,12 +1145,17 @@ class AppLockGuardPolicyPropertyTest {
 
     private class InMemoryAppLockRepo(
         private val correctPin: String,
+        initialEnabled: Boolean = true,
     ) : AppLockRepositoryPort {
+        private var enabled: Boolean = initialEnabled
         private var failedAttempts: Int = 0
         private var lockoutUntilWallMs: Long = 0L
         private var lockoutUntilElapsedMs: Long = 0L
 
-        override suspend fun isLockEnabled(): Boolean = true
+        override suspend fun isLockEnabled(): Boolean = enabled
+        override suspend fun setLockEnabled(enabled: Boolean) {
+            this.enabled = enabled
+        }
         override suspend fun getFailedAttempts(): Int = failedAttempts
         override suspend fun getLockoutUntilMs(): Long = lockoutUntilWallMs
         override suspend fun getLockoutUntilElapsedMs(): Long = lockoutUntilElapsedMs

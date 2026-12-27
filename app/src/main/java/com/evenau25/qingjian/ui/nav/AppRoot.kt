@@ -23,9 +23,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -38,6 +40,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
@@ -133,15 +138,28 @@ fun AppRoot(
 
     val lockUseCase = app.dataLayer?.appLockUseCase
     val lockRepo = app.dataLayer?.appLockRepository
+    val lifecycleOwner = LocalLifecycleOwner.current
     var lockState by remember { mutableStateOf<AppLockState?>(null) }
     var lockHasPin by remember { mutableStateOf(false) }
+    var lockBioReady by remember { mutableStateOf(canUseBiometric()) }
     var lockError by remember { mutableStateOf<String?>(null) }
     var lockErrorSeq by remember { mutableLongStateOf(0L) }
     var verifyingPin by remember { mutableStateOf(false) }
     var appliedLockRefreshSeq by remember { mutableLongStateOf(lockRefreshSeq) }
     var contentRevealed by remember { mutableStateOf(false) }
 
+    DisposableEffect(lifecycleOwner, canUseBiometric) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                lockBioReady = canUseBiometric()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(lockUseCase, lockRefreshSeq) {
+        lockBioReady = canUseBiometric()
         if (lockUseCase != null && lockRepo != null) {
             val (st, pin) = withContext(Dispatchers.IO) { lockUseCase.currentState() to lockRepo.hasPin() }
             lockState = st
@@ -353,7 +371,7 @@ fun AppRoot(
                 lockState = lockState,
                 hasLockUseCase = lockUseCase != null,
                 hasPin = lockHasPin,
-                canUseBiometric = canUseBiometric(),
+                canUseBiometric = lockBioReady,
                 errorText = lockError,
                 errorSeq = lockErrorSeq,
                 isVerifying = verifyingPin,
@@ -390,6 +408,31 @@ fun AppRoot(
                     scope.launch { lockState = withContext(Dispatchers.IO) { uc.currentState() }; lockError = null }
                 },
                 onExitApp = onExitApp,
+                onRecoverNoCredential = {
+                    val uc = lockUseCase ?: return@AppLockGateDialog
+                    val liveBio = canUseBiometric()
+                    lockBioReady = liveBio
+                    scope.launch {
+                        val recovered = withContext(Dispatchers.IO) {
+                            uc.recoverFromNoCredentialDeadlock(canUseBiometric = liveBio)
+                        }
+                        val (st, pin) = withContext(Dispatchers.IO) {
+                            uc.currentState() to (lockRepo?.hasPin() ?: false)
+                        }
+                        lockState = st
+                        lockHasPin = pin
+                        if (recovered) {
+                            lockError = null
+                            snackbar.showSnackbar(
+                                message = "未检测到可用生物识别或锁屏，已安全关闭应用锁，请前往「外观与安全」重设 4 位 PIN",
+                                duration = SnackbarDuration.Long,
+                            )
+                        } else {
+                            lockError = "检测到可用解锁凭证，请使用原凭证解锁"
+                            lockErrorSeq += 1L
+                        }
+                    }
+                },
             )
         }
     }

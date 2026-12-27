@@ -65,6 +65,7 @@ import com.evenau25.qingjian.ui.theme.LocalJadeColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 private data class PendingSecurityReauth(
     val action: SecuritySensitiveAction,
@@ -144,19 +145,22 @@ fun SecurityPrefsScreen(
             }
             SecuritySensitiveAction.CLEAR_PIN -> {
                 val liveBio = refreshBioReady()
-                val disableLock = shouldDisableLockOnClearPin(prefs.biometricLockEnabled, liveBio)
+                val disabledLock = AtomicBoolean(false)
                 val job = persistSecurityChangeInScope(app.applicationScope) {
+                    val liveLockEnabled = lockRepo?.isLockEnabled() ?: prefs.biometricLockEnabled
+                    val disableLock = shouldDisableLockOnClearPin(liveLockEnabled, liveBio)
                     lockRepo?.clearPin()
                     if (disableLock) {
                         lockRepo?.setLockEnabled(false)
                         lockUseCase?.unlockWithBiometric()
+                        disabledLock.set(true)
                     }
                 }
                 scope.launch {
                     job.join()
                     hasPin = false
                     snackbar.showSnackbar(
-                        if (disableLock) "已清除 PIN 码，未检测到生物识别已同步关闭应用锁" else "已清除 PIN 码",
+                        if (disabledLock.get()) "已清除 PIN 码，应用锁已同步关闭" else "已清除 PIN 码",
                     )
                 }
             }
@@ -298,7 +302,7 @@ fun SecurityPrefsScreen(
                                     Text(
                                         text = when {
                                             bioReady && hasPin -> "支持系统指纹/面容及 4 位 PIN 兜底"
-                                            bioReady -> "已就绪系统生物识别/锁屏验证"
+                                            bioReady -> "已就绪生物识别，开启前须先设置 4 位备用 PIN"
                                             hasPin -> "当前使用 4 位 PIN 码（PBKDF2 本地加盐校验）"
                                             else -> "未检测到生物识别，开启前请先设置 4 位 PIN"
                                         },
@@ -323,8 +327,12 @@ fun SecurityPrefsScreen(
                                                     enableLockAfterPin = true
                                                     showPinDialog = true
                                                 } else {
+                                                    val lockGen = lockUseCase?.currentLockGeneration()
                                                     val job = persistSecurityChangeInScope(app.applicationScope) {
                                                         lockRepo?.setLockEnabled(true)
+                                                        if (lockGen != null) {
+                                                            lockUseCase.markSessionUnlockedOnEnable(lockGen)
+                                                        }
                                                     }
                                                     job.join()
                                                     snackbar.showSnackbar("已开启应用锁")
@@ -442,14 +450,21 @@ fun SecurityPrefsScreen(
                 val shouldEnableAfterPin = enableLockAfterPin
                 enableLockAfterPin = false
                 showPinDialog = false
+                val lockGen = lockUseCase?.currentLockGeneration()
                 val writeJob = persistSecurityChangeInScope(app.applicationScope) {
                     val liveLockEnabled = lockRepo?.isLockEnabled() ?: prefs.biometricLockEnabled
-                    lockRepo?.setPin(newPin, enableLock = shouldEnableAfterPin || liveLockEnabled)
+                    val enableLock = shouldEnableAfterPin || liveLockEnabled
+                    lockRepo?.setPin(newPin, enableLock = enableLock)
+                    if (enableLock && lockGen != null) {
+                        lockUseCase.markSessionUnlockedOnEnable(lockGen)
+                    }
                 }
                 scope.launch {
                     writeJob.join()
                     hasPin = true
-                    snackbar.showSnackbar("PIN 码已安全保存")
+                    snackbar.showSnackbar(
+                        if (shouldEnableAfterPin) "PIN 码已保存并开启应用锁" else "PIN 码已安全保存",
+                    )
                 }
             },
             onDismiss = {
