@@ -48,6 +48,7 @@ import io.kotest.property.arbitrary.choice
 import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.of
 import io.kotest.property.arbitrary.string
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -1063,6 +1064,86 @@ class ImportAndBackupPropertyTest {
 
                 val snap2 = dst.backup.exportSnapshot(appVersion = "1.2.0")
                 snap2.budgets.map { it.copy(id = "norm") } shouldBe snap1.budgets.map { it.copy(id = "norm") }
+            }
+        }
+
+    @Test
+    fun `P1-9 legacy JSON backup without accountEffectCents restores canonical effects and conserves balances across post-restore deletes`() =
+        runBugProperty(
+            bugId = "P1-9",
+            testName = "legacy_backup_recomputes_canonical_effects_and_conserves_balances",
+            iterations = 60,
+        ) { config ->
+            checkAll(
+                config,
+                SyntheticArbs.wholeSecondEpochMs(),
+                SyntheticArbs.realisticBillCents().withEdgecases(1_200L, 5_000L),
+                SyntheticArbs.realisticBillCents().withEdgecases(800L, 3_000L),
+                SyntheticArbs.realisticBillCents().withEdgecases(2_000L, 10_000L),
+            ) { ts, expAmt, incAmt, transferAmt ->
+                val refundAmt = (expAmt / 2L).coerceAtLeast(1L)
+                val embedOrig = expAmt + 300L
+                val embedRefund = 100L
+                // Expected net effects on Asset a1 (initial = 500_000):
+                // -expAmt (EXPENSE) + incAmt (INCOME) - transferAmt (TRANSFER out) + refundAmt (REFUND)
+                // -embedOrig + embedRefund (legacy embedded refund), REVIEW expense contributes 0.
+                val assetInitial = 500_000L
+                val assetFinal = assetInitial - expAmt + incAmt - transferAmt + refundAmt - embedOrig + embedRefund
+                // Expected net effects on Liability a2 (initial = 200_000):
+                // +expAmt (LIABILITY EXPENSE) - transferAmt (TRANSFER into LIABILITY)
+                val liabInitial = 200_000L
+                val liabFinal = liabInitial + expAmt - transferAmt
+
+                // Legacy v1.0 JSON intentionally omits accountEffectCents / toAccountEffectCents everywhere.
+                val legacyJson = """
+                    {
+                      "format": "qingjian-ledger",
+                      "schemaVersion": 1,
+                      "exportedAtMs": $ts,
+                      "appVersion": "1.0.0",
+                      "ledgers": [{"id": "l1", "name": "日常账本", "isDefault": true}],
+                      "accounts": [
+                        {"id": "a1", "name": "微信零钱", "type": "ASSET", "balanceCents": $assetFinal},
+                        {"id": "a2", "name": "招行信用卡", "type": "LIABILITY", "balanceCents": $liabFinal}
+                      ],
+                      "categories": [
+                        {"id": "c_exp", "name": "餐饮美食", "direction": "EXPENSE"},
+                        {"id": "c_inc", "name": "工资薪酬", "direction": "INCOME"}
+                      ],
+                      "transactions": [
+                        {"uid": "tx_exp_asset", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": $expAmt, "occurredAtMs": $ts, "recordedAtMs": $ts, "categoryId": "c_exp", "accountId": "a1", "reviewState": "POSTED"},
+                        {"uid": "tx_inc_asset", "ledgerId": "l1", "kind": "INCOME", "amountCents": $incAmt, "occurredAtMs": ${ts + 1000L}, "recordedAtMs": ${ts + 1000L}, "categoryId": "c_inc", "accountId": "a1", "reviewState": "POSTED"},
+                        {"uid": "tx_exp_liab", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": $expAmt, "occurredAtMs": ${ts + 2000L}, "recordedAtMs": ${ts + 2000L}, "categoryId": "c_exp", "accountId": "a2", "reviewState": "POSTED"},
+                        {"uid": "tx_transfer", "ledgerId": "l1", "kind": "TRANSFER", "amountCents": $transferAmt, "occurredAtMs": ${ts + 3000L}, "recordedAtMs": ${ts + 3000L}, "accountId": "a1", "toAccountId": "a2", "reviewState": "POSTED"},
+                        {"uid": "tx_refund", "ledgerId": "l1", "kind": "REFUND", "amountCents": $refundAmt, "occurredAtMs": ${ts + 4000L}, "recordedAtMs": ${ts + 4000L}, "categoryId": "c_exp", "accountId": "a1", "refundOfUid": "tx_exp_asset", "reviewState": "POSTED"},
+                        {"uid": "tx_review", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": 777, "occurredAtMs": ${ts + 5000L}, "recordedAtMs": ${ts + 5000L}, "categoryId": "c_exp", "accountId": "a1", "reviewState": "REVIEW"},
+                        {"uid": "tx_embed", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": ${embedOrig - embedRefund}, "occurredAtMs": ${ts + 6000L}, "recordedAtMs": ${ts + 6000L}, "categoryId": "c_exp", "accountId": "a1", "reviewState": "POSTED", "refund": {"provider": "wechat", "originalAmountCents": $embedOrig, "refundedCents": $embedRefund}}
+                      ]
+                    }
+                """.trimIndent()
+
+                val clock = TestClockPort(ts, shanghai)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                fixture.backup.restoreFromJson(legacyJson)
+
+                val a1 = db.accountRepo.getAll(includeArchived = true).single { it.uid == "a1" }
+                val a2 = db.accountRepo.getAll(includeArchived = true).single { it.uid == "a2" }
+                a1.balanceCents shouldBe assetFinal
+                a1.initialBalanceCents shouldBe assetInitial
+                a2.balanceCents shouldBe liabFinal
+                a2.initialBalanceCents shouldBe liabInitial
+
+                val allTxs = db.txRepo.getAll()
+                val restoredTransfer = allTxs.single { it.uid == "tx_transfer" }
+                restoredTransfer.accountEffectCents shouldBe -transferAmt
+                restoredTransfer.toAccountEffectCents shouldBe -transferAmt
+                allTxs.single { it.uid == "tx_review" }.accountEffectCents shouldBe 0L
+
+                // Deleting the restored legacy TRANSFER MUST reverse both legs accurately!
+                fixture.commit.delete(restoredTransfer.id)
+                db.accountRepo.getById(a1.id)!!.balanceCents shouldBe (assetFinal + transferAmt)
+                db.accountRepo.getById(a2.id)!!.balanceCents shouldBe (liabFinal + transferAmt)
             }
         }
 }

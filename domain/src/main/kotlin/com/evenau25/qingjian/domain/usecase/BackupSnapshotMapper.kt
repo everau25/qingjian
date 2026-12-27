@@ -11,6 +11,8 @@ import com.evenau25.qingjian.core.SubChannelResolver
 import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bank.BankNotificationApp
+import com.evenau25.qingjian.core.bookkeeping.AccountEffect
+import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.BackupAccount
 import com.evenau25.qingjian.core.bookkeeping.BackupBudget
 import com.evenau25.qingjian.core.bookkeeping.BackupCategory
@@ -224,16 +226,50 @@ internal object BackupSnapshotMapper {
         )
     }
 
-    fun computeAccountEffectSums(transactions: List<BackupTransaction>): Map<String, Long> {
+    fun resolveCanonicalEffects(
+        tx: BackupTransaction,
+        accountTypesByUid: Map<String, AccountType>,
+    ): AccountEffect {
+        if (tx.reviewState == TransactionReviewState.REVIEW.name) return AccountEffect(0L, 0L)
+        val fromType = tx.accountId?.let(accountTypesByUid::get)
+        val toType = tx.toAccountId?.let(accountTypesByUid::get)
+        return when {
+            tx.kind == TransactionKind.EXPENSE && tx.refund != null -> {
+                if (fromType == null) return AccountEffect(0L, 0L)
+                val origDelta = BookkeepingMath.computeAccountEffect(
+                    TransactionKind.EXPENSE, tx.refund!!.originalAmountCents, fromType,
+                ).fromAccountDeltaCents
+                val refDelta = BookkeepingMath.computeAccountEffect(
+                    TransactionKind.REFUND, tx.refund!!.refundedCents, fromType,
+                ).fromAccountDeltaCents
+                AccountEffect(fromAccountDeltaCents = origDelta + refDelta, toAccountDeltaCents = 0L)
+            }
+            tx.kind == TransactionKind.TRANSFER -> {
+                if (fromType == null || toType == null) AccountEffect(0L, 0L)
+                else BookkeepingMath.computeAccountEffect(TransactionKind.TRANSFER, tx.amountCents, fromType, toType)
+            }
+            else -> {
+                if (fromType == null) AccountEffect(0L, 0L)
+                else BookkeepingMath.computeAccountEffect(tx.kind, tx.amountCents, fromType)
+            }
+        }
+    }
+
+    fun computeAccountEffectSums(
+        transactions: List<BackupTransaction>,
+        accounts: List<BackupAccount>,
+    ): Map<String, Long> {
+        val accountTypesByUid = accounts.associate { it.id to it.type }
         val sums = LinkedHashMap<String, Long>()
         for (tx in transactions) {
+            val effect = resolveCanonicalEffects(tx, accountTypesByUid)
             val accId = tx.accountId
-            if (accId != null && tx.accountEffectCents != 0L) {
-                sums[accId] = sums.getOrDefault(accId, 0L) + tx.accountEffectCents
+            if (accId != null && effect.fromAccountDeltaCents != 0L) {
+                sums[accId] = sums.getOrDefault(accId, 0L) + effect.fromAccountDeltaCents
             }
             val toId = tx.toAccountId
-            if (toId != null && tx.toAccountEffectCents != 0L) {
-                sums[toId] = sums.getOrDefault(toId, 0L) + tx.toAccountEffectCents
+            if (toId != null && effect.toAccountDeltaCents != 0L) {
+                sums[toId] = sums.getOrDefault(toId, 0L) + effect.toAccountDeltaCents
             }
         }
         return sums
@@ -274,6 +310,7 @@ internal object BackupSnapshotMapper {
             return createdId
         }
 
+        val accountTypesByUid = accountByUid.mapValues { it.value.accountType }
         val txIdByUid = LinkedHashMap<String, Long>()
         var txCount = 0
         val rootTxs = snapshot.transactions.filter { it.kind != TransactionKind.REFUND }
@@ -358,6 +395,7 @@ internal object BackupSnapshotMapper {
                 )
                 txCount += 1
             } else {
+                val effect = resolveCanonicalEffects(tx, accountTypesByUid)
                 val insertedId = txRepo.insert(
                     Transaction(
                         uid = tx.uid,
@@ -367,8 +405,8 @@ internal object BackupSnapshotMapper {
                         categoryId = catId,
                         accountId = account?.id,
                         toAccountId = toAccount?.id,
-                        accountEffectCents = tx.accountEffectCents,
-                        toAccountEffectCents = tx.toAccountEffectCents,
+                        accountEffectCents = effect.fromAccountDeltaCents,
+                        toAccountEffectCents = effect.toAccountDeltaCents,
                         merchant = tx.merchant,
                         note = tx.note,
                         occurredAtMs = tx.occurredAtMs,
@@ -396,6 +434,7 @@ internal object BackupSnapshotMapper {
             val ledgerId = ledgerIdByUid[tx.ledgerId] ?: fallbackLedgerId
             val account = tx.accountId?.let(accountByUid::get)
             val catId = resolveCategoryForTx(tx)
+            val effect = resolveCanonicalEffects(tx, accountTypesByUid)
             val insertedId = txRepo.insert(
                 Transaction(
                     uid = tx.uid,
@@ -404,7 +443,7 @@ internal object BackupSnapshotMapper {
                     amountCents = tx.amountCents,
                     categoryId = catId,
                     accountId = account?.id,
-                    accountEffectCents = tx.accountEffectCents,
+                    accountEffectCents = effect.fromAccountDeltaCents,
                     refundOfId = parentId,
                     merchant = tx.merchant,
                     note = tx.note,

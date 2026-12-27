@@ -565,4 +565,217 @@ class PlainBackupCodecPropertyTest {
         val err3 = shouldThrow<IllegalArgumentException> { PlainBackupCodec.decode("{\"a\":\"$cjkOverLimit\"}") }
         err3.message.orEmpty() shouldContain "32 MB"
     }
+
+    @Test
+    fun `P1-9 validateSnapshot enforces category budget recurring FK uniqueness canonical identity scopes and refund invariants`() =
+        runBugProperty(
+            bugId = "P1-9",
+            testName = "backup_validator_enforces_fk_uniqueness_identities_and_refund_invariants",
+            iterations = 50,
+        ) { config ->
+            val ts = 1_750_000_000_000L
+            val ledgers = listOf(
+                BackupLedger("l1", "日常账本", isDefault = true),
+                BackupLedger("l2", "旅行账本", isDefault = false),
+            )
+            val accounts = listOf(
+                BackupAccount("a1", "微信零钱", AccountType.ASSET, 100_000L),
+                BackupAccount("a2", "招行信用卡", AccountType.LIABILITY, 20_000L),
+            )
+            val categories = listOf(
+                BackupCategory("c_exp", "餐饮美食", Direction.EXPENSE),
+                BackupCategory("c_inc", "工资薪酬", Direction.INCOME),
+            )
+            val base = QingJianBackupSnapshot(
+                exportedAtMs = ts,
+                ledgers = ledgers,
+                accounts = accounts,
+                categories = categories,
+            )
+
+            checkAll(
+                config,
+                SyntheticArbs.realisticBillCents().withEdgecases(100L, 5_000L),
+                SyntheticArbs.syntheticTxId(),
+            ) { cents, txId ->
+                // 1. Category uniqueness & parent hierarchy invariants.
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            categories = categories + BackupCategory("c_exp_dup", "餐饮美食", Direction.EXPENSE),
+                        ),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            categories = categories + BackupCategory("c_bad_parent", "咖啡", Direction.EXPENSE, parentId = "missing_cat"),
+                        ),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            categories = categories + BackupCategory("c_wrong_dir", "咖啡", Direction.EXPENSE, parentId = "c_inc"),
+                        ),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            categories = categories + listOf(
+                                BackupCategory("c_child", "咖啡", Direction.EXPENSE, parentId = "c_exp"),
+                                BackupCategory("c_grand", "拿铁", Direction.EXPENSE, parentId = "c_child"),
+                            ),
+                        ),
+                    )
+                }
+
+                // 2. Budget FK, period enum, direction & scope uniqueness.
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            budgets = listOf(
+                                BackupBudget("b1", "l1", "c_exp", cents, "MONTHLY", 202612),
+                                BackupBudget("b2", "l1", "c_exp", cents + 100L, "MONTHLY", 202612),
+                            ),
+                        ),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(budgets = listOf(BackupBudget("b1", "missing_ledger", "c_exp", cents))),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(budgets = listOf(BackupBudget("b1", "l1", "c_inc", cents))),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(budgets = listOf(BackupBudget("b1", "l1", "c_exp", cents, period = "QUARTERLY"))),
+                    )
+                }
+
+                // 3. Recurring rule uniqueness, FK & range constraints.
+                val validRule = BackupRecurringRule(
+                    id = "r1", ledgerId = "l1", kind = TransactionKind.EXPENSE, amountCents = cents,
+                    categoryId = "c_exp", accountId = "a1", toAccountId = null, merchant = "房租",
+                    note = "", frequency = RecurrenceFrequency.MONTHLY, interval = 1, anchorDay = 15,
+                    nextDueDateIso = "2026-08-15",
+                )
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(base.copy(recurringRules = listOf(validRule, validRule)))
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(base.copy(recurringRules = listOf(validRule.copy(accountId = "missing_acc"))))
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(base.copy(recurringRules = listOf(validRule.copy(ledgerId = "missing_ledger"))))
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(base.copy(recurringRules = listOf(validRule.copy(kind = TransactionKind.REFUND))))
+                }
+
+                // 4. Transaction recurring uniqueness & FK.
+                val expTx = BackupTransaction(
+                    uid = "exp1", ledgerId = "l1", kind = TransactionKind.EXPENSE, amountCents = cents,
+                    occurredAtMs = ts, recordedAtMs = ts, categoryId = "c_exp", accountId = "a1",
+                    recurringRuleUid = "r1", recurringDueDay = 20_600L,
+                )
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            recurringRules = listOf(validRule),
+                            transactions = listOf(expTx, expTx.copy(uid = "exp2")),
+                        ),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(base.copy(transactions = listOf(expTx.copy(recurringRuleUid = "missing_r"))))
+                }
+
+                // 5. Canonical transaction identity scope conflict (taobao vs app:com.taobao.taobao).
+                val cleanExp = expTx.copy(recurringRuleUid = null, recurringDueDay = null)
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            transactions = listOf(cleanExp),
+                            transactionIdentities = mapOf(
+                                "exp1" to listOf(
+                                    TransactionIdentity("taobao", txId),
+                                    TransactionIdentity("app:com.taobao.taobao", "${txId}X"),
+                                ),
+                            ),
+                        ),
+                    )
+                }
+
+                // 6. Refund invariants: same ledger, cumulative <= parent, REVIEW parent blocks POSTED refund, EXPENSE category only.
+                val refundHalf = (cents / 2L).coerceAtLeast(1L)
+                val refundOver = cents - refundHalf + 1L
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            transactions = listOf(
+                                cleanExp,
+                                BackupTransaction(
+                                    uid = "ref_cross_ledger", ledgerId = "l2", kind = TransactionKind.REFUND,
+                                    amountCents = refundHalf, occurredAtMs = ts + 1000L, recordedAtMs = ts + 1000L,
+                                    categoryId = "c_exp", accountId = "a1", refundOfUid = "exp1",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            transactions = listOf(
+                                cleanExp,
+                                BackupTransaction(
+                                    uid = "ref_p1", ledgerId = "l1", kind = TransactionKind.REFUND,
+                                    amountCents = refundHalf, occurredAtMs = ts + 1000L, recordedAtMs = ts + 1000L,
+                                    categoryId = "c_exp", accountId = "a1", refundOfUid = "exp1",
+                                ),
+                                BackupTransaction(
+                                    uid = "ref_p2", ledgerId = "l1", kind = TransactionKind.REFUND,
+                                    amountCents = refundOver, occurredAtMs = ts + 2000L, recordedAtMs = ts + 2000L,
+                                    categoryId = "c_exp", accountId = "a1", refundOfUid = "exp1",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            transactions = listOf(
+                                cleanExp.copy(reviewState = "REVIEW"),
+                                BackupTransaction(
+                                    uid = "ref_posted_on_review", ledgerId = "l1", kind = TransactionKind.REFUND,
+                                    amountCents = refundHalf, occurredAtMs = ts + 1000L, recordedAtMs = ts + 1000L,
+                                    categoryId = "c_exp", accountId = "a1", refundOfUid = "exp1", reviewState = "POSTED",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(
+                            transactions = listOf(
+                                cleanExp,
+                                BackupTransaction(
+                                    uid = "ref_income_cat", ledgerId = "l1", kind = TransactionKind.REFUND,
+                                    amountCents = refundHalf, occurredAtMs = ts + 1000L, recordedAtMs = ts + 1000L,
+                                    categoryId = "c_inc", accountId = "a1", refundOfUid = "exp1",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
 }

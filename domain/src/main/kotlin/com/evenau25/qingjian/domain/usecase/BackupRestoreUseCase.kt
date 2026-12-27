@@ -121,7 +121,10 @@ class BackupRestoreUseCase(
             val fallbackLedgerId = ledgerIdByUid.values.first()
 
             // 2. Accounts (preserve exact balanceCents AND initial + sum(effects) == balance conservation)
-            val netEffectsByAccUid = BackupSnapshotMapper.computeAccountEffectSums(snapshot.transactions)
+            val netEffectsByAccUid = BackupSnapshotMapper.computeAccountEffectSums(
+                transactions = snapshot.transactions,
+                accounts = snapshot.accounts,
+            )
             val accountIdByUid = LinkedHashMap<String, Long>()
             val accountByUid = LinkedHashMap<String, Account>()
             snapshot.accounts.forEachIndexed { idx, acc ->
