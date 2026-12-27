@@ -36,6 +36,9 @@ interface RecognitionTaskDao {
     @Query("SELECT * FROM recognition_tasks ORDER BY id DESC LIMIT :limit")
     fun observeRecent(limit: Int): Flow<List<RecognitionTaskEntity>>
 
+    @Query("SELECT * FROM recognition_tasks ORDER BY id DESC LIMIT :limit")
+    suspend fun getRecent(limit: Int): List<RecognitionTaskEntity>
+
     @Query(
         "UPDATE recognition_tasks SET status = 'QUEUED', message = :message, " +
             "updated_at_ms = :updatedAtMs WHERE id = :taskId AND status = 'CAPTURING'",

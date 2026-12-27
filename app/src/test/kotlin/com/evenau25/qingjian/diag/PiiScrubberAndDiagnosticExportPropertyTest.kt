@@ -6,7 +6,10 @@
  */
 package com.evenau25.qingjian.diag
 
+import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.domain.model.DiagnosticEvent
+import com.evenau25.qingjian.domain.model.RecognitionTask
+import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.pbt.SyntheticArbs
 import com.evenau25.qingjian.pbt.runBugProperty
 import io.kotest.matchers.booleans.shouldBeFalse
@@ -271,5 +274,140 @@ class PiiScrubberAndDiagnosticExportPropertyTest {
             flatScrubbed shouldNotContain tail
             flatScrubbed shouldNotContain "]]"
         }
+    }
+
+    @Test
+    fun `P1-8 scrubJson and scrub redact English monetary keys amount, amountCents, balanceCents, and discountCents`() =
+        runBugProperty(
+            bugId = "P1-8",
+            testName = "pii_scrubber_english_monetary_keys",
+            iterations = 40,
+        ) { config ->
+            val centsArb = Arb.long(1_001L..9_999_999L)
+            checkAll(config, centsArb, centsArb, Arb.boolean()) { amtCents, balCents, redactCjk ->
+                val rawJson = """
+                    {
+                      "seq": 3,
+                      "durationMs": 42,
+                      "exitCode": 0,
+                      "amount": "188.50",
+                      "amountCents": $amtCents,
+                      "amount_cents": $amtCents,
+                      "balance": -12345.67,
+                      "balanceCents": $balCents,
+                      "balance_cents": $balCents,
+                      "discountCents": 500,
+                      "detail": "amount=188.50; amountCents=$amtCents; balanceCents=$balCents"
+                    }
+                """.trimIndent()
+
+                val scrubbed = PiiScrubber.scrubJson(rawJson, redactCjk = redactCjk)
+                val parsed = Json.parseToJsonElement(scrubbed).jsonObject
+
+                parsed["seq"]!!.jsonPrimitive.int shouldBe 3
+                parsed["durationMs"]!!.jsonPrimitive.long shouldBe 42L
+                parsed["exitCode"]!!.jsonPrimitive.int shouldBe 0
+                parsed["amount"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                parsed["amountCents"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                parsed["amount_cents"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                parsed["balance"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                parsed["balanceCents"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                parsed["balance_cents"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                parsed["discountCents"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                scrubbed shouldNotContain amtCents.toString()
+                scrubbed shouldNotContain balCents.toString()
+                scrubbed shouldNotContain "188.50"
+                scrubbed shouldNotContain "12345.67"
+
+                val flat = """{"msg":"amount=188.50 balanceCents=$balCents","amountCents":$amtCents}"""
+                val flatScrubbed = PiiScrubber.scrub(flat, redactCjk = redactCjk)
+                Json.parseToJsonElement(flatScrubbed) as JsonObject
+                flatScrubbed shouldNotContain amtCents.toString()
+                flatScrubbed shouldNotContain balCents.toString()
+                flatScrubbed shouldNotContain "188.50"
+            }
+        }
+
+    @Test
+    fun `P1-8 diagnostic bundle exports up to 50 Zero-PII recognition_tasks summaries`() {
+        val dir = Files.createTempDirectory("qingjian-p1-8-tasks-").toFile()
+        try {
+            val exporter = DiagnosticBundleExporter(outputDir = dir, clockMs = { 1_760_000_000_000L })
+            val tasks = (1..65).map { idx ->
+                RecognitionTask(
+                    id = idx.toLong(),
+                    source = if (idx % 2 == 0) Source.NOTIFICATION else Source.OCR,
+                    origin = "payment_auto:com.tencent.mm",
+                    status = if (idx % 3 == 0) RecognitionTaskStatus.FAILED else RecognitionTaskStatus.SUCCEEDED,
+                    message = "已记账 星巴克 ¥88.50 尾号8899 SYNTH_TASK_$idx",
+                    transactionId = if (idx % 3 == 0) null else 1000L + idx,
+                    allowIncome = idx % 5 == 0,
+                    paymentIdentity = "secret_payment_identity_token_$idx",
+                    livePaymentAtMs = 1_760_000_000_000L + idx,
+                    diagnosticJson = """{"durationMs":${100 + idx},"merchant":"星巴克","amountCents":8850,"balanceCents":999999,"cardTail":"8899"}""",
+                    createdAtMs = 1_760_000_000_000L + idx,
+                    updatedAtMs = 1_760_000_000_500L + idx,
+                )
+            }
+            val bundle = exporter.buildBundle(
+                appVersion = DiagnosticAppVersion("1.3.0", 8, "com.evenau25.qingjian", "paddle-v6-tiny"),
+                device = DiagnosticDeviceInfo("DemoMfg", "DemoBrand", "TestPhone", "16", 36),
+                rootStatus = DiagnosticRootStatus(authorized = true),
+                recentTrace = emptyList(),
+                diagnosticEvents = emptyList(),
+                recentCrashes = emptyList(),
+                fullRedaction = true,
+                recentRecognitionTasks = tasks,
+            )
+
+            // Capped at 50 entries and keeps newest-first ordering from DAO.
+            bundle.recentRecognitionTasks.size shouldBe DiagnosticBundleExporter.MAX_RECOGNITION_TASKS
+            bundle.recentRecognitionTasks.first().id shouldBe 1L
+            bundle.recentRecognitionTasks.last().id shouldBe 50L
+            bundle.recentRecognitionTasks[0].hasTransaction shouldBe true
+            bundle.recentRecognitionTasks[2].hasTransaction shouldBe false
+
+            val serialized = exporter.toJson(bundle)
+            val parsedRoot = Json.parseToJsonElement(serialized).jsonObject
+            parsedRoot["recentRecognitionTasks"]!!.jsonArray.size shouldBe 50
+
+            // Zero PII leakage: paymentIdentity omitted, amounts/merchants/canaries/CJK scrubbed.
+            serialized shouldNotContain "secret_payment_identity_token"
+            serialized shouldNotContain "星巴克"
+            serialized shouldNotContain "88.50"
+            serialized shouldNotContain "8850"
+            serialized shouldNotContain "999999"
+            serialized shouldNotContain "8899"
+            serialized shouldNotContain "SYNTH_TASK_"
+            bundle.recentRecognitionTasks.forEach { summary ->
+                cjkRegex.containsMatchIn(summary.message).shouldBeFalse()
+                cjkRegex.containsMatchIn(summary.origin).shouldBeFalse()
+                val diagObj = Json.parseToJsonElement(summary.diagnosticJson).jsonObject
+                diagObj["durationMs"]!!.jsonPrimitive.long shouldBe (100L + summary.id)
+                diagObj["merchant"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                diagObj["amountCents"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+                diagObj["balanceCents"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+
+        var dir2: java.io.File? = java.io.File(System.getProperty("user.dir") ?: ".").canonicalFile
+        var repoRoot: java.io.File? = null
+        while (dir2 != null) {
+            if (java.io.File(dir2, "settings.gradle.kts").isFile && java.io.File(dir2, "app/build.gradle.kts").isFile) {
+                repoRoot = dir2
+                break
+            }
+            val child = java.io.File(dir2, "qingjian")
+            if (java.io.File(child, "settings.gradle.kts").isFile && java.io.File(child, "app/build.gradle.kts").isFile) {
+                repoRoot = child
+                break
+            }
+            dir2 = dir2.parentFile
+        }
+        val root = requireNotNull(repoRoot)
+        val actionsSrc = java.io.File(root, "app/src/main/java/com/evenau25/qingjian/ui/rootcenter/RootCenterDiagActions.kt").readText()
+        actionsSrc shouldContain "recognitionTaskPort.getRecent("
     }
 }

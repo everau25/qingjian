@@ -8,6 +8,7 @@ package com.evenau25.qingjian
 
 import android.app.Application
 import android.content.Intent
+import android.util.Log
 import com.evenau25.qingjian.alarm.AlarmScheduler
 import com.evenau25.qingjian.alarm.AlarmServiceHost
 import com.evenau25.qingjian.capture.AlarmRescheduleCallback
@@ -264,8 +265,8 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
                     )
                 } catch (ce: CancellationException) {
                     throw ce
-                } catch (_: Throwable) {
-                    Unit
+                } catch (error: Throwable) {
+                    logDiagnosticFallback("diag_append/$stage ${formatSanitizedErrorJson(error)}", error)
                 }
             }
         }
@@ -273,19 +274,11 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         val pendingSignal = activeTaskRecovery as? CompletableDeferred<Unit>
         val recoveryJob = applicationScope.async(Dispatchers.IO) {
             try {
-                try {
+                runGuardedStep(diagnostics, "startup", "await_prefs", ::logDiagnosticFallback) {
                     preferencesRepository.awaitLoaded()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    Unit
                 }
-                try {
+                runGuardedStep(diagnostics, "startup", "housekeeping", ::logDiagnosticFallback) {
                     data.runStartupHousekeeping()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    Unit
                 }
                 if (coldStartAutoHeal.onDatabaseReady()) {
                     runResumeAutoHeal()
@@ -299,14 +292,14 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         }
         activeTaskRecovery = recoveryJob
         applicationScope.launch(Dispatchers.IO) {
-            try {
+            runGuardedStep(diagnostics, "startup", "resume_capture_queue", ::logDiagnosticFallback) {
                 captureQueue.resume(awaitRecovery = true)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                Unit
             }
         }
+    }
+
+    private fun logDiagnosticFallback(message: String, error: Throwable) {
+        runCatching { Log.w(DIAG_LOG_TAG, "$message (${error.javaClass.simpleName})") }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -411,8 +404,12 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
 
     internal suspend fun runResumeAutoHeal() {
         if (!isDatabaseAvailable) return
-        runCatching { preferencesRepository.awaitLoaded() }.onFailure { if (it is CancellationException) throw it }
-        runCatching { RootPrivilegeManager(this).tryAutoHealOnResume() }
+        runGuardedStep(diagnostics, "startup", "resume_await_prefs", ::logDiagnosticFallback) {
+            preferencesRepository.awaitLoaded()
+        }
+        runGuardedStep(diagnostics, "startup", "resume_auto_heal", ::logDiagnosticFallback) {
+            RootPrivilegeManager(this).tryAutoHealOnResume()
+        }
         refreshRootHealth()
     }
 
@@ -490,5 +487,6 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
 
     companion object {
         const val EXTRA_PREFILL_TOKEN = "com.evenau25.qingjian.extra.PREFILL_TOKEN"
+        private const val DIAG_LOG_TAG = "QingJianApp"
     }
 }

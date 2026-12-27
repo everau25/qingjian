@@ -6,12 +6,14 @@
  */
 package com.evenau25.qingjian
 
+import com.evenau25.qingjian.capture.CaptureDiagnosticSink
 import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.data.DataOpenResult
+import com.evenau25.qingjian.diag.PiiScrubber
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
@@ -83,6 +85,68 @@ internal fun buildCaptureAddPrefill(
             0L
         },
     )
+}
+
+/** Escapes characters for compact single-line diagnostic JSON string values. */
+private fun escapeDiagJsonString(value: String): String = buildString(value.length) {
+    for (ch in value) {
+        when (ch) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (ch.code >= 0x20) append(ch)
+        }
+    }
+}
+
+/** Builds a strictly Zero-PII JSON object describing an unexpected background failure. */
+internal fun formatSanitizedErrorJson(error: Throwable, stage: String? = null): String {
+    val type = PiiScrubber.scrub(
+        input = error.javaClass.simpleName.ifBlank { "Throwable" },
+        redactCjk = true,
+        maxLength = 64,
+    )
+    val summary = PiiScrubber.scrub(
+        input = error.message.orEmpty(),
+        redactCjk = true,
+        maxLength = 160,
+    )
+    val stagePart = stage?.takeIf { it.isNotBlank() }?.let { raw ->
+        val safeStage = PiiScrubber.scrub(raw, redactCjk = true, maxLength = 48)
+        """"stage":"${escapeDiagJsonString(safeStage)}","""
+    }.orEmpty()
+    return """{$stagePart"errorType":"${escapeDiagJsonString(type)}","summary":"${escapeDiagJsonString(summary)}"}"""
+}
+
+/**
+ * Executes a background startup/maintenance step without silently swallowing exceptions:
+ * - Always rethrows [CancellationException].
+ * - Records a Zero-PII diagnostic event into [diagnostics] on any other [Throwable].
+ * - Falls back to [onFallbackLog] if recording into [diagnostics] itself throws.
+ */
+internal suspend inline fun runGuardedStep(
+    diagnostics: CaptureDiagnosticSink,
+    category: String,
+    stage: String,
+    onFallbackLog: (String, Throwable) -> Unit = { _, _ -> },
+    block: suspend () -> Unit,
+) {
+    try {
+        block()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (error: Throwable) {
+        val detail = formatSanitizedErrorJson(error)
+        try {
+            diagnostics.recordEvent(category, stage, "error", detail)
+        } catch (diagCancel: CancellationException) {
+            throw diagCancel
+        } catch (diagError: Throwable) {
+            onFallbackLog("[$category/$stage] $detail", diagError)
+        }
+    }
 }
 
 /**

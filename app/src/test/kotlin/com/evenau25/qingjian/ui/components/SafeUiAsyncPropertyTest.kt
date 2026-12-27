@@ -7,7 +7,9 @@
 package com.evenau25.qingjian.ui.components
 
 import android.content.ActivityNotFoundException
+import com.evenau25.qingjian.capture.CaptureDiagnosticSink
 import com.evenau25.qingjian.pbt.runBugProperty
+import com.evenau25.qingjian.runGuardedStep
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
@@ -226,6 +228,101 @@ class SafeUiAsyncPropertyTest {
         text.contains("importBillsUseCase.previewStream").shouldBeTrue()
         text.contains("OutputStreamWriter").shouldBeTrue()
     }
+
+    @Test
+    fun `P1-8 QingJianApp and SafeUiAsync stop silently swallowing exceptions and record sanitized diagnostics`(): Unit =
+        runBlocking {
+            val recorded = mutableListOf<List<String>>()
+            val sink = CaptureDiagnosticSink { category, stage, outcome, detail ->
+                recorded += listOf(category, stage, outcome, detail)
+            }
+
+            // 1. runGuardedStep records Zero-PII diagnostic event on non-cancellation throw and falls back if sink fails.
+            runGuardedStep(sink, "startup", "housekeeping") {
+                throw IllegalStateException("星巴克 amountCents=3800 尾号8899 SYNTH_ERR_1")
+            }
+            recorded.size shouldBe 1
+            recorded.single()[0] shouldBe "startup"
+            recorded.single()[1] shouldBe "housekeeping"
+            recorded.single()[2] shouldBe "error"
+            recorded.single()[3].contains("IllegalStateException").shouldBeTrue()
+            recorded.single()[3].contains("星巴克").shouldBeFalse()
+            recorded.single()[3].contains("3800").shouldBeFalse()
+            recorded.single()[3].contains("8899").shouldBeFalse()
+            recorded.single()[3].contains("SYNTH_ERR_1").shouldBeFalse()
+
+            val fallbackLogs = mutableListOf<String>()
+            runGuardedStep(
+                diagnostics = CaptureDiagnosticSink { _, _, _, _ -> throw IOException("diag db full") },
+                category = "startup",
+                stage = "await_prefs",
+                onFallbackLog = { msg, _ -> fallbackLogs += msg },
+            ) {
+                throw IllegalStateException("boom")
+            }
+            fallbackLogs.size shouldBe 1
+            fallbackLogs.single().contains("await_prefs").shouldBeTrue()
+
+            // 2. runGuardedStep ALWAYS rethrows CancellationException.
+            shouldThrow<CancellationException> {
+                runGuardedStep(sink, "startup", "cancelled_step") {
+                    throw CancellationException("cancelled")
+                }
+            }
+
+            // 3. launchDurableIo records sanitized diagnostics + invokes onError, and propagates CancellationException cleanly.
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val uiEvents = mutableListOf<List<String>>()
+                val uiSink = CaptureDiagnosticSink { c, s, o, d -> uiEvents += listOf(c, s, o, d) }
+                val onErrorSeen = CompletableDeferred<Throwable>()
+                val failJob = launchDurableIo(
+                    appScope = scope,
+                    dispatcher = Dispatchers.Default,
+                    diagnostics = uiSink,
+                    stage = "toggle_bank_notify",
+                    onError = { onErrorSeen.complete(it) },
+                ) {
+                    throw IOException("disk full amount=99.00 尾号1234")
+                }
+                failJob.join()
+                withTimeout(2_000L) { onErrorSeen.await() }.javaClass shouldBe IOException::class.java
+                uiEvents.size shouldBe 1
+                uiEvents.single()[0] shouldBe "ui"
+                uiEvents.single()[1] shouldBe "toggle_bank_notify"
+                uiEvents.single()[2] shouldBe "error"
+                uiEvents.single()[3].contains("99.00").shouldBeFalse()
+                uiEvents.single()[3].contains("1234").shouldBeFalse()
+
+                val cancelJob = launchDurableIo(
+                    appScope = scope,
+                    dispatcher = Dispatchers.Default,
+                    diagnostics = uiSink,
+                    stage = "cancel_test",
+                ) {
+                    throw CancellationException("user_cancel")
+                }
+                cancelJob.join()
+                cancelJob.isCancelled.shouldBeTrue()
+                uiEvents.size shouldBe 1
+            } finally {
+                scope.cancel()
+            }
+
+            // 4. Source-level guards confirm zero empty catch blocks remain in QingJianApp and SafeUiAsync.
+            val repoRoot = locateRepoRoot()
+            val appSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/QingJianApp.kt").readText(Charsets.UTF_8)
+            val bindStart = appSrc.indexOf("private fun bindReadyDataLayer(")
+            val bindEnd = appSrc.indexOf("override fun onTrimMemory(", startIndex = bindStart)
+            val bindBody = appSrc.substring(bindStart, bindEnd)
+            bindBody.contains("catch (_: Throwable)").shouldBeFalse()
+
+            val safeUiSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/components/SafeUiAsync.kt").readText(Charsets.UTF_8)
+            val launchStart = safeUiSrc.indexOf("internal fun launchDurableIo(")
+            val launchEnd = safeUiSrc.indexOf("internal class DurableOperationGate", startIndex = launchStart)
+            val launchBody = safeUiSrc.substring(launchStart, launchEnd)
+            launchBody.contains("catch (_: Throwable)").shouldBeFalse()
+        }
 
     @Test
     fun `REG-14 SAF open succeeds directly on wt without trying rwt or w`() {

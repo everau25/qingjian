@@ -109,6 +109,10 @@ fun RootCenterScreen(
         scope.launch { snackbar.showSnackbar(msg) }
     }
 
+    fun launchRootIo(stage: String, block: suspend () -> Unit) {
+        launchDurableIo(app.applicationScope, diagnostics = app.diagnostics, stage = stage, block = block)
+    }
+
     val debugState by app.manualDebugRecorder.uiState.collectAsState()
     val captureRev by app.captureRevision.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -224,7 +228,7 @@ fun RootCenterScreen(
                 PaymentAppsMatrixCard(
                     enabledPackages = prefs.enabledPaymentApps,
                     onToggleApp = { pkg, enabled ->
-                        launchDurableIo(app.applicationScope) {
+                        launchRootIo("toggle_payment_app") {
                             if (!enabled) {
                                 app.bumpAutoGeneration(pkg)
                                 app.captureQueue.cancelAutomatic(pkg)
@@ -234,7 +238,7 @@ fun RootCenterScreen(
                         }
                     },
                     onToggleAll = { enableAll ->
-                        launchDurableIo(app.applicationScope) {
+                        launchRootIo("toggle_all_payment_apps") {
                             if (!enableAll) {
                                 app.bumpAutoGeneration()
                                 app.captureQueue.cancelAutomatic()
@@ -251,19 +255,19 @@ fun RootCenterScreen(
                     enabled = prefs.bankNotifyEnabled,
                     enabledBankIds = prefs.enabledBankNotifyIds,
                     onToggleMaster = { on ->
-                        launchDurableIo(app.applicationScope) {
+                        launchRootIo("toggle_bank_notify") {
                             prefsRepo.setBankNotifyEnabled(on)
                             app.stopOrSyncRootService()
                         }
                     },
                     onToggleBank = { bankId, enabled ->
-                        launchDurableIo(app.applicationScope) {
+                        launchRootIo("toggle_bank_app") {
                             prefsRepo.setBankNotifyAppEnabled(bankId, enabled)
                             app.stopOrSyncRootService()
                         }
                     },
                     onToggleAll = { enableAll ->
-                        launchDurableIo(app.applicationScope) {
+                        launchRootIo("toggle_all_bank_apps") {
                             prefsRepo.updateEnabledBankNotifyIds { current ->
                                 computeBankNotifyToggleAllIds(current, enableAllDefaults = enableAll)
                             }
@@ -279,7 +283,7 @@ fun RootCenterScreen(
                     includeSanitizedText = prefs.debugIncludeSanitizedText,
                     showFloatingPill = prefs.debugShowFloatingPill,
                     onToggleIncludeText = { on -> app.setDebugIncludeSanitizedText(on) },
-                    onToggleShowPill = { on -> launchDurableIo(app.applicationScope) { prefsRepo.setDebugShowFloatingPill(on) } },
+                    onToggleShowPill = { on -> launchRootIo("toggle_debug_pill") { prefsRepo.setDebugShowFloatingPill(on) } },
                     onStartRecording = {
                         val pillShown = app.startManualDebugSession()
                         showMessage(
@@ -332,7 +336,7 @@ fun RootCenterScreen(
                         }
                         PaperHairlineDivider()
                         ToggleLine("开机自恢复守卫", "重启设备或升级应用后自动恢复纯 Root 守卫", prefs.bootAutoRestoreEnabled) { on ->
-                            launchDurableIo(app.applicationScope) { prefsRepo.setBootAutoRestoreEnabled(on) }
+                            launchRootIo("toggle_boot_restore") { prefsRepo.setBootAutoRestoreEnabled(on) }
                         }
                         PaperHairlineDivider(modifier = Modifier.padding(vertical = 8.dp))
                         Text("悬浮卡片自动保存倒计时", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
@@ -340,7 +344,7 @@ fun RootCenterScreen(
                             listOf(3 to "3秒", 5 to "5秒", 8 to "8秒", 0 to "手动").forEach { (sec, label) ->
                                 FilterChip(
                                     selected = prefs.overlayCountdownSec == sec,
-                                    onClick = { launchDurableIo(app.applicationScope) { prefsRepo.setOverlayCountdownSec(sec) } },
+                                    onClick = { launchRootIo("set_overlay_countdown") { prefsRepo.setOverlayCountdownSec(sec) } },
                                     label = { Text(label) },
                                 )
                             }
@@ -354,7 +358,7 @@ fun RootCenterScreen(
                             ).forEach { (style, label) ->
                                 FilterChip(
                                     selected = prefs.feedbackStyle == style,
-                                    onClick = { launchDurableIo(app.applicationScope) { prefsRepo.setFeedbackStyle(style) } },
+                                    onClick = { launchRootIo("set_feedback_style") { prefsRepo.setFeedbackStyle(style) } },
                                     label = { Text(label) },
                                 )
                             }
@@ -433,7 +437,7 @@ fun RootCenterScreen(
             selectedId = targetLedger?.id,
             onSelect = { ledger ->
                 showLedgerPicker = false
-                launchDurableIo(app.applicationScope) { prefsRepo.setAutoCaptureLedgerId(ledger.id) }
+                launchRootIo("set_capture_ledger") { prefsRepo.setAutoCaptureLedgerId(ledger.id) }
             },
             onDismiss = { showLedgerPicker = false },
         )

@@ -251,4 +251,8 @@ class RoomRecognitionTaskPort(
     /** Recent task stream for the Root Center diagnostics card. */
     fun observeRecent(limit: Int = 5): Flow<List<RecognitionTask>> =
         dao.observeRecent(limit.coerceAtLeast(0)).map { rows -> rows.map { it.toDomain() } }
+
+    /** One-shot recent task snapshot for Zero-PII diagnostic bundle exports. */
+    suspend fun getRecent(limit: Int = 50): List<RecognitionTask> =
+        dao.getRecent(limit.coerceAtLeast(0)).map { it.toDomain() }
 }

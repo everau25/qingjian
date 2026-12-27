@@ -44,6 +44,7 @@ internal object RootCenterDiagActions {
             }
         }
         val events = data.diagnosticRepository.getRecent(300)
+        val recentTasks = data.recognitionTaskPort.getRecent(DiagnosticBundleExporter.MAX_RECOGNITION_TASKS)
         val crashEntries = app.crashLogStore.readAll()
         val rootStatus = DiagnosticRootStatus(
             authorized = snap.rootGranted,
@@ -68,6 +69,7 @@ internal object RootCenterDiagActions {
             diagnosticEvents = events,
             recentCrashes = crashEntries,
             fullRedaction = true,
+            recentRecognitionTasks = recentTasks,
         )
     }
 

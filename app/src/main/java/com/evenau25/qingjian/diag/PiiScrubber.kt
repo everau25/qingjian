@@ -66,7 +66,9 @@ object PiiScrubber {
             """account|accountName|name|user|username|phone|mobile|tel|email|idcard|card|cardNo|cardTail|card_tail|tail|pin|""" +
             """otp|passcode|verificationCode|verifyCode|smsCode|securityCode|authCode|""" +
             """pass|password|passwd|pwd|token|secret|cookie|auth|authorization|order|orderId|txid|""" +
-            """tradeNo|externalTxId|text|rawText|ocr|ocrText|address|title)\b|""" +
+            """tradeNo|externalTxId|text|rawText|ocr|ocrText|address|title|""" +
+            """amount|amountCents|amount_cents|balance|balanceCents|balance_cents|""" +
+            """discountCents|discount_cents|totalAmount|paidAmount|refundAmount|money|price)\b|""" +
             """(?:商户|商家|对方|收款方|付款方|备注|姓名|手机|手机号|电话|身份证|卡号|银行卡|卡?尾号(?:为|是)?|""" +
             """验证码|短信验证码|动态验证码|校验码|动态码|动态口令|确认码|安全码|""" +
             """密码|订单|订单号|单号|流水号|交易号|交易单号|金额|实付|实付款|地址))""" +
@@ -77,7 +79,9 @@ object PiiScrubber {
             """account|accountName|name|user|username|phone|mobile|tel|email|idcard|card|cardNo|cardTail|card_tail|tail|pin|""" +
             """otp|passcode|verificationCode|verifyCode|smsCode|securityCode|authCode|""" +
             """pass|password|passwd|pwd|token|secret|cookie|auth|authorization|order|orderId|txId|""" +
-            """tradeNo|externalTxId|text|rawText|ocr|ocrText|address|title|wechat|wechatId|wxid)")""" +
+            """tradeNo|externalTxId|text|rawText|ocr|ocrText|address|title|wechat|wechatId|wxid|""" +
+            """amount|amountCents|amount_cents|balance|balanceCents|balance_cents|""" +
+            """discountCents|discount_cents|totalAmount|paidAmount|refundAmount|money|price)")""" +
             """(\s*:\s*)("(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?)""",
     )
     private val sensitiveJsonKeys: Set<String> = setOf(
@@ -89,6 +93,8 @@ object PiiScrubber {
         "pass", "password", "passwd", "pwd", "token", "secret", "cookie", "auth",
         "authorization", "order", "orderid", "txid", "tradeno", "externaltxid",
         "text", "rawtext", "ocr", "ocrtext", "address", "title", "wechat", "wechatid", "wxid",
+        "amount", "amountcents", "amount_cents", "balance", "balancecents", "balance_cents",
+        "discountcents", "discount_cents", "totalamount", "paidamount", "refundamount", "money", "price",
         "商户", "商家", "对方", "收款方", "付款方", "备注", "姓名", "手机", "手机号",
         "电话", "身份证", "卡号", "银行卡", "尾号", "卡尾号", "微信号", "密码",
         "验证码", "短信验证码", "动态验证码", "校验码", "动态码", "动态口令", "确认码", "安全码",

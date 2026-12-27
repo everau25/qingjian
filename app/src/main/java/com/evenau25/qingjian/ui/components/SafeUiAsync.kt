@@ -10,6 +10,9 @@ import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.net.Uri
 import android.os.OperationCanceledException
+import android.util.Log
+import com.evenau25.qingjian.capture.CaptureDiagnosticSink
+import com.evenau25.qingjian.formatSanitizedErrorJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -271,20 +274,35 @@ internal fun <T> runDurableForUi(
 }
 
 /**
- * Launches durable fire-and-forget persistence/sync work inside [appScope] so pressing Back
- * mid-toggle never cancels DataStore writes or `RootCaptureService` synchronization.
+ * Launches durable persistence/sync work inside [appScope] so pressing Back mid-toggle never
+ * cancels DataStore writes or `RootCaptureService` synchronization. Never swallows unexpected
+ * exceptions silently: rethrows [CancellationException] and records Zero-PII diagnostics.
  */
 internal fun launchDurableIo(
     appScope: CoroutineScope,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    diagnostics: CaptureDiagnosticSink? = null,
+    stage: String = "ui_durable_io",
+    onError: ((Throwable) -> Unit)? = null,
     block: suspend () -> Unit,
 ): Job = appScope.launch(dispatcher) {
     try {
         block()
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: Throwable) {
-        // Callers needing UI feedback use runDurableForUi / DurableOperationGate.
+    } catch (error: Throwable) {
+        val detail = formatSanitizedErrorJson(error, stage)
+        try {
+            diagnostics?.recordEvent("ui", stage, "error", detail)
+        } catch (diagCancelled: CancellationException) {
+            throw diagCancelled
+        } catch (diagErr: Throwable) {
+            runCatching { Log.w("QingJianUiIo", "$detail (${diagErr.javaClass.simpleName})") }
+        }
+        onError?.invoke(error)
+        if (diagnostics == null && onError == null) {
+            runCatching { Log.w("QingJianUiIo", detail) }
+        }
     }
 }
 

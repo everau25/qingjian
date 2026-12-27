@@ -14,6 +14,7 @@ import com.evenau25.qingjian.BuildConfig
 import com.evenau25.qingjian.core.ColorOsGuidance
 import com.evenau25.qingjian.data.AtomicFileWriter
 import com.evenau25.qingjian.domain.model.DiagnosticEvent
+import com.evenau25.qingjian.domain.model.RecognitionTask
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -69,6 +70,21 @@ data class SanitizedDiagnosticEvent(
     val detailsJson: String,
 )
 
+/** Zero-PII summary of a `recognition_tasks` row (omits `paymentIdentity` and scrubs all free text/JSON). */
+@Serializable
+data class SanitizedRecognitionTaskSummary(
+    val id: Long,
+    val source: String,
+    val origin: String,
+    val status: String,
+    val message: String,
+    val hasTransaction: Boolean,
+    val allowIncome: Boolean,
+    val createdAtMs: Long,
+    val updatedAtMs: Long,
+    val diagnosticJson: String,
+)
+
 @Serializable
 data class DiagnosticBundle(
     val schemaVersion: Int = SCHEMA_VERSION,
@@ -80,6 +96,7 @@ data class DiagnosticBundle(
     val recentTrace: List<String>,
     val diagnosticEvents: List<SanitizedDiagnosticEvent>,
     val recentCrashes: List<CrashLogEntry>,
+    val recentRecognitionTasks: List<SanitizedRecognitionTaskSummary> = emptyList(),
 ) {
     companion object {
         const val SCHEMA_VERSION: Int = 1
@@ -109,6 +126,7 @@ class DiagnosticBundleExporter(
         recentCrashes: List<CrashLogEntry>,
         fullRedaction: Boolean = true,
         extraSensitiveTerms: Iterable<String> = emptyList(),
+        recentRecognitionTasks: List<RecognitionTask> = emptyList(),
     ): DiagnosticBundle {
         val safeRoot = rootStatus.copy(
             healthStatus = ColorOsGuidance.sanitize(rootStatus.healthStatus, 48),
@@ -147,6 +165,9 @@ class DiagnosticBundleExporter(
         val safeCrashes = recentCrashes.map { entry ->
             sanitizeCrashEntry(entry, fullRedaction, extraSensitiveTerms)
         }
+        val safeTasks = recentRecognitionTasks
+            .take(MAX_RECOGNITION_TASKS)
+            .map { task -> sanitizeRecognitionTask(task, fullRedaction, extraSensitiveTerms) }
         return DiagnosticBundle(
             exportedAtMs = clockMs(),
             fullRedaction = fullRedaction,
@@ -165,8 +186,40 @@ class DiagnosticBundleExporter(
             recentTrace = safeTrace,
             diagnosticEvents = safeEvents,
             recentCrashes = safeCrashes,
+            recentRecognitionTasks = safeTasks,
         )
     }
+
+    private fun sanitizeRecognitionTask(
+        task: RecognitionTask,
+        fullRedaction: Boolean,
+        extraSensitiveTerms: Iterable<String>,
+    ): SanitizedRecognitionTaskSummary = SanitizedRecognitionTaskSummary(
+        id = task.id,
+        source = ColorOsGuidance.sanitize(task.source.name, 32),
+        origin = PiiScrubber.scrub(
+            input = task.origin,
+            redactCjk = fullRedaction,
+            extraSensitiveTerms = extraSensitiveTerms,
+            maxLength = 96,
+        ),
+        status = ColorOsGuidance.sanitize(task.status.name, 32),
+        message = PiiScrubber.scrub(
+            input = task.message,
+            redactCjk = fullRedaction,
+            extraSensitiveTerms = extraSensitiveTerms,
+            maxLength = 200,
+        ),
+        hasTransaction = task.transactionId != null,
+        allowIncome = task.allowIncome,
+        createdAtMs = task.createdAtMs,
+        updatedAtMs = task.updatedAtMs,
+        diagnosticJson = PiiScrubber.scrubJson(
+            rawJson = task.diagnosticJson,
+            redactCjk = fullRedaction,
+            extraSensitiveTerms = extraSensitiveTerms,
+        ),
+    )
 
     private fun sanitizeCrashEntry(
         entry: CrashLogEntry,
@@ -256,6 +309,7 @@ class DiagnosticBundleExporter(
 
     companion object {
         const val DEFAULT_MAX_BUNDLES: Int = 5
+        const val MAX_RECOGNITION_TASKS: Int = 50
         private const val MAX_TRACE_LINES = 200
         private val BUNDLE_NAME_REGEX: Regex = Regex("""^qingjian-diag-(\d+)(?:-(\d+))?\.json$""")
         private val BUNDLE_NEWEST_FIRST: Comparator<File> = Comparator { a, b ->
