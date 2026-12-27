@@ -18,12 +18,16 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.property.Arb
+import io.kotest.property.arbitrary.double
 import io.kotest.property.arbitrary.element
+import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.of
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import org.junit.Test
 import java.text.Normalizer
 import java.time.Instant
+import kotlin.math.roundToInt
 
 class MeituanFamilyPropertyTest {
     private val nowMs = Instant.parse("2026-06-15T12:00:00Z").toEpochMilli()
@@ -343,4 +347,262 @@ class MeituanFamilyPropertyTest {
             diag.match!!.direction shouldBe Direction.EXPENSE
         }
     }
+
+    @Test
+    fun `U-2 Pinduoduo NewPageMaskActivity WeChat passwordless banner cross-check extracts paid amount discount and shields background prices`() =
+        runBugProperty(
+            bugId = "U-2",
+            testName = "pdd_mask_wechat_passwordless_banner_cross_check",
+        ) { config ->
+            val pddMaskActivity = "com.xunmeng.pinduoduo.activity.NewPageMaskActivity"
+            val freshnessArb = Arb.of("平刚刚<", "刚刚", "·刚刚⌄", "刚刚<", "刚刚∨")
+            val chargeVerbArb = Arb.of("已扣费", "已支付", "已付款")
+            val scaleArb = Arb.double(0.75..1.5).withEdgecases(0.75, 1.0, 1.5)
+
+            checkAll(
+                config,
+                SyntheticArbs.realisticBillCents().withEdgecases(1_525L, 990L, 12_800L),
+                SyntheticArbs.realisticBillCents().withEdgecases(2_453L, 100L, 5_000L),
+                freshnessArb,
+                chargeVerbArb,
+                scaleArb,
+                Arb.int(),
+            ) { paidCents, discountCents, freshnessToken, chargeVerb, scale, permSeed ->
+                val paidStr = Money.format(paidCents)
+                val discountStr = Money.format(discountCents)
+                val baseLines = listOf(
+                    LocalOcrLine(freshnessToken, left = 820, top = 165, right = 960, bottom = 205),
+                    LocalOcrLine("微信支付", left = 180, top = 165, right = 380, bottom = 208),
+                    LocalOcrLine("${chargeVerb}¥$paidStr", left = 180, top = 216, right = 480, bottom = 260),
+                    LocalOcrLine("本单已省${discountStr}元，拼多多累计为你省1659.07元", left = 120, top = 740, right = 960, bottom = 786),
+                    LocalOcrLine("承诺后天送达，超时必赔", left = 240, top = 820, right = 840, bottom = 862),
+                    LocalOcrLine("还差1人，赶快邀请好友来拼单吧", left = 180, top = 920, right = 900, bottom = 970),
+                    LocalOcrLine("微信好友", left = 200, top = 1080, right = 420, bottom = 1130),
+                    LocalOcrLine("QQ好友", left = 640, top = 1080, right = 840, bottom = 1130),
+                    LocalOcrLine("继续逛逛", left = 180, top = 1240, right = 460, bottom = 1300),
+                    LocalOcrLine("查看订单详情》", left = 560, top = 1240, right = 880, bottom = 1300),
+                    LocalOcrLine("百亿补贴爆款好物", left = 80, top = 1620, right = 460, bottom = 1664),
+                    LocalOcrLine("¥7.65", left = 80, top = 1680, right = 240, bottom = 1728),
+                    LocalOcrLine("¥20.4", left = 560, top = 1680, right = 720, bottom = 1728),
+                    LocalOcrLine("¥$paidStr", left = 560, top = 1790, right = 760, bottom = 1838),
+                    LocalOcrLine("大促价¥8.53", left = 80, top = 1860, right = 360, bottom = 1906),
+                    LocalOcrLine("券后¥9.9", left = 560, top = 1860, right = 780, bottom = 1906),
+                )
+
+                // 1. Live detection on NewPageMaskActivity with top WeChat Pay banner -> matched_expense.
+                val page = PaymentPage(
+                    packageName = PaymentApps.PINDUODUO,
+                    windowId = 74,
+                    activity = pddMaskActivity,
+                    texts = baseLines.map { it.text },
+                )
+                val diag = PaymentPageDetector.diagnose(page)
+                diag.reason shouldBe "matched_expense"
+                diag.match.shouldNotBeNull().amountCents shouldBe paidCents
+                diag.match!!.direction shouldBe Direction.EXPENSE
+                diag.signals.shouldNotBeNull().statusKind shouldBe "banner_cross_check"
+                diag.signals!!.hasBannerCrossCheck.shouldBeTrue()
+
+                // 2. Live auto OCR parsing extracts exact paid amount, 本单已省 discount, and 拼多多消费 merchant.
+                val parsedAuto = LocalOcrBillParser.parse(
+                    lines = baseLines,
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.PINDUODUO}",
+                ).shouldNotBeNull()
+                parsedAuto.amountCents shouldBe paidCents
+                parsedAuto.discountCents shouldBe discountCents
+                parsedAuto.merchant shouldBe "拼多多消费"
+                parsedAuto.category shouldBe "购物消费"
+                parsedAuto.direction shouldBe Direction.EXPENSE
+                parsedAuto.reliable.shouldBeTrue()
+
+                // 3. Manual screenshot parsing also works cleanly without grabbing background prices or banner text.
+                val parsedManual = LocalOcrBillParser.parse(
+                    lines = baseLines,
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = null,
+                    expenseOnly = false,
+                    origin = "manual:${PaymentApps.PINDUODUO}",
+                    automatic = false,
+                ).shouldNotBeNull()
+                parsedManual.amountCents shouldBe paidCents
+                parsedManual.discountCents shouldBe discountCents
+                parsedManual.merchant shouldBe "拼多多消费"
+                parsedManual.reliable.shouldBeTrue()
+
+                // 4. Scale + line-permutation invariance on geometric coordinates.
+                val transformed = baseLines.map { line ->
+                    LocalOcrLine(
+                        text = line.text,
+                        left = (line.left * scale).roundToInt(),
+                        top = (line.top * scale).roundToInt(),
+                        right = (line.right * scale).roundToInt(),
+                        bottom = (line.bottom * scale).roundToInt(),
+                    )
+                }.shuffled(kotlin.random.Random(permSeed))
+                val parsedShuffled = LocalOcrBillParser.parse(
+                    lines = transformed,
+                    width = (1080 * scale).roundToInt(),
+                    height = (2400 * scale).roundToInt(),
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.PINDUODUO}",
+                ).shouldNotBeNull()
+                parsedShuffled.amountCents shouldBe paidCents
+                parsedShuffled.discountCents shouldBe discountCents
+                parsedShuffled.merchant shouldBe "拼多多消费"
+
+                // 5. Split banner charge label + amount box (shuffled) and merged [2条]微信支付 banner both match.
+                val splitBannerLines = listOf(
+                    LocalOcrLine(freshnessToken, left = 820, top = 165, right = 960, bottom = 205),
+                    LocalOcrLine("微信支付", left = 180, top = 165, right = 380, bottom = 208),
+                    LocalOcrLine("已扣费", left = 180, top = 216, right = 310, bottom = 260),
+                    LocalOcrLine("¥$paidStr", left = 318, top = 214, right = 480, bottom = 260),
+                ) + baseLines.drop(3)
+                val splitDiag = PaymentPageDetector.diagnose(
+                    page.copy(texts = splitBannerLines.map { it.text }),
+                )
+                splitDiag.reason shouldBe "matched_expense"
+                splitDiag.match.shouldNotBeNull().amountCents shouldBe paidCents
+                val splitParsed = LocalOcrBillParser.parse(
+                    lines = splitBannerLines.shuffled(kotlin.random.Random(permSeed)),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.PINDUODUO}",
+                ).shouldNotBeNull()
+                splitParsed.amountCents shouldBe paidCents
+                splitParsed.discountCents shouldBe discountCents
+                splitParsed.merchant shouldBe "拼多多消费"
+
+                val mergedBannerTexts = listOf(freshnessToken, "[2条]微信支付：已扣费¥$paidStr") +
+                    baseLines.drop(3).map { it.text }
+                val mergedDiag = PaymentPageDetector.diagnose(page.copy(texts = mergedBannerTexts))
+                mergedDiag.reason shouldBe "matched_expense"
+                mergedDiag.match.shouldNotBeNull().amountCents shouldBe paidCents
+
+                // 6. Zero-discount order (no 本单已省, but 还差1人拼单 + 查看订单详情》) still matches with discountCents == 0.
+                val zeroDiscountLines = baseLines.filterNot { it.text.startsWith("本单已省") }
+                val zeroDiscountDiag = PaymentPageDetector.diagnose(
+                    page.copy(texts = zeroDiscountLines.map { it.text }),
+                )
+                zeroDiscountDiag.reason shouldBe "matched_expense"
+                zeroDiscountDiag.match.shouldNotBeNull().amountCents shouldBe paidCents
+                val zeroDiscountParsed = LocalOcrBillParser.parse(
+                    lines = zeroDiscountLines,
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.PINDUODUO}",
+                ).shouldNotBeNull()
+                zeroDiscountParsed.amountCents shouldBe paidCents
+                zeroDiscountParsed.discountCents shouldBe 0L
+                zeroDiscountParsed.merchant shouldBe "拼多多消费"
+
+                // 7. On-page explicit 实付款 or 支付成功 ¥XX ALWAYS wins over a different top banner amount.
+                val explicitPageCents = paidCents + 500L
+                val explicitPage = page.copy(
+                    texts = listOf(
+                        freshnessToken,
+                        "微信支付",
+                        "已扣费¥$paidStr",
+                        "支付成功",
+                        "实付款 ¥${Money.format(explicitPageCents)}",
+                        "本单已省${discountStr}元",
+                        "查看订单详情》",
+                    ),
+                )
+                val explicitDiag = PaymentPageDetector.diagnose(explicitPage)
+                explicitDiag.reason shouldBe "matched_expense"
+                explicitDiag.match.shouldNotBeNull().amountCents shouldBe explicitPageCents
+                val explicitParsed = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        LocalOcrLine(freshnessToken, 820, 165, 960, 205),
+                        LocalOcrLine("微信支付", 180, 165, 380, 208),
+                        LocalOcrLine("已扣费¥$paidStr", 180, 216, 480, 260),
+                        LocalOcrLine("支付成功", 380, 420, 680, 480),
+                        LocalOcrLine("实付款 ¥${Money.format(explicitPageCents)}", 300, 520, 760, 600),
+                        LocalOcrLine("本单已省${discountStr}元", 240, 680, 760, 728),
+                        LocalOcrLine("查看订单详情》", 380, 1020, 700, 1080),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.PINDUODUO}",
+                ).shouldNotBeNull()
+                explicitParsed.amountCents shouldBe explicitPageCents
+
+                // 8. Negative guards: stale banner, social-proof 刚刚, dismissed banner, non-WeChat sender,
+                // ordinary promo/assist popup, non-Mask activity, blocked headers, prohibited/refund screens.
+                PaymentPageDetector.detect(
+                    page.copy(texts = page.texts.map { if (it == freshnessToken) "5分钟前" else it }),
+                ).shouldBeNull()
+
+                PaymentPageDetector.detect(
+                    page.copy(texts = page.texts.map { if (it == freshnessToken) "刚刚有328人拼单" else it }),
+                ).shouldBeNull()
+
+                PaymentPageDetector.detect(
+                    page.copy(texts = baseLines.drop(3).map { it.text }),
+                ).shouldBeNull()
+
+                PaymentPageDetector.detect(
+                    page.copy(texts = page.texts.map { if (it == "微信支付") "系统消息" else it }),
+                ).shouldBeNull()
+
+                PaymentPageDetector.detect(
+                    page.copy(
+                        texts = listOf(
+                            freshnessToken,
+                            "微信支付",
+                            "已扣费¥$paidStr",
+                            "邀请好友助力领100元现金",
+                            "微信好友",
+                            "QQ好友",
+                            "继续逛逛",
+                        ),
+                    ),
+                ).shouldBeNull()
+
+                PaymentPageDetector.detect(
+                    page.copy(activity = "com.xunmeng.pinduoduo.activity.NewPageActivity"),
+                ).shouldBeNull()
+
+                listOf("商品详情", "订单详情", "购物车", "待付款", "去支付", "提交订单", "立即支付", "退款成功").forEach { blocker ->
+                    PaymentPageDetector.detect(
+                        page.copy(texts = listOf(blocker) + page.texts),
+                    ).shouldBeNull()
+                }
+
+                // Banner lines located down in page body (top > 0.35 * H) MUST NOT trigger parser override.
+                val bodyLocatedBannerLines = listOf(
+                    LocalOcrLine(freshnessToken, left = 820, top = 1480, right = 960, bottom = 1520),
+                    LocalOcrLine("微信支付", left = 180, top = 1480, right = 380, bottom = 1524),
+                    LocalOcrLine("已扣费¥$paidStr", left = 180, top = 1536, right = 480, bottom = 1580),
+                ) + baseLines.drop(3)
+                LocalOcrBillParser.parse(
+                    lines = bodyLocatedBannerLines,
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = null,
+                    expenseOnly = false,
+                    origin = "manual:${PaymentApps.PINDUODUO}",
+                    automatic = false,
+                ).shouldBeNull()
+            }
+        }
 }

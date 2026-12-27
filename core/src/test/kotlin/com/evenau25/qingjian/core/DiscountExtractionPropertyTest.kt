@@ -15,8 +15,10 @@ import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.element
+import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.long
 import io.kotest.property.arbitrary.of
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import org.junit.Test
 import java.time.Instant
@@ -653,6 +655,90 @@ class DiscountExtractionPropertyTest {
                 ).shouldNotBeNull()
                 noDiscountParsed.amountCents shouldBe actualCents
                 noDiscountParsed.discountCents shouldBe 0L
+            }
+        }
+
+    @Test
+    fun `U-2 PDD current-order 本单已省 ignores cumulative 累计已省 and handles multi-box split rows`() =
+        runBugProperty(
+            bugId = "U-2",
+            testName = "pdd_order_saved_ignores_cumulative_and_split_boxes",
+        ) { config ->
+            val cumulativePrefixArb = Arb.of(
+                "拼多多累计为你省",
+                "拼多多累计已省",
+                "累计已省",
+                "累计为你已省",
+                "历史已省",
+                "年度共省",
+                "全年已省",
+            )
+
+            checkAll(
+                config,
+                Arb.long(100L..50_000L).withEdgecases(1_525L),
+                Arb.long(1L..10_000L).withEdgecases(2_453L),
+                Arb.long(100_000L..999_999L).withEdgecases(165_907L),
+                cumulativePrefixArb,
+                Arb.int(),
+            ) { actualCents, discountCents, cumulativeCents, cumulativePrefix, permSeed ->
+                val actualStr = Money.format(actualCents)
+                val discountStr = Money.format(discountCents)
+                val cumulativeStr = Money.format(cumulativeCents)
+
+                // 1. Single-line 本单已省 + 累计已省/累计为你省 -> extracts ONLY 本单已省!
+                val singleLineParsed = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 360, 200, 280, 50),
+                        SyntheticArbs.ocrLine("实付款 ¥$actualStr", 300, 320, 440, 56),
+                        SyntheticArbs.ocrLine("本单已省${discountStr}元，${cumulativePrefix}${cumulativeStr}元", 120, 460, 840, 44),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.PINDUODUO}",
+                ).shouldNotBeNull()
+                singleLineParsed.amountCents shouldBe actualCents
+                singleLineParsed.discountCents shouldBe discountCents
+
+                // 2. Same-row 3-box split (shuffled!) -> still extracts exact 本单已省!
+                val splitRowLines = listOf(
+                    SyntheticArbs.ocrLine("支付成功", 360, 200, 280, 50),
+                    SyntheticArbs.ocrLine("实付款 ¥$actualStr", 300, 320, 440, 56),
+                    LocalOcrLine("本单已省", left = 120, top = 460, right = 280, bottom = 504),
+                    LocalOcrLine("${discountStr}元", left = 286, top = 460, right = 440, bottom = 504),
+                    LocalOcrLine("，${cumulativePrefix}${cumulativeStr}元", left = 444, top = 460, right = 940, bottom = 504),
+                ).shuffled(kotlin.random.Random(permSeed))
+                val splitRowParsed = LocalOcrBillParser.parse(
+                    lines = splitRowLines,
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.PINDUODUO}",
+                ).shouldNotBeNull()
+                splitRowParsed.amountCents shouldBe actualCents
+                splitRowParsed.discountCents shouldBe discountCents
+
+                // 3. Standalone cumulative-savings line WITHOUT 本单已省 MUST yield strictly 0L!
+                val cumulativeOnlyParsed = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 360, 200, 280, 50),
+                        SyntheticArbs.ocrLine("实付款 ¥$actualStr", 300, 320, 440, 56),
+                        SyntheticArbs.ocrLine("${cumulativePrefix}${cumulativeStr}元", 160, 460, 720, 44),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.PINDUODUO}",
+                ).shouldNotBeNull()
+                cumulativeOnlyParsed.amountCents shouldBe actualCents
+                cumulativeOnlyParsed.discountCents shouldBe 0L
             }
         }
 }

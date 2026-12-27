@@ -172,6 +172,69 @@
     }
   },
   {
+    "id": "pdd_mask_pos_wechat_passwordless_banner",
+    "description": "PDD NewPageMaskActivity WeChat passwordless popup uses top just-now WeChat Pay banner amount and extracts 本单已省 discount while shielding background prices",
+    "packageName": "com.xunmeng.pinduoduo",
+    "activity": "com.xunmeng.pinduoduo.activity.NewPageMaskActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "平刚刚<", "left": 820, "top": 165, "right": 960, "bottom": 205 },
+      { "text": "微信支付", "left": 180, "top": 165, "right": 380, "bottom": 208 },
+      { "text": "已扣费¥15.25", "left": 180, "top": 216, "right": 480, "bottom": 260 },
+      { "text": "本单已省24.53元，拼多多累计为你省1659.07元", "left": 120, "top": 740, "right": 960, "bottom": 786 },
+      { "text": "承诺后天送达，超时必赔", "left": 240, "top": 820, "right": 840, "bottom": 862 },
+      { "text": "还差1人，赶快邀请好友来拼单吧", "left": 180, "top": 920, "right": 900, "bottom": 970 },
+      { "text": "微信好友", "left": 200, "top": 1080, "right": 420, "bottom": 1130 },
+      { "text": "QQ好友", "left": 640, "top": 1080, "right": 840, "bottom": 1130 },
+      { "text": "继续逛逛", "left": 180, "top": 1240, "right": 460, "bottom": 1300 },
+      { "text": "查看订单详情》", "left": 560, "top": 1240, "right": 880, "bottom": 1300 },
+      { "text": "¥7.65", "left": 80, "top": 1680, "right": 240, "bottom": 1728 },
+      { "text": "¥20.4", "left": 560, "top": 1680, "right": 720, "bottom": 1728 },
+      { "text": "大促价¥8.53", "left": 80, "top": 1860, "right": 360, "bottom": 1906 },
+      { "text": "券后¥9.9", "left": 560, "top": 1860, "right": 780, "bottom": 1906 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "banner_cross_check"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 1525,
+      "discountCents": 2453,
+      "direction": "EXPENSE",
+      "merchant": "拼多多消费",
+      "category": "购物消费",
+      "reliable": true,
+      "timeExplicit": false,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:02:00"
+    }
+  },
+  {
+    "id": "pdd_mask_neg_banner_dismissed_bg_prices",
+    "description": "PDD NewPageMaskActivity after top WeChat Pay banner disappears never books background recommendation prices",
+    "packageName": "com.xunmeng.pinduoduo",
+    "activity": "com.xunmeng.pinduoduo.activity.NewPageMaskActivity",
+    "lines": [
+      { "text": "本单已省24.53元，拼多多累计为你省1659.07元", "left": 120, "top": 740, "right": 960, "bottom": 786 },
+      { "text": "承诺后天送达，超时必赔", "left": 240, "top": 820, "right": 840, "bottom": 862 },
+      { "text": "还差1人，赶快邀请好友来拼单吧", "left": 180, "top": 920, "right": 900, "bottom": 970 },
+      { "text": "微信好友", "left": 200, "top": 1080, "right": 420, "bottom": 1130 },
+      { "text": "QQ好友", "left": 640, "top": 1080, "right": 840, "bottom": 1130 },
+      { "text": "继续逛逛", "left": 180, "top": 1240, "right": 460, "bottom": 1300 },
+      { "text": "查看订单详情》", "left": 560, "top": 1240, "right": 880, "bottom": 1300 },
+      { "text": "¥7.65", "left": 80, "top": 1680, "right": 240, "bottom": 1728 },
+      { "text": "¥20.4", "left": 560, "top": 1680, "right": 720, "bottom": 1728 },
+      { "text": "大促价¥8.53", "left": 80, "top": 1860, "right": 360, "bottom": 1906 },
+      { "text": "券后¥9.9", "left": 560, "top": 1860, "right": 780, "bottom": 1906 }
+    ],
+    "expectDetect": {
+      "matched": false,
+      "reason": "no_expense_status"
+    }
+  },
+  {
     "id": "pdd_cashier_pos_flagship_stationery",
     "description": "PDD dedicated PayActivity with flagship stationery store and explicit payment timestamp",
     "packageName": "com.xunmeng.pinduoduo",

@@ -179,7 +179,7 @@ object LocalOcrBillParser {
         val manualAmount = payLaterPrice
             ?: if (hasManualTotal) {
                 OcrFieldExtractor.uniqueLabeledAmount(manualLines, manualTotal, ::fieldLabel)
-            } else if (originPkg in meituanApps && platformHints?.preferredAmountCents != null) {
+            } else if (platformHints?.preferredAmountCents != null) {
                 platformHints.preferredAmountCents
             } else {
                 OcrFieldExtractor.agreedAmount(clean, explicitPaidTotal, genericAmountLabel, header?.second, ::fieldLabel)
@@ -237,7 +237,10 @@ object LocalOcrBillParser {
         if (expenseOnly && (direction == Direction.INCOME || isRefund)) return null
 
         val reasons = mutableListOf<String>()
-        val merchantHeader = if (!isRefund && originPkg in ecommerceApps && total != null && total > 0 && header != null && header.second != total) {
+        val suppressPddBannerHeader = originPkg == PaymentApps.PINDUODUO && platformHints?.preferredAmountCents != null
+        val merchantHeader = if (suppressPddBannerHeader ||
+            (!isRefund && originPkg in ecommerceApps && total != null && total > 0 && header != null && header.second != total)
+        ) {
             null
         } else {
             header

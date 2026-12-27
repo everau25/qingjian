@@ -55,15 +55,21 @@ internal object OcrDiscountExtractor {
     private val negativeSign = Regex("[-−]\\s*(?:人民币|RMB|CNY)?[¥￥Y]?\\s*[0-9]")
 
     // Tier 1A: authoritative single-value total discount summary lines (incl. inline paired "已优惠¥X 实付¥A").
+    private const val NON_CUMULATIVE_SUMMARY_PREFIX =
+        "(?<!累计)(?<!历史)(?<!年度)(?<!全年)(?<!累计为你)(?<!累计帮你)(?<!历史为你)(?<!年度为你)(?<!全年为你)"
     private val summaryPrefixLabel = Regex(
-        "^(?:已优惠|共优惠|优惠合计|总优惠|合计优惠|优惠总额|共减|已减|已省|共省|本单已省|本单优惠|本单共减|优惠明细|优惠金额|总计优惠)[：:]?",
+        "^(?:本单已省|本单共省|本单已优惠|本单共优惠|本单优惠|本单已减|本单共减|" +
+            "已优惠|共优惠|优惠合计|总优惠|合计优惠|优惠总额|共减|已减|已省|共省|优惠明细|优惠金额|总计优惠)[：:]?",
     )
     private val inlineSummaryPattern = Regex(
-        "(?:已优惠|共优惠|优惠合计|总优惠|合计优惠|优惠总额|共减|已减|已省|共省|本单已省|本单优惠|本单共减|优惠明细|优惠金额|总计优惠)[：:]?$CURRENCY_OR_YUAN_TOKEN(?![0-9.])",
+        "$NON_CUMULATIVE_SUMMARY_PREFIX(?:本单已省|本单共省|本单已优惠|本单共优惠|本单优惠|本单已减|本单共减|" +
+            "已优惠|共优惠|优惠合计|总优惠|合计优惠|优惠总额|共减|已减|已省|共省|优惠明细|优惠金额|总计优惠)[：:]?$CURRENCY_OR_YUAN_TOKEN(?![0-9.])",
     )
     private val inlineSummaryUnsignedPattern = Regex(
-        "(?:已优惠|共优惠|优惠合计|总优惠|合计优惠|优惠总额|共减|已减|已省|共省|本单已省|本单优惠|本单共减|优惠金额)[：:]?\\s*[-−]?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.([0-9]{1,2}))?(?![0-9.%折张次笔])",
+        "$NON_CUMULATIVE_SUMMARY_PREFIX(?:本单已省|本单共省|本单已优惠|本单共优惠|本单优惠|本单已减|本单共减|" +
+            "已优惠|共优惠|优惠合计|总优惠|合计优惠|优惠总额|共减|已减|已省|共省|优惠金额)[：:]?\\s*[-−]?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.([0-9]{1,2}))?(?![0-9.%折张次笔])",
     )
+    private val leadingSummaryMoneyPattern = Regex("^$CURRENCY_OR_YUAN_TOKEN(?![0-9.])")
 
     // Tier 1B: single payment-side applied discount rows & "优惠说明" prose rows.
     private val paymentDiscountPrefixLabel = Regex(
@@ -176,8 +182,12 @@ internal object OcrDiscountExtractor {
                                 }
                         } else {
                             adjacentValue(lines, index, line, isFieldLabel)?.let { adj ->
-                                if (!isRejectedLine(adj.filterNot(Char::isWhitespace))) {
+                                val compactAdj = adj.filterNot(Char::isWhitespace)
+                                if (!isRejectedLine(compactAdj)) {
                                     parseSafeMoney(adj)?.let { if (it > 0L) found.add(it) }
+                                        ?: leadingSummaryMoneyPattern.find(compactAdj)?.let { lm ->
+                                            parseMatchAmount(lm)?.let { if (it > 0L) found.add(it) }
+                                        }
                                 }
                             }
                         }
