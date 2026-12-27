@@ -25,6 +25,7 @@ import com.evenau25.qingjian.domain.model.RecognitionTask
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.model.normalizeAccountName
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.AppLockRepositoryPort
@@ -43,6 +44,7 @@ import com.evenau25.qingjian.domain.port.RecognitionTaskPort
 import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
+import com.evenau25.qingjian.domain.port.TrashedTransactionRepositoryPort
 import com.evenau25.qingjian.domain.usecase.BackupRestoreUseCase
 import com.evenau25.qingjian.domain.usecase.CapturePipelineUseCase
 import com.evenau25.qingjian.domain.usecase.CommitTransactionUseCase
@@ -126,6 +128,7 @@ data class FakeDatabaseSnapshot(
     val diagnostics: List<DiagnosticEvent>,
     val recognitionTasks: Map<Long, RecognitionTask>,
     val merchantRules: Map<Long, MerchantRule> = emptyMap(),
+    val trashedTransactions: Map<Long, TrashedTransaction> = emptyMap(),
 )
 
 /**
@@ -157,6 +160,7 @@ class FakeDomainDatabase {
     internal val recognitionTasks = LinkedHashMap<Long, RecognitionTask>()
     internal val recognitionImages = LinkedHashMap<Long, ByteArray>()
     internal val merchantRules = LinkedHashMap<Long, MerchantRule>()
+    internal val trashedTransactions = LinkedHashMap<Long, TrashedTransaction>()
 
     /** If non-null, decrements on each write operation and throws [SimulatedDbFailureException] on reaching 0. */
     var failAfterWrites: Int? = null
@@ -203,6 +207,7 @@ class FakeDomainDatabase {
     val diagnosticRepo: FakeDiagnosticRepository = FakeDiagnosticRepository(this)
     val recognitionTaskRepo: FakeRecognitionTaskRepository = FakeRecognitionTaskRepository(this)
     val merchantRuleRepo: FakeMerchantRuleRepository = FakeMerchantRuleRepository(this)
+    val trashRepo: FakeTrashedTransactionRepository = FakeTrashedTransactionRepository(this)
 
     fun snapshot(): FakeDatabaseSnapshot = FakeDatabaseSnapshot(
         nextId = nextId,
@@ -219,6 +224,7 @@ class FakeDomainDatabase {
         diagnostics = diagnostics.toList(),
         recognitionTasks = LinkedHashMap(recognitionTasks),
         merchantRules = LinkedHashMap(merchantRules),
+        trashedTransactions = LinkedHashMap(trashedTransactions),
     )
 
     fun restore(snap: FakeDatabaseSnapshot) {
@@ -236,6 +242,7 @@ class FakeDomainDatabase {
         diagnostics.clear(); diagnostics.addAll(snap.diagnostics)
         recognitionTasks.clear(); recognitionTasks.putAll(snap.recognitionTasks)
         merchantRules.clear(); merchantRules.putAll(snap.merchantRules)
+        trashedTransactions.clear(); trashedTransactions.putAll(snap.trashedTransactions)
         bump()
     }
 
@@ -300,6 +307,7 @@ class FakeDomainDatabase {
             importBatchRepo = importBatchRepo,
             captureEventRepo = captureEventRepo,
             clearRecognitionTasks = { recognitionTaskRepo.clearAll() },
+            clearTrashedTransactions = { trashRepo.clearAll() },
         )
         val capture = CapturePipelineUseCase(
             txRunner = txRunner,
@@ -327,6 +335,9 @@ class FakeDomainDatabase {
             commitTransaction = commit,
             capturePipeline = capture,
             clock = clock,
+            identityRepo = identityRepo,
+            importBatchRepo = importBatchRepo,
+            trashRepo = trashRepo,
         )
         return DomainTestFixture(this, clock, commit, reconcile, stats, recurring, importer, backup, capture, manage)
     }
@@ -979,4 +990,52 @@ class FakeMerchantRuleRepository(private val db: FakeDomainDatabase) : MerchantR
         db.merchantRules.clear()
         db.bump()
     }
+}
+
+class FakeTrashedTransactionRepository(private val db: FakeDomainDatabase) : TrashedTransactionRepositoryPort {
+    override fun observeAll(): Flow<List<TrashedTransaction>> = db.observe { sorted() }
+
+    override suspend fun getAll(): List<TrashedTransaction> = sorted()
+
+    override suspend fun getById(id: Long): TrashedTransaction? = db.trashedTransactions[id]
+
+    override suspend fun findLatestByUid(uid: String): TrashedTransaction? =
+        sorted().firstOrNull { it.uid == uid }
+
+    override suspend fun insert(item: TrashedTransaction): Long {
+        db.beforeWrite("trashed_transactions", "insert")
+        val id = db.allocId(item.id)
+        db.trashedTransactions[id] = item.copy(id = id)
+        db.bump()
+        return id
+    }
+
+    override suspend fun deleteById(id: Long) {
+        db.beforeWrite("trashed_transactions", "delete")
+        db.trashedTransactions.remove(id)
+        db.bump()
+    }
+
+    override suspend fun purgeOlderThan(cutoffMs: Long): Int {
+        db.beforeWrite("trashed_transactions", "purge")
+        val expiredIds = db.trashedTransactions.values
+            .filter { it.deletedAtMs < cutoffMs }
+            .map { it.id }
+        expiredIds.forEach { db.trashedTransactions.remove(it) }
+        if (expiredIds.isNotEmpty()) db.bump()
+        return expiredIds.size
+    }
+
+    override suspend fun clearAll(): Int {
+        db.beforeWrite("trashed_transactions", "clear")
+        val count = db.trashedTransactions.size
+        db.trashedTransactions.clear()
+        if (count > 0) db.bump()
+        return count
+    }
+
+    private fun sorted(): List<TrashedTransaction> =
+        db.trashedTransactions.values.sortedWith(
+            compareByDescending<TrashedTransaction> { it.deletedAtMs }.thenByDescending { it.id },
+        )
 }

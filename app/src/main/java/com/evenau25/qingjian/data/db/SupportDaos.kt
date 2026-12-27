@@ -177,3 +177,30 @@ interface MerchantRuleDao {
     @Query("DELETE FROM merchant_rules")
     suspend fun clearAll()
 }
+
+@Dao
+interface TrashedTransactionDao {
+    @Query("SELECT * FROM trashed_transactions ORDER BY deleted_at_ms DESC, id DESC")
+    fun observeAll(): Flow<List<TrashedTransactionEntity>>
+
+    @Query("SELECT * FROM trashed_transactions ORDER BY deleted_at_ms DESC, id DESC")
+    suspend fun getAll(): List<TrashedTransactionEntity>
+
+    @Query("SELECT * FROM trashed_transactions WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): TrashedTransactionEntity?
+
+    @Query("SELECT * FROM trashed_transactions WHERE uid = :uid ORDER BY deleted_at_ms DESC, id DESC LIMIT 1")
+    suspend fun findLatestByUid(uid: String): TrashedTransactionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insert(entity: TrashedTransactionEntity): Long
+
+    @Query("DELETE FROM trashed_transactions WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM trashed_transactions WHERE deleted_at_ms < :cutoffMs")
+    suspend fun purgeOlderThan(cutoffMs: Long): Int
+
+    @Query("DELETE FROM trashed_transactions")
+    suspend fun clearAll(): Int
+}

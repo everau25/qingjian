@@ -62,6 +62,9 @@ data object RecurringManageRoute : AppRoute
 data object MerchantRuleManageRoute : AppRoute
 
 @Serializable
+data object TrashBinRoute : AppRoute
+
+@Serializable
 data object DataBackupImportRoute : AppRoute
 
 @Serializable

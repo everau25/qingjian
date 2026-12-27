@@ -19,16 +19,19 @@ import com.evenau25.qingjian.data.db.IdentityDao
 import com.evenau25.qingjian.data.db.MerchantRuleDao
 import com.evenau25.qingjian.data.db.QingJianDatabase
 import com.evenau25.qingjian.data.db.TransactionIdentityEntity
+import com.evenau25.qingjian.data.db.TrashedTransactionDao
 import com.evenau25.qingjian.data.db.toDomain
 import com.evenau25.qingjian.data.db.toEntity
 import com.evenau25.qingjian.domain.model.ChannelDefaultAccount
 import com.evenau25.qingjian.domain.model.DiagnosticEvent
 import com.evenau25.qingjian.domain.model.MerchantRule
+import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.port.CaptureEventRepositoryPort
 import com.evenau25.qingjian.domain.port.ChannelDefaultRepositoryPort
 import com.evenau25.qingjian.domain.port.DiagnosticRepositoryPort
 import com.evenau25.qingjian.domain.port.IdentityRepositoryPort
 import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
+import com.evenau25.qingjian.domain.port.TrashedTransactionRepositoryPort
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -156,4 +159,28 @@ class RoomMerchantRuleRepository(
     override suspend fun deleteById(id: Long) = dao.deleteById(id)
 
     override suspend fun clearAll() = dao.clearAll()
+}
+
+class RoomTrashedTransactionRepository(
+    private val dao: TrashedTransactionDao,
+) : TrashedTransactionRepositoryPort {
+    constructor(database: QingJianDatabase) : this(database.trashedTransactionDao())
+
+    override fun observeAll(): Flow<List<TrashedTransaction>> =
+        dao.observeAll().map { rows -> rows.map { it.toDomain() } }
+
+    override suspend fun getAll(): List<TrashedTransaction> = dao.getAll().map { it.toDomain() }
+
+    override suspend fun getById(id: Long): TrashedTransaction? = dao.getById(id)?.toDomain()
+
+    override suspend fun findLatestByUid(uid: String): TrashedTransaction? =
+        dao.findLatestByUid(uid)?.toDomain()
+
+    override suspend fun insert(item: TrashedTransaction): Long = dao.insert(item.toEntity())
+
+    override suspend fun deleteById(id: Long) = dao.deleteById(id)
+
+    override suspend fun purgeOlderThan(cutoffMs: Long): Int = dao.purgeOlderThan(cutoffMs)
+
+    override suspend fun clearAll(): Int = dao.clearAll()
 }

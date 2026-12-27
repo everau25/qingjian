@@ -61,6 +61,7 @@ class BackupRestoreUseCase(
     private val importBatchRepo: ImportBatchRepositoryPort? = null,
     private val captureEventRepo: CaptureEventRepositoryPort? = null,
     private val clearRecognitionTasks: (suspend () -> Unit)? = null,
+    private val clearTrashedTransactions: (suspend () -> Unit)? = null,
 ) {
     suspend fun exportSnapshot(appVersion: String = ""): QingJianBackupSnapshot {
         val snapshot = BackupSnapshotMapper.toSnapshot(
@@ -316,6 +317,7 @@ class BackupRestoreUseCase(
     private suspend fun clearAllTablesInDependencyOrder() {
         identityRepo.clearAll()
         clearRecognitionTasks?.invoke()
+        clearTrashedTransactions?.invoke()
         captureEventRepo?.clearAll()
         txRepo.clearAll()
         importBatchRepo?.clearAll()

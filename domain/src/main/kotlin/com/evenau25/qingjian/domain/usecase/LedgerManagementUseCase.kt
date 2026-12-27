@@ -16,6 +16,7 @@ import com.evenau25.qingjian.domain.model.DomainConstraintException
 import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.RecurringRule
+import com.evenau25.qingjian.domain.model.TRASH_RETENTION_MS
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
@@ -23,12 +24,15 @@ import com.evenau25.qingjian.domain.port.BudgetRepositoryPort
 import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
 import com.evenau25.qingjian.domain.port.ChannelDefaultRepositoryPort
 import com.evenau25.qingjian.domain.port.ClockPort
+import com.evenau25.qingjian.domain.port.IdentityRepositoryPort
+import com.evenau25.qingjian.domain.port.ImportBatchRepositoryPort
 import com.evenau25.qingjian.domain.port.LedgerRepositoryPort
 import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
 import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
 import com.evenau25.qingjian.domain.port.SystemClockPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
+import com.evenau25.qingjian.domain.port.TrashedTransactionRepositoryPort
 import java.util.Locale
 import java.util.UUID
 
@@ -50,6 +54,9 @@ class LedgerManagementUseCase(
     private val commitTransaction: CommitTransactionUseCase,
     private val capturePipeline: CapturePipelineUseCase,
     private val clock: ClockPort = SystemClockPort,
+    private val identityRepo: IdentityRepositoryPort? = null,
+    private val importBatchRepo: ImportBatchRepositoryPort? = null,
+    private val trashRepo: TrashedTransactionRepositoryPort? = null,
 ) {
     suspend fun saveTransaction(draft: TransactionDraft, editTransactionId: Long?): Transaction =
         saveTransactionWithLearning(
@@ -71,37 +78,68 @@ class LedgerManagementUseCase(
     suspend fun deleteTransactionWithSnapshot(txId: Long): Transaction = txRunner.inTransaction {
         val snapshot = txRepo.getById(txId)
             ?: throw DomainValidationException("账单不存在或已被删除")
+        if (trashRepo != null) {
+            archiveTransactionToTrashInTx(
+                tx = snapshot,
+                nowMs = clock.nowMillis(),
+                ledgerRepo = ledgerRepo,
+                accountRepo = accountRepo,
+                categoryRepo = categoryRepo,
+                txRepo = txRepo,
+                identityRepo = identityRepo,
+                trashRepo = trashRepo,
+            )
+        }
         commitTransaction.deleteInTransaction(txId, cascadeRefunds = false)
         snapshot
     }
 
-    suspend fun restoreTransaction(tx: Transaction): Transaction =
-        commitTransaction.add(
-            TransactionDraft(
-                uid = tx.uid,
-                ledgerId = tx.ledgerId,
-                type = tx.type,
-                amountCents = tx.amountCents,
-                categoryId = tx.categoryId,
-                accountId = tx.accountId,
-                toAccountId = tx.toAccountId,
-                refundOfId = tx.refundOfId,
-                merchant = tx.merchant,
-                note = tx.note,
-                occurredAtMs = tx.occurredAtMs,
-                timeExplicit = tx.timeExplicit,
-                source = tx.source,
-                origin = tx.origin,
-                externalTxId = tx.externalTxId,
-                externalRefundId = tx.externalRefundId,
-                reviewState = tx.reviewState,
-                duplicateOfId = tx.duplicateOfId,
-                recurringRuleId = tx.recurringRuleId,
-                recurringDueDay = tx.recurringDueDay,
-                importBatchId = tx.importBatchId,
-                discountCents = tx.discountCents,
-            ),
+    suspend fun restoreTransaction(tx: Transaction): Transaction = txRunner.inTransaction {
+        val trashed = trashRepo?.findLatestByUid(tx.uid)
+        if (trashRepo != null && trashed != null) {
+            return@inTransaction restoreTrashedTransactionInTx(
+                item = trashed,
+                ledgerRepo = ledgerRepo,
+                accountRepo = accountRepo,
+                categoryRepo = categoryRepo,
+                recurringRepo = recurringRepo,
+                importBatchRepo = importBatchRepo,
+                txRepo = txRepo,
+                trashRepo = trashRepo,
+                commitTransaction = commitTransaction,
+            )
+        }
+        commitTransaction.addInTransaction(tx.toReviewStateDraft(tx.reviewState))
+    }
+
+    suspend fun restoreFromTrash(trashId: Long): Transaction = txRunner.inTransaction {
+        val repo = trashRepo ?: throw DomainValidationException("回收站未就绪")
+        val item = repo.getById(trashId)
+            ?: throw DomainValidationException("回收站记录不存在或已被清理")
+        restoreTrashedTransactionInTx(
+            item = item,
+            ledgerRepo = ledgerRepo,
+            accountRepo = accountRepo,
+            categoryRepo = categoryRepo,
+            recurringRepo = recurringRepo,
+            importBatchRepo = importBatchRepo,
+            txRepo = txRepo,
+            trashRepo = repo,
+            commitTransaction = commitTransaction,
         )
+    }
+
+    suspend fun deleteTrashedPermanently(trashId: Long) {
+        trashRepo?.deleteById(trashId)
+    }
+
+    suspend fun emptyTrash(): Int = trashRepo?.clearAll() ?: 0
+
+    suspend fun purgeExpiredTrash(retentionMs: Long = TRASH_RETENTION_MS): Int {
+        val repo = trashRepo ?: return 0
+        val cutoffMs = (clock.nowMillis() - retentionMs).coerceAtLeast(0L)
+        return repo.purgeOlderThan(cutoffMs)
+    }
 
     suspend fun deleteTransactionsBatch(ids: Set<Long>): Int {
         if (ids.isEmpty()) return 0
@@ -109,8 +147,21 @@ class LedgerManagementUseCase(
             val loaded = ids.mapNotNull { txRepo.getById(it) }
             val ordered = loaded.filter { it.type == TransactionKind.REFUND } +
                 loaded.filter { it.type != TransactionKind.REFUND }
+            val nowMs = clock.nowMillis()
             var count = 0
             for (tx in ordered) {
+                if (trashRepo != null) {
+                    archiveTransactionToTrashInTx(
+                        tx = tx,
+                        nowMs = nowMs,
+                        ledgerRepo = ledgerRepo,
+                        accountRepo = accountRepo,
+                        categoryRepo = categoryRepo,
+                        txRepo = txRepo,
+                        identityRepo = identityRepo,
+                        trashRepo = trashRepo,
+                    )
+                }
                 if (commitTransaction.deleteInTransaction(tx.id, cascadeRefunds = false)) {
                     count += 1
                 }

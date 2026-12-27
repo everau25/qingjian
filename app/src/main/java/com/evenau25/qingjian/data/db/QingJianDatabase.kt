@@ -63,7 +63,53 @@ object RoomMigrations {
         }
     }
 
-    val ALL: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+    val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS `trashed_transactions` (" +
+                    "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                    "`uid` TEXT NOT NULL, " +
+                    "`ledger_id` INTEGER NOT NULL, " +
+                    "`ledger_name_snapshot` TEXT NOT NULL DEFAULT '', " +
+                    "`type` TEXT NOT NULL, " +
+                    "`amount_cents` INTEGER NOT NULL, " +
+                    "`discount_cents` INTEGER NOT NULL DEFAULT 0, " +
+                    "`category_id` INTEGER, " +
+                    "`category_name_snapshot` TEXT NOT NULL DEFAULT '', " +
+                    "`account_id` INTEGER, " +
+                    "`account_name_snapshot` TEXT NOT NULL DEFAULT '', " +
+                    "`to_account_id` INTEGER, " +
+                    "`to_account_name_snapshot` TEXT NOT NULL DEFAULT '', " +
+                    "`refund_of_id` INTEGER, " +
+                    "`refund_of_uid` TEXT, " +
+                    "`merchant` TEXT NOT NULL DEFAULT '', " +
+                    "`note` TEXT NOT NULL DEFAULT '', " +
+                    "`occurred_at_ms` INTEGER NOT NULL, " +
+                    "`time_explicit` INTEGER NOT NULL DEFAULT 1, " +
+                    "`source` TEXT NOT NULL, " +
+                    "`origin` TEXT NOT NULL DEFAULT '', " +
+                    "`external_tx_id` TEXT, " +
+                    "`external_refund_id` TEXT, " +
+                    "`review_state` TEXT NOT NULL DEFAULT 'POSTED', " +
+                    "`duplicate_of_id` INTEGER, " +
+                    "`recurring_rule_id` INTEGER, " +
+                    "`recurring_due_day` INTEGER, " +
+                    "`import_batch_id` INTEGER, " +
+                    "`identities_serialized` TEXT NOT NULL DEFAULT '', " +
+                    "`deleted_at_ms` INTEGER NOT NULL)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `idx_trashed_tx_deleted_at` " +
+                    "ON `trashed_transactions` (`deleted_at_ms` DESC, `id` DESC)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `idx_trashed_tx_uid` " +
+                    "ON `trashed_transactions` (`uid`)",
+            )
+        }
+    }
+
+    val ALL: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 }
 
 @Database(
@@ -81,6 +127,7 @@ object RoomMigrations {
         CaptureEventEntity::class,
         DiagnosticEventEntity::class,
         MerchantRuleEntity::class,
+        TrashedTransactionEntity::class,
     ],
     version = QingJianDatabase.SCHEMA_VERSION,
     exportSchema = true,
@@ -99,10 +146,11 @@ abstract class QingJianDatabase : RoomDatabase() {
     abstract fun captureEventDao(): CaptureEventDao
     abstract fun diagnosticEventDao(): DiagnosticEventDao
     abstract fun merchantRuleDao(): MerchantRuleDao
+    abstract fun trashedTransactionDao(): TrashedTransactionDao
 
     companion object {
         const val DB_NAME: String = "qingjian.db"
-        const val SCHEMA_VERSION: Int = 4
+        const val SCHEMA_VERSION: Int = 5
 
         fun open(
             context: Context,

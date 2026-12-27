@@ -32,6 +32,7 @@ import com.evenau25.qingjian.data.repo.RoomRecognitionTaskPort
 import com.evenau25.qingjian.data.repo.RoomRecurringRepository
 import com.evenau25.qingjian.data.repo.RoomTransactionRepository
 import com.evenau25.qingjian.data.repo.RoomTransactionRunner
+import com.evenau25.qingjian.data.repo.RoomTrashedTransactionRepository
 import com.evenau25.qingjian.data.repo.TaskImageStorage
 import com.evenau25.qingjian.diag.DiagnosticBundleExporter
 import com.evenau25.qingjian.domain.model.DiagnosticEvent
@@ -108,6 +109,7 @@ class QingJianDataLayer(
     val captureEventRepository = RoomCaptureEventRepository(database)
     val diagnosticRepository = RoomDiagnosticRepository(database)
     val merchantRuleRepository = RoomMerchantRuleRepository(database)
+    val trashedTransactionRepository = RoomTrashedTransactionRepository(database)
     val recognitionTaskPort = RoomRecognitionTaskPort(database, taskImageStorage, clock = clock)
 
     val commitTransactionUseCase = CommitTransactionUseCase(
@@ -166,6 +168,7 @@ class QingJianDataLayer(
         importBatchRepo = importBatchRepository,
         captureEventRepo = captureEventRepository,
         clearRecognitionTasks = { database.recognitionTaskDao().clearAll() },
+        clearTrashedTransactions = { database.trashedTransactionDao().clearAll() },
     )
     val appLockUseCase = AppLockUseCase(repo = appLockRepository, clock = clock)
     val capturePipelineUseCase = CapturePipelineUseCase(
@@ -194,6 +197,9 @@ class QingJianDataLayer(
         commitTransaction = commitTransactionUseCase,
         capturePipeline = capturePipelineUseCase,
         clock = clock,
+        identityRepo = identityRepository,
+        importBatchRepo = importBatchRepository,
+        trashRepo = trashedTransactionRepository,
     )
 
     /**
@@ -208,6 +214,7 @@ class QingJianDataLayer(
         }
         recognitionTaskPort.recoverInterrupted(sessionMinTaskId = null)
         captureEventRepository.purgeOlderThan(clock.nowMillis() - CAPTURE_EVENT_RETENTION_MS)
+        ledgerManagementUseCase.purgeExpiredTrash()
         val recurringSummary = runRecurringUseCase.runDue()
         if (recurringSummary.failedRules.isNotEmpty()) {
             runCatching {

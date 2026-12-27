@@ -33,6 +33,7 @@ import com.evenau25.qingjian.data.db.RecurringRuleEntity
 import com.evenau25.qingjian.data.db.RoomMigrations
 import com.evenau25.qingjian.data.db.TransactionEntity
 import com.evenau25.qingjian.data.db.TransactionIdentityEntity
+import com.evenau25.qingjian.data.db.TrashedTransactionEntity
 import com.evenau25.qingjian.data.repo.RoomAccountRepository
 import com.evenau25.qingjian.data.repo.RoomCategoryRepository
 import com.evenau25.qingjian.data.repo.RoomLedgerRepository
@@ -112,6 +113,13 @@ class RealSqliteRoomIntegrationTest {
             "merchant_rules",
         )
 
+        val EXPECTED_V5_TABLES: Set<String> = EXPECTED_V4_TABLES + "trashed_transactions"
+
+        val EXPECTED_TRASH_INDICES: Set<String> = setOf(
+            "idx_trashed_tx_deleted_at",
+            "idx_trashed_tx_uid",
+        )
+
         val EXPECTED_MERCHANT_RULE_INDICES: Set<String> = setOf(
             "idx_merchant_rules_unique",
             "idx_merchant_rules_category",
@@ -149,8 +157,9 @@ class RealSqliteRoomIntegrationTest {
                 queryUserVersion(sqlDb) shouldBe QingJianDatabase.SCHEMA_VERSION
                 val tables = queryUserTableNames(sqlDb)
                 tables shouldNotContain "templates"
-                tables shouldContainExactlyInAnyOrder EXPECTED_V4_TABLES
+                tables shouldContainExactlyInAnyOrder EXPECTED_V5_TABLES
                 queryIndexNames(sqlDb, "merchant_rules") shouldContainExactlyInAnyOrder EXPECTED_MERCHANT_RULE_INDICES
+                queryIndexNames(sqlDb, "trashed_transactions") shouldContainExactlyInAnyOrder EXPECTED_TRASH_INDICES
                 queryTriggerNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_TRIGGERS
 
                 assertAllCoreLiveRowsPreserved(db, tag = "v1")
@@ -205,14 +214,19 @@ class RealSqliteRoomIntegrationTest {
             val db = QingJianDatabase.open(
                 context = appContext,
                 dbName = dbName,
-                migrations = arrayOf(RoomMigrations.MIGRATION_2_3, RoomMigrations.MIGRATION_3_4),
+                migrations = arrayOf(
+                    RoomMigrations.MIGRATION_2_3,
+                    RoomMigrations.MIGRATION_3_4,
+                    RoomMigrations.MIGRATION_4_5,
+                ),
                 allowMainThreadQueries = true,
             )
             try {
                 val sqlDb = db.openHelper.writableDatabase
                 queryUserVersion(sqlDb) shouldBe QingJianDatabase.SCHEMA_VERSION
-                queryUserTableNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_V4_TABLES
+                queryUserTableNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_V5_TABLES
                 queryIndexNames(sqlDb, "merchant_rules") shouldContainExactlyInAnyOrder EXPECTED_MERCHANT_RULE_INDICES
+                queryIndexNames(sqlDb, "trashed_transactions") shouldContainExactlyInAnyOrder EXPECTED_TRASH_INDICES
                 queryTriggerNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_TRIGGERS
 
                 assertAllCoreLiveRowsPreserved(db, tag = "v2")
@@ -304,13 +318,13 @@ class RealSqliteRoomIntegrationTest {
                 val db = QingJianDatabase.open(
                     context = appContext,
                     dbName = dbName,
-                    migrations = arrayOf(RoomMigrations.MIGRATION_3_4),
+                    migrations = arrayOf(RoomMigrations.MIGRATION_3_4, RoomMigrations.MIGRATION_4_5),
                     allowMainThreadQueries = true,
                 )
                 try {
                     val sqlDb = db.openHelper.writableDatabase
-                    queryUserVersion(sqlDb) shouldBe 4
-                    queryUserTableNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_V4_TABLES
+                    queryUserVersion(sqlDb) shouldBe QingJianDatabase.SCHEMA_VERSION
+                    queryUserTableNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_V5_TABLES
                     queryTriggerNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_TRIGGERS
 
                     // Verify all v3 rows survived intact with discount_cents defaulted to 0.
@@ -394,15 +408,102 @@ class RealSqliteRoomIntegrationTest {
                     db.close()
                 }
 
-                // After upgrading to v4, PreUpgradeDbGuard blocks downgrading back to v3 without modifying a single byte.
-                guard.recordOpened(currentDbVersion = 4, currentVersionCode = 6)
-                PreUpgradeDbGuard.readSqliteUserVersionReadOnly(dbFile) shouldBe 4
-                val v4Bytes = dbFile.readBytes()
+                // After upgrading to v5, PreUpgradeDbGuard blocks downgrading back to v3 without modifying a single byte.
+                guard.recordOpened(currentDbVersion = QingJianDatabase.SCHEMA_VERSION, currentVersionCode = 8)
+                PreUpgradeDbGuard.readSqliteUserVersionReadOnly(dbFile) shouldBe QingJianDatabase.SCHEMA_VERSION
+                val v5Bytes = dbFile.readBytes()
                 val blocked = guard.evaluate(currentDbVersion = 3, currentVersionCode = 5)
                     .shouldBeInstanceOf<DbOpenDecision.DowngradeBlocked>()
                 blocked.installedDbVersion shouldBe 3
-                blocked.existingDbVersion shouldBe 4
-                dbFile.readBytes().contentEquals(v4Bytes).shouldBeTrue()
+                blocked.existingDbVersion shouldBe QingJianDatabase.SCHEMA_VERSION
+                dbFile.readBytes().contentEquals(v5Bytes).shouldBeTrue()
+            } finally {
+                snapshotDir.deleteRecursively()
+                metaFile.delete()
+                appContext.deleteDatabase(dbName)
+            }
+        }
+    }
+
+    @Test
+    fun migrationV4ToV5StandaloneCreatesTrashedTransactionsAndPreservesLiveData() {
+        runBlocking {
+            val dbName = uniqueDbName()
+            val dbFile = appContext.getDatabasePath(dbName)
+            val snapshotDir = File(appContext.filesDir, PreUpgradeDbGuard.SNAPSHOT_DIR_NAME)
+            val metaFile = File(appContext.filesDir, PreUpgradeDbGuard.META_FILE_NAME)
+            snapshotDir.deleteRecursively()
+            metaFile.delete()
+            appContext.deleteDatabase(dbName)
+
+            try {
+                createDatabaseFromSchemaJson(dbName = dbName, version = 4) { sqlite ->
+                    seedAllCoreLiveRows(sqlite, tag = "v4")
+                }
+
+                PreUpgradeDbGuard.readSqliteUserVersionReadOnly(dbFile) shouldBe 4
+                val guard = PreUpgradeDbGuard.forContext(appContext, dbName = dbName)
+                guard.recordOpened(currentDbVersion = 4, currentVersionCode = 7)
+                val preUpgrade = guard.evaluate(currentDbVersion = 5, currentVersionCode = 8)
+                    .shouldBeInstanceOf<DbOpenDecision.AllowOpen>()
+                preUpgrade.snapshotFile.shouldNotBeNull().isFile.shouldBeTrue()
+
+                val db = QingJianDatabase.open(
+                    context = appContext,
+                    dbName = dbName,
+                    migrations = arrayOf(RoomMigrations.MIGRATION_4_5),
+                    allowMainThreadQueries = true,
+                )
+                try {
+                    val sqlDb = db.openHelper.writableDatabase
+                    queryUserVersion(sqlDb) shouldBe 5
+                    queryUserTableNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_V5_TABLES
+                    queryIndexNames(sqlDb, "trashed_transactions") shouldContainExactlyInAnyOrder EXPECTED_TRASH_INDICES
+                    queryTriggerNames(sqlDb) shouldContainExactlyInAnyOrder EXPECTED_TRIGGERS
+
+                    assertAllCoreLiveRowsPreserved(db, tag = "v4")
+
+                    val oldId = db.trashedTransactionDao().insert(
+                        TrashedTransactionEntity(
+                            uid = "trash-old",
+                            ledgerId = 1L,
+                            ledgerNameSnapshot = "日常账本",
+                            type = TransactionKind.EXPENSE.name,
+                            amountCents = 1500L,
+                            discountCents = 200L,
+                            categoryId = 2L,
+                            categoryNameSnapshot = "餐饮",
+                            accountId = 1L,
+                            accountNameSnapshot = "微信零钱",
+                            merchant = "老店",
+                            occurredAtMs = 1_700_000_000_000L,
+                            source = TransactionSource.MANUAL.name,
+                            identitiesSerialized = "alipay\t20261201",
+                            deletedAtMs = 1_700_000_001_000L,
+                        ),
+                    )
+                    val freshId = db.trashedTransactionDao().insert(
+                        TrashedTransactionEntity(
+                            uid = "trash-fresh",
+                            ledgerId = 1L,
+                            type = TransactionKind.REFUND.name,
+                            amountCents = 500L,
+                            refundOfUid = "tx-v4-exp",
+                            merchant = "新店",
+                            occurredAtMs = 1_700_000_050_000L,
+                            source = TransactionSource.OCR.name,
+                            deletedAtMs = 1_700_000_100_000L,
+                        ),
+                    )
+                    db.trashedTransactionDao().getAll().map { it.id } shouldBe listOf(freshId, oldId)
+                    db.trashedTransactionDao().findLatestByUid("trash-fresh").shouldNotBeNull().refundOfUid shouldBe "tx-v4-exp"
+                    db.trashedTransactionDao().purgeOlderThan(1_700_000_050_000L) shouldBe 1
+                    db.trashedTransactionDao().getAll().map { it.id } shouldBe listOf(freshId)
+                    db.trashedTransactionDao().clearAll() shouldBe 1
+                    db.trashedTransactionDao().getAll().shouldBeEmpty()
+                } finally {
+                    db.close()
+                }
             } finally {
                 snapshotDir.deleteRecursively()
                 metaFile.delete()

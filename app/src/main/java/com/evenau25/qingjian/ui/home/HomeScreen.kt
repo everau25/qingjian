@@ -129,7 +129,7 @@ fun HomeScreen(
             scope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
                 val res = snackbarHostState.showSnackbar(
-                    message = "已删除账单",
+                    message = "已移入回收站（保留 30 天）",
                     actionLabel = "撤销",
                     duration = SnackbarDuration.Long,
                 )

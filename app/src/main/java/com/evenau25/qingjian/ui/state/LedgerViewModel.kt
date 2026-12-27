@@ -30,6 +30,7 @@ import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.ui.add.AddSheetRequest
 import com.evenau25.qingjian.ui.add.LoadedEditTransaction
@@ -232,6 +233,9 @@ class LedgerViewModel(
     fun observeMerchantRules(): Flow<List<MerchantRule>> =
         data.merchantRuleRepository.observeAll()
 
+    fun observeTrashedTransactions(): Flow<List<TrashedTransaction>> =
+        data.trashedTransactionRepository.observeAll()
+
     fun openAddSheet(
         editTxId: Long? = null,
         refundOfTxId: Long? = null,
@@ -421,6 +425,10 @@ class LedgerViewModel(
         mutations.saveMerchantRule(id, direction, matchMode, pattern, categoryId, accountId)
     }
     fun deleteMerchantRule(ruleId: Long, onResult: (Result<Unit>) -> Unit = {}) = runMutation(onResult) { mutations.deleteMerchantRule(ruleId) }
+    fun restoreFromTrash(trashId: Long, onResult: (Result<Transaction>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.restoreFromTrash(trashId) }
+    fun deleteTrashedPermanently(trashId: Long, onResult: (Result<Unit>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.deleteTrashedPermanently(trashId) }
+    fun emptyTrash(onResult: (Result<Int>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.emptyTrash() }
+    fun purgeExpiredTrash(onResult: (Result<Int>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.purgeExpiredTrash() }
     fun undoImportBatch(batchId: Long, onResult: (Result<ImportUndoSummary>) -> Unit = {}) = runMutation(onResult) { data.importBillsUseCase.undoBatch(batchId) }
     fun clearError() { errorMessage.value = null }
 

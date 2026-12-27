@@ -19,6 +19,7 @@ import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.MerchantRule
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TrashedTransaction
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
 import java.time.LocalDate
@@ -175,6 +176,17 @@ interface CaptureEventRepositoryPort {
 interface DiagnosticRepositoryPort {
     suspend fun append(event: DiagnosticEvent)
     suspend fun getRecent(limit: Int = 300): List<DiagnosticEvent>
+}
+
+interface TrashedTransactionRepositoryPort {
+    fun observeAll(): Flow<List<TrashedTransaction>>
+    suspend fun getAll(): List<TrashedTransaction>
+    suspend fun getById(id: Long): TrashedTransaction?
+    suspend fun findLatestByUid(uid: String): TrashedTransaction?
+    suspend fun insert(item: TrashedTransaction): Long
+    suspend fun deleteById(id: Long)
+    suspend fun purgeOlderThan(cutoffMs: Long): Int
+    suspend fun clearAll(): Int
 }
 
 interface AppLockRepositoryPort {

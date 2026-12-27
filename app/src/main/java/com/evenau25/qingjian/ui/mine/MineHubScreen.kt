@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Rule
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material3.Icon
@@ -84,6 +85,7 @@ fun MineHubScreen(
     onOpenBudgets: () -> Unit,
     onOpenRecurring: () -> Unit,
     onOpenMerchantRules: () -> Unit,
+    onOpenTrashBin: () -> Unit = {},
     onOpenBackupImport: () -> Unit,
     onOpenSecurityPrefs: () -> Unit,
     onOpenAbout: () -> Unit,
@@ -99,6 +101,9 @@ fun MineHubScreen(
     }?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) }
     val merchantRules by remember(app.dataLayer) {
         app.dataLayer?.merchantRuleRepository?.observeAll()
+    }?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) }
+    val trashedItems by remember(app.dataLayer) {
+        app.dataLayer?.trashedTransactionRepository?.observeAll()
     }?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) }
 
     fun refreshPermissionStates() {
@@ -204,6 +209,16 @@ fun MineHubScreen(
                             leadingTint = violetColors.foreground,
                             leadingContainerColor = violetColors.container,
                             onClick = onOpenMerchantRules,
+                        )
+                        PaperHairlineDivider(startIndent = 64.dp, endIndent = JadeSpacing.lg)
+                        SettingsRow(
+                            title = "账单回收站",
+                            subtitle = "已删账单保留 30 天，支持一键恢复并回算余额",
+                            trailingPillText = if (trashedItems.isNotEmpty()) "${trashedItems.size} 笔" else null,
+                            leadingIcon = Icons.Rounded.DeleteSweep,
+                            leadingTint = jade.expense,
+                            leadingContainerColor = jade.expenseContainer,
+                            onClick = onOpenTrashBin,
                         )
                     }
                 }

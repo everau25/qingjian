@@ -62,6 +62,18 @@ internal class LedgerMutations(
     suspend fun confirmTransactionsPostedBatch(ids: Set<Long>): Int =
         data.ledgerManagementUseCase.confirmTransactionsPostedBatch(ids)
 
+    suspend fun restoreFromTrash(trashId: Long): Transaction =
+        data.ledgerManagementUseCase.restoreFromTrash(trashId)
+
+    suspend fun deleteTrashedPermanently(trashId: Long) =
+        data.ledgerManagementUseCase.deleteTrashedPermanently(trashId)
+
+    suspend fun emptyTrash(): Int =
+        data.ledgerManagementUseCase.emptyTrash()
+
+    suspend fun purgeExpiredTrash(): Int =
+        data.ledgerManagementUseCase.purgeExpiredTrash()
+
     suspend fun saveAccount(account: Account): Long =
         data.ledgerManagementUseCase.saveAccount(account)
 

@@ -308,3 +308,78 @@ data class MerchantRuleEntity(
     @ColumnInfo(name = "updated_at_ms")
     val updatedAtMs: Long,
 )
+
+@Entity(
+    tableName = "trashed_transactions",
+    indices = [
+        Index(
+            value = ["deleted_at_ms", "id"],
+            orders = [Index.Order.DESC, Index.Order.DESC],
+            name = "idx_trashed_tx_deleted_at",
+        ),
+        Index(value = ["uid"], name = "idx_trashed_tx_uid"),
+    ],
+)
+data class TrashedTransactionEntity(
+    @PrimaryKey(autoGenerate = true)
+    @ColumnInfo(name = "id")
+    val id: Long = 0L,
+    @ColumnInfo(name = "uid")
+    val uid: String,
+    @ColumnInfo(name = "ledger_id")
+    val ledgerId: Long,
+    @ColumnInfo(name = "ledger_name_snapshot", defaultValue = "")
+    val ledgerNameSnapshot: String = "",
+    @ColumnInfo(name = "type")
+    val type: String,
+    @ColumnInfo(name = "amount_cents")
+    val amountCents: Long,
+    @ColumnInfo(name = "discount_cents", defaultValue = "0")
+    val discountCents: Long = 0L,
+    @ColumnInfo(name = "category_id")
+    val categoryId: Long? = null,
+    @ColumnInfo(name = "category_name_snapshot", defaultValue = "")
+    val categoryNameSnapshot: String = "",
+    @ColumnInfo(name = "account_id")
+    val accountId: Long? = null,
+    @ColumnInfo(name = "account_name_snapshot", defaultValue = "")
+    val accountNameSnapshot: String = "",
+    @ColumnInfo(name = "to_account_id")
+    val toAccountId: Long? = null,
+    @ColumnInfo(name = "to_account_name_snapshot", defaultValue = "")
+    val toAccountNameSnapshot: String = "",
+    @ColumnInfo(name = "refund_of_id")
+    val refundOfId: Long? = null,
+    @ColumnInfo(name = "refund_of_uid")
+    val refundOfUid: String? = null,
+    @ColumnInfo(name = "merchant", defaultValue = "")
+    val merchant: String = "",
+    @ColumnInfo(name = "note", defaultValue = "")
+    val note: String = "",
+    @ColumnInfo(name = "occurred_at_ms")
+    val occurredAtMs: Long,
+    @ColumnInfo(name = "time_explicit", defaultValue = "1")
+    val timeExplicit: Boolean = true,
+    @ColumnInfo(name = "source")
+    val source: String,
+    @ColumnInfo(name = "origin", defaultValue = "")
+    val origin: String = "",
+    @ColumnInfo(name = "external_tx_id")
+    val externalTxId: String? = null,
+    @ColumnInfo(name = "external_refund_id")
+    val externalRefundId: String? = null,
+    @ColumnInfo(name = "review_state", defaultValue = "POSTED")
+    val reviewState: String = "POSTED",
+    @ColumnInfo(name = "duplicate_of_id")
+    val duplicateOfId: Long? = null,
+    @ColumnInfo(name = "recurring_rule_id")
+    val recurringRuleId: Long? = null,
+    @ColumnInfo(name = "recurring_due_day")
+    val recurringDueDay: Long? = null,
+    @ColumnInfo(name = "import_batch_id")
+    val importBatchId: Long? = null,
+    @ColumnInfo(name = "identities_serialized", defaultValue = "")
+    val identitiesSerialized: String = "",
+    @ColumnInfo(name = "deleted_at_ms")
+    val deletedAtMs: Long,
+)

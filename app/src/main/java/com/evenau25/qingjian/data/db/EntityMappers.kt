@@ -29,6 +29,9 @@ import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
+import com.evenau25.qingjian.domain.model.TrashedTransaction
+import com.evenau25.qingjian.domain.model.decodeTrashedIdentities
+import com.evenau25.qingjian.domain.model.encodeTrashedIdentities
 import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
 
 internal fun LedgerEntity.toDomain(): Ledger = Ledger(
@@ -358,6 +361,72 @@ internal fun MerchantRule.toEntity(): MerchantRuleEntity = MerchantRuleEntity(
     isAutoLearned = isAutoLearned,
     hitCount = hitCount,
     updatedAtMs = updatedAtMs,
+)
+
+internal fun TrashedTransactionEntity.toDomain(): TrashedTransaction = TrashedTransaction(
+    id = id,
+    uid = uid,
+    ledgerId = ledgerId,
+    ledgerNameSnapshot = ledgerNameSnapshot,
+    type = enumValueOrDefault(type, TransactionKind.EXPENSE),
+    amountCents = amountCents,
+    discountCents = discountCents,
+    categoryId = categoryId,
+    categoryNameSnapshot = categoryNameSnapshot,
+    accountId = accountId,
+    accountNameSnapshot = accountNameSnapshot,
+    toAccountId = toAccountId,
+    toAccountNameSnapshot = toAccountNameSnapshot,
+    refundOfId = refundOfId,
+    refundOfUid = refundOfUid,
+    merchant = merchant,
+    note = note,
+    occurredAtMs = occurredAtMs,
+    timeExplicit = timeExplicit,
+    source = enumValueOrDefault(source, TransactionSource.MANUAL),
+    origin = origin,
+    externalTxId = externalTxId,
+    externalRefundId = externalRefundId,
+    reviewState = enumValueOrDefault(reviewState, TransactionReviewState.POSTED),
+    duplicateOfId = duplicateOfId,
+    recurringRuleId = recurringRuleId,
+    recurringDueDay = recurringDueDay,
+    importBatchId = importBatchId,
+    identities = decodeTrashedIdentities(identitiesSerialized),
+    deletedAtMs = deletedAtMs,
+)
+
+internal fun TrashedTransaction.toEntity(): TrashedTransactionEntity = TrashedTransactionEntity(
+    id = id,
+    uid = uid,
+    ledgerId = ledgerId,
+    ledgerNameSnapshot = ledgerNameSnapshot,
+    type = type.name,
+    amountCents = amountCents,
+    discountCents = discountCents,
+    categoryId = categoryId,
+    categoryNameSnapshot = categoryNameSnapshot,
+    accountId = accountId,
+    accountNameSnapshot = accountNameSnapshot,
+    toAccountId = toAccountId,
+    toAccountNameSnapshot = toAccountNameSnapshot,
+    refundOfId = refundOfId,
+    refundOfUid = refundOfUid,
+    merchant = merchant,
+    note = note,
+    occurredAtMs = occurredAtMs,
+    timeExplicit = timeExplicit,
+    source = source.name,
+    origin = origin,
+    externalTxId = externalTxId,
+    externalRefundId = externalRefundId,
+    reviewState = reviewState.name,
+    duplicateOfId = duplicateOfId,
+    recurringRuleId = recurringRuleId,
+    recurringDueDay = recurringDueDay,
+    importBatchId = importBatchId,
+    identitiesSerialized = encodeTrashedIdentities(identities),
+    deletedAtMs = deletedAtMs,
 )
 
 internal inline fun <reified E : Enum<E>> enumValueOrDefault(raw: String, fallback: E): E =

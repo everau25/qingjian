@@ -74,6 +74,7 @@ import com.evenau25.qingjian.ui.manage.CategoryManageScreen
 import com.evenau25.qingjian.ui.manage.LedgerManageScreen
 import com.evenau25.qingjian.ui.manage.MerchantRuleManageScreen
 import com.evenau25.qingjian.ui.manage.RecurringManageScreen
+import com.evenau25.qingjian.ui.manage.TrashBinScreen
 import com.evenau25.qingjian.ui.mine.AboutLicenseScreen
 import com.evenau25.qingjian.ui.mine.DataBackupImportScreen
 import com.evenau25.qingjian.ui.mine.MineHubScreen
@@ -303,6 +304,7 @@ fun AppRoot(
                     onOpenBudgets = { navController.navigate(BudgetManageRoute) },
                     onOpenRecurring = { navController.navigate(RecurringManageRoute) },
                     onOpenMerchantRules = { navController.navigate(MerchantRuleManageRoute) },
+                    onOpenTrashBin = { navController.navigate(TrashBinRoute) },
                     onOpenBackupImport = { navController.navigate(DataBackupImportRoute) },
                     onOpenSecurityPrefs = { navController.navigate(SecurityPrefsRoute) },
                     onOpenAbout = { navController.navigate(AboutLicenseRoute) },
@@ -325,6 +327,9 @@ fun AppRoot(
             }
             composable<MerchantRuleManageRoute>(enterTransition = { subIn }, exitTransition = { subOut }, popEnterTransition = { popIn }, popExitTransition = { popOut }) {
                 MerchantRuleManageScreen(state, viewModel, onBack = { navController.popBackStack() })
+            }
+            composable<TrashBinRoute>(enterTransition = { subIn }, exitTransition = { subOut }, popEnterTransition = { popIn }, popExitTransition = { popOut }) {
+                TrashBinScreen(state, viewModel, onBack = { navController.popBackStack() })
             }
             composable<DataBackupImportRoute>(enterTransition = { subIn }, exitTransition = { subOut }, popEnterTransition = { popIn }, popExitTransition = { popOut }) {
                 DataBackupImportScreen(app, state, viewModel, viewModel.zoneId, onBack = { navController.popBackStack() })

@@ -261,32 +261,38 @@ class DbMigrationAndSnapshotPropertyTest {
                 ?: error("Room schema $version.json not found from cwd=${File(".").absolutePath}")
         }
 
-        QingJianDatabase.SCHEMA_VERSION shouldBe 4
-        RoomMigrations.ALL.size shouldBe 3
+        QingJianDatabase.SCHEMA_VERSION shouldBe 5
+        RoomMigrations.ALL.size shouldBe 4
         RoomMigrations.MIGRATION_1_2.startVersion shouldBe 1
         RoomMigrations.MIGRATION_1_2.endVersion shouldBe 2
         RoomMigrations.MIGRATION_2_3.startVersion shouldBe 2
         RoomMigrations.MIGRATION_2_3.endVersion shouldBe 3
         RoomMigrations.MIGRATION_3_4.startVersion shouldBe 3
         RoomMigrations.MIGRATION_3_4.endVersion shouldBe 4
+        RoomMigrations.MIGRATION_4_5.startVersion shouldBe 4
+        RoomMigrations.MIGRATION_4_5.endVersion shouldBe 5
 
         val v1Root = Json.parseToJsonElement(locateSchema(1).readText(Charsets.UTF_8)).jsonObject
         val v2Root = Json.parseToJsonElement(locateSchema(2).readText(Charsets.UTF_8)).jsonObject
         val v3Root = Json.parseToJsonElement(locateSchema(3).readText(Charsets.UTF_8)).jsonObject
         val v4Root = Json.parseToJsonElement(locateSchema(4).readText(Charsets.UTF_8)).jsonObject
+        val v5Root = Json.parseToJsonElement(locateSchema(5).readText(Charsets.UTF_8)).jsonObject
         v1Root["formatVersion"]!!.jsonPrimitive.int shouldBe 1
         v2Root["formatVersion"]!!.jsonPrimitive.int shouldBe 1
         v3Root["formatVersion"]!!.jsonPrimitive.int shouldBe 1
         v4Root["formatVersion"]!!.jsonPrimitive.int shouldBe 1
+        v5Root["formatVersion"]!!.jsonPrimitive.int shouldBe 1
 
         val v1Db = v1Root["database"]!!.jsonObject
         val v2Db = v2Root["database"]!!.jsonObject
         val v3Db = v3Root["database"]!!.jsonObject
         val v4Db = v4Root["database"]!!.jsonObject
+        val v5Db = v5Root["database"]!!.jsonObject
         v1Db["version"]!!.jsonPrimitive.int shouldBe 1
         v2Db["version"]!!.jsonPrimitive.int shouldBe 2
         v3Db["version"]!!.jsonPrimitive.int shouldBe 3
-        v4Db["version"]!!.jsonPrimitive.int shouldBe QingJianDatabase.SCHEMA_VERSION
+        v4Db["version"]!!.jsonPrimitive.int shouldBe 4
+        v5Db["version"]!!.jsonPrimitive.int shouldBe QingJianDatabase.SCHEMA_VERSION
 
         val v1Entities = v1Db["entities"]!!.jsonArray.associateBy {
             it.jsonObject["tableName"]!!.jsonPrimitive.content
@@ -298,6 +304,9 @@ class DbMigrationAndSnapshotPropertyTest {
             it.jsonObject["tableName"]!!.jsonPrimitive.content
         }
         val v4Entities = v4Db["entities"]!!.jsonArray.associateBy {
+            it.jsonObject["tableName"]!!.jsonPrimitive.content
+        }
+        val v5Entities = v5Db["entities"]!!.jsonArray.associateBy {
             it.jsonObject["tableName"]!!.jsonPrimitive.content
         }
 
@@ -316,13 +325,16 @@ class DbMigrationAndSnapshotPropertyTest {
             "diagnostic_events",
         )
         val expectedV3Tables = expectedV2Tables + "merchant_rules"
+        val expectedV5Tables = expectedV3Tables + "trashed_transactions"
         v1Entities.keys shouldContainExactlyInAnyOrder (expectedV2Tables + "templates")
         v2Entities.keys shouldContainExactlyInAnyOrder expectedV2Tables
         v3Entities.keys shouldContainExactlyInAnyOrder expectedV3Tables
         v4Entities.keys shouldContainExactlyInAnyOrder expectedV3Tables
+        v5Entities.keys shouldContainExactlyInAnyOrder expectedV5Tables
 
         // Every surviving table definition must remain byte-for-byte identical across v1 -> v2 -> v3,
-        // and every table except `transactions` must remain byte-for-byte identical across v3 -> v4.
+        // every table except `transactions` must remain identical across v3 -> v4,
+        // and all 13 v4 tables must remain byte-for-byte identical across v4 -> v5.
         for (table in expectedV2Tables) {
             v2Entities.getValue(table) shouldBe v1Entities.getValue(table)
             v3Entities.getValue(table) shouldBe v2Entities.getValue(table)
@@ -331,6 +343,7 @@ class DbMigrationAndSnapshotPropertyTest {
             if (table != "transactions") {
                 v4Entities.getValue(table) shouldBe v3Entities.getValue(table)
             }
+            v5Entities.getValue(table) shouldBe v4Entities.getValue(table)
         }
         val v3TxFields = v3Entities.getValue("transactions").jsonObject["fields"]!!.jsonArray
         val v4TxFields = v4Entities.getValue("transactions").jsonObject["fields"]!!.jsonArray
@@ -375,6 +388,17 @@ class DbMigrationAndSnapshotPropertyTest {
         recordMigrationSql(RoomMigrations.MIGRATION_3_4) shouldBe listOf(
             "ALTER TABLE `transactions` ADD COLUMN `discount_cents` INTEGER NOT NULL DEFAULT 0",
         )
+
+        val v5TrashEntity = v5Entities.getValue("trashed_transactions").jsonObject
+        val expectedTrashCreateSql = v5TrashEntity["createSql"]!!.jsonPrimitive.content
+            .replace("\${TABLE_NAME}", "trashed_transactions")
+        val expectedTrashIndexSqls = v5TrashEntity["indices"]!!.jsonArray.map { idxObj ->
+            idxObj.jsonObject["createSql"]!!.jsonPrimitive.content
+                .replace("\${TABLE_NAME}", "trashed_transactions")
+        }
+        val m45Sql = recordMigrationSql(RoomMigrations.MIGRATION_4_5)
+        m45Sql.first() shouldBe expectedTrashCreateSql
+        m45Sql.drop(1) shouldContainExactlyInAnyOrder expectedTrashIndexSqls
 
         // Verify DatabaseSeeder stable system UIDs remain non-blank and distinct
         val seederUids = listOf(
