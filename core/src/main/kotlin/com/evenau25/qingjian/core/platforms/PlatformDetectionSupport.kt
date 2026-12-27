@@ -85,7 +85,7 @@ internal object PlatformDetectionSupport {
 
     val ecommerceCompletionControls = setOf(
         "完成", "返回商家", "返回商户", "返回应用", "完成付款", "完成支付",
-        "继续购物", "查看订单", "返回首页", "继续逛逛", "再来一单", "催单", "联系商家", "查看详情",
+        "继续购物", "查看订单", "查看訂单", "返回首页", "回首页", "继续逛逛", "再来一单", "催单", "联系商家", "查看详情",
     )
 
     private val qrReceiveProhibited = listOf(

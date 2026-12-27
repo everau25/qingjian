@@ -582,4 +582,77 @@ class DiscountExtractionPropertyTest {
                 pureTier3.discountCents shouldBe 800L
             }
         }
+
+    @Test
+    fun `U-1 JD inline channel paid with discount extracts exact discount including missing yen while promo tags stay zero`() =
+        runBugProperty(
+            bugId = "U-1",
+            testName = "jd_inline_channel_discount_and_zero_promo_discount",
+        ) { config ->
+            val inlineStyleArb = Arb.of("yen", "yuan", "bare", "reversed")
+            val promoTagArb = Arb.of(
+                "领¥100补贴",
+                "3.27元支付券",
+                "1元包邮",
+                "3元3件加码补贴",
+                "20元无门槛券",
+                "¥16.6首单价已售3000+",
+                "¥20.8 全网热销1000+",
+                "大促价¥8.53",
+            )
+
+            checkAll(
+                config,
+                Arb.long(100L..50_000L),
+                Arb.long(1L..5_000L),
+                inlineStyleArb,
+                promoTagArb,
+            ) { actualCents, discountCents, style, promoTag ->
+                val actualStr = Money.format(actualCents)
+                val discountStr = Money.format(discountCents)
+                val lineText = when (style) {
+                    "yen" -> "京东支付¥$actualStr，共优惠¥$discountStr"
+                    "yuan" -> "京东支付¥$actualStr，共优惠${discountStr}元"
+                    "bare" -> "京东支付¥$actualStr，共优惠$discountStr"
+                    else -> "共优惠¥$discountStr，京东支付¥$actualStr"
+                }
+
+                val parsed = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 360, 200, 280, 50),
+                        SyntheticArbs.ocrLine("回首页", 840, 200, 160, 44),
+                        SyntheticArbs.ocrLine(lineText, 160, 320, 760, 52),
+                        SyntheticArbs.ocrLine("查看訂单", 360, 440, 260, 46),
+                        SyntheticArbs.ocrLine(promoTag, 160, 680, 560, 44),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.JD}",
+                ).shouldNotBeNull()
+                parsed.amountCents shouldBe actualCents
+                parsed.discountCents shouldBe discountCents
+                parsed.reliable.shouldBeTrue()
+
+                // Without 共优惠, bottom promo/recommendation tags MUST yield strictly 0 discount.
+                val noDiscountParsed = LocalOcrBillParser.parse(
+                    lines = listOf(
+                        SyntheticArbs.ocrLine("支付成功", 360, 200, 280, 50),
+                        SyntheticArbs.ocrLine("京东支付¥$actualStr", 240, 320, 520, 52),
+                        SyntheticArbs.ocrLine("查看訂单", 360, 440, 260, 46),
+                        SyntheticArbs.ocrLine(promoTag, 160, 680, 560, 44),
+                    ),
+                    width = 1080,
+                    height = 2400,
+                    capturedAt = nowMs,
+                    livePaymentAt = nowMs,
+                    expenseOnly = true,
+                    origin = "payment_auto:${PaymentApps.JD}",
+                ).shouldNotBeNull()
+                noDiscountParsed.amountCents shouldBe actualCents
+                noDiscountParsed.discountCents shouldBe 0L
+            }
+        }
 }

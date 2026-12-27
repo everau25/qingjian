@@ -7,6 +7,7 @@
 package com.evenau25.qingjian.core
 
 import com.evenau25.qingjian.core.platforms.PaymentPlatformRegistry
+import com.evenau25.qingjian.core.platforms.PlatformAmountMatcher
 import kotlin.math.abs
 
 /**
@@ -28,7 +29,8 @@ internal object OcrDiscountExtractor {
             "下单成功(?:立减|满|返)|拼单返|全额返|晒单返|买即返|下单返|再拼[0-9]+单|立返|返现|拆红包|领现金|现金奖励|" +
             "支付奖励|限时奖励|今日下单奖励|月付福利|瓜分|抽免单|免单机会|体验金|券后价?|到手价|参考价|划线价|预估|" +
             "立得|可用于发红包|发红包|零钱通收益|余额宝收益|七日年化|年化|领金币|笔笔攒|微信支付有优惠|吃货卡预计|" +
-            "膨胀至|待发放|即将过期|无门槛券|[0-9]+张[0-9.]+元|\\([0-9]+张|（[0-9]+张",
+            "膨胀至|待发放|即将过期|无门槛券|[0-9]+张[0-9.]+元|\\([0-9]+张|（[0-9]+张|" +
+            "元包邮|首单价|全网热销|大促价",
     )
     private val screenPrepaidOrFeeCue = Regex(
         "京东E卡|(?<![A-Za-z])E卡|礼品卡|购物卡|猫超卡|储值卡|预付卡|余额抵扣|余额支付|钱包抵扣|零钱抵扣|" +
@@ -157,6 +159,11 @@ internal object OcrDiscountExtractor {
                 if (isRejectedLine(compactClause)) continue
                 inlineSummaryPattern.findAll(compactClause).forEach { m ->
                     parseMatchAmount(m)?.let { if (it > 0L) found.add(it) }
+                }
+                if (found.isEmpty() && PlatformAmountMatcher.extractChannelPaidAmounts(listOf(compactClause)).isNotEmpty()) {
+                    inlineSummaryUnsignedPattern.findAll(compactClause).forEach { u ->
+                        parseWholeFrac(u.groupValues[1], u.groupValues[2])?.let { if (it > 0L) found.add(it) }
+                    }
                 }
                 if (found.isEmpty()) {
                     val mPrefix = summaryPrefixLabel.find(compactClause)

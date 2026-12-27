@@ -50,6 +50,7 @@ internal object PlatformAmountMatcher {
         "全额返", "拼单返", "领现金", "瓜分", "现金奖励", "支付奖励", "限时奖励", "今日下单奖励",
         "月付福利", "立得", "可抵扣", "待领", "可领取", "下次支付", "无门槛", "现金券",
         "抽免单", "得红包", "拆红包", "免费领",
+        "支付券", "元包邮", "首单价", "全网热销", "大促价", "已拼", "已售",
     )
 
     val nonTransactionPrecedingCues = listOf(
@@ -66,10 +67,12 @@ internal object PlatformAmountMatcher {
         "全额返", "拼单返", "领现金", "瓜分", "现金奖励", "支付奖励", "限时奖励", "今日下单奖励",
         "月付福利", "立得", "可抵扣", "待领", "可领取", "下次支付", "无门槛", "现金券",
         "抽免单", "得红包", "拆红包", "免费领",
+        "支付券", "元包邮", "首单价", "全网热销", "大促价", "已拼", "已售",
     )
 
     val nonFreeShippingFee = Regex("(?<!免)运费")
     val fullReductionPattern = Regex("满[0-9.,]+减[0-9.,]+")
+    private val promoUpsellPattern = Regex("开通.{0,8}(?:支付|白条|月付|免密|会员)|开会员")
     private val idPattern = Regex("[0-9A-Za-z]{16,64}")
     private val bareAmount = Regex("[+\\-−]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2}")
     private val ocrCurrencyGlyphAmount = Regex("^[¥Y][+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})$")
@@ -113,10 +116,19 @@ internal object PlatformAmountMatcher {
         "(?:(?:微信|支付宝|二维码|收钱码|商家)?(?:收款|收钱)?到账|(?:你?[已己]|成功)收[款钱]|向你付款)[：:]?[¥+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?(?![0-9.])",
     )
     private val inlineSuccessAnchoredAmount = Regex(
-        "(?:订单支付成功|订单已支付|付款已成功|支付成功|付款成功|支付完成|付款完成|交易成功|购买成功|下单成功)[：:]?(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|Y[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})元?|([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?元)(?![0-9.])",
+        "(?:订单已付款成功|订单支付成功|订单已支付|付款已成功|支付成功|付款成功|支付完成|付款完成|交易成功|购买成功|下单成功)[：:]?(?:人民币|RMB|CNY)?(?:¥[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?)元?|Y[+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})元?|([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})(?:\\.[0-9]{1,2})?元)(?![0-9.])",
     )
     private val standaloneSuccessAnchor = setOf(
-        "订单支付成功", "订单已支付", "付款已成功", "支付成功", "付款成功", "支付完成", "付款完成", "交易成功", "购买成功", "下单成功",
+        "订单已付款成功", "订单支付成功", "订单已支付", "付款已成功", "支付成功", "付款成功", "支付完成", "付款完成", "交易成功", "购买成功", "下单成功",
+    )
+    private val channelPaidFuturePromoReject = Regex(
+        "开通|领券|领取|去领|点击领|立即领|免费领|待领|可领|可领取|补贴|支付券|优惠券|代金券|抵扣券|消费券|现金券|立减金|" +
+            "返现|拼单返|全额返|抽免单|抽奖|开会员|享[0-9.]+折|元包邮|无门槛|首单价|全网热销|大促价|已拼|已售|" +
+            "最高|最多|下次|下笔|立省|预计省|约省|可省|再省|余额|手续费|服务费|限额",
+    )
+    private val inlineChannelPaidRegex = Regex(
+        "(?<!开通)(?:京东白条|京东|白条|小金库|云闪付|多多|抖音|美团|支付宝|微信)支付[：:]?$INLINE_AMT_BODY" +
+            "(?=$|[,，;；、|｜)）(（]|共优惠|已优惠|共省|已省|共减|已减|优惠|立减)",
     )
     private val paymentMethodLabels = setOf("支付方式", "付款方式")
 
@@ -131,11 +143,31 @@ internal object PlatformAmountMatcher {
 
     fun containsActualAmountLabel(text: String): Boolean {
         val scrubbed = text.replace("实付价", "").replace("实付满", "")
-        return actualAmountLabels.any(scrubbed::contains)
+        return actualAmountLabels.any(scrubbed::contains) || extractChannelPaidAmounts(listOf(text)).isNotEmpty()
     }
 
+    /**
+     * Extracts inline channel-paid actual amounts paired with optional applied discounts
+     * (e.g. JD `京东支付¥19.67，共优惠¥1.23`), rejecting promotional copy such as `开通京东支付¥0.01`
+     * or `微信支付1元领券`.
+     */
+    fun extractChannelPaidAmounts(texts: List<String>): List<Long> = texts.flatMap { text ->
+        val compact = text.filterNot(Char::isWhitespace)
+        if (compact.isEmpty() || channelPaidFuturePromoReject.containsMatchIn(compact)) {
+            emptyList()
+        } else {
+            inlineChannelPaidRegex.findAll(compact).mapNotNull { match ->
+                val raw = match.groupValues[1].ifBlank { match.groupValues[2] }.ifBlank { match.groupValues[3] }
+                Money.parseCents(raw)?.takeIf { it > 0L }
+            }.toList()
+        }
+    }.distinct()
+
     fun isPromotionOrFeeLine(text: String): Boolean =
-        (promotionLabels.any(text::contains) || fullReductionPattern.containsMatchIn(text) || nonFreeShippingFee.containsMatchIn(text)) &&
+        (promotionLabels.any(text::contains) ||
+            fullReductionPattern.containsMatchIn(text) ||
+            nonFreeShippingFee.containsMatchIn(text) ||
+            promoUpsellPattern.containsMatchIn(text)) &&
             !containsActualAmountLabel(text)
 
     fun parseLabeledAmount(remainder: String): List<Long> {
@@ -164,13 +196,14 @@ internal object PlatformAmountMatcher {
             includeOnlinePay = false,
         )
         if (tier1.isNotEmpty()) return tier1
-        return extractByLabelTier(
+        val tier2 = extractByLabelTier(
             texts = texts,
             labels = genericAmountLabels,
             inlineRegex = inlineGenericAmountRegex,
             trailingRegex = trailingGenericAmountLabelRegex,
             includeOnlinePay = true,
         )
+        return if (tier2.isNotEmpty()) tier2 else extractChannelPaidAmounts(texts)
     }
 
     private fun extractByLabelTier(

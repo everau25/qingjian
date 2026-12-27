@@ -71,6 +71,7 @@ class GoldenCorpusTest {
         val timeExplicit: Boolean? = null,
         val expectedOccurredLocalDateTime: String? = null,
         val transactionId: String? = null,
+        val discountCents: Long? = null,
     )
 
     @Serializable
@@ -239,6 +240,7 @@ class GoldenCorpusTest {
                             bill.occurredAt shouldBe resolveSystemLocalEpochMs(it)
                         }
                         parseExp.transactionId?.let { bill.transactionId shouldBe it }
+                        parseExp.discountCents?.let { bill.discountCents shouldBe it }
                     }
                 }
             }

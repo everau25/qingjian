@@ -246,13 +246,32 @@ object TaobaoPlatformRule : PaymentPlatformRule {
             )
         }
 
-        val selectedAmounts = PlatformAmountMatcher.selectSingleAmount(prepared.orderedTexts, effectiveActualAmounts)
+        val completionControl = prepared.texts.any {
+            val stripped = PlatformDetectionSupport.stripTrailingArrows(it)
+            stripped in PlatformDetectionSupport.ecommerceCompletionControls ||
+                stripped in OcrTextLexicon.TAOBAO_FLASH_ORDER_CONTROLS
+        }
+        val bannerFallbackCents = if (explicitSuccess &&
+            effectiveActualAmounts.isEmpty() &&
+            completionControl &&
+            (!isPostCashierResultActivity(page.activity) || ctx.recentCashierTransition)
+        ) {
+            extractAlipayHeadsUpExpenseCents(prepared.texts, prepared.joined)
+        } else {
+            null
+        }
+        val selectedAmounts = if (bannerFallbackCents != null) {
+            listOf(bannerFallbackCents)
+        } else {
+            PlatformAmountMatcher.selectSingleAmount(prepared.orderedTexts, effectiveActualAmounts)
+        }
         val statusKind = if (explicitSuccess) "explicit_success" else "flash_live"
         val signals = PlatformDetectionSupport.buildSignals(
             prepared = prepared,
             statusKind = statusKind,
             actualAmounts = effectiveActualAmounts,
             selectedAmounts = selectedAmounts,
+            hasBannerCrossCheck = bannerFallbackCents != null,
             includeEcommerceSummary = true,
         )
         return PlatformDetectionSupport.finalizeSingleAmountMatch(
@@ -266,11 +285,6 @@ object TaobaoPlatformRule : PaymentPlatformRule {
             structureCheck = { transaction ->
                 val hasTime = listOf("支付时间", "付款时间", "转账时间", "交易时间", "成交时间")
                     .any(prepared.joined::contains)
-                val completionControl = prepared.texts.any {
-                    val stripped = PlatformDetectionSupport.stripTrailingArrows(it)
-                    stripped in PlatformDetectionSupport.ecommerceCompletionControls ||
-                        stripped in OcrTextLexicon.TAOBAO_FLASH_ORDER_CONTROLS
-                }
                 val dedicatedCashier = isDedicatedCashier(page.activity)
                 val taobaoFlashResultHost = ctx.recentCashierTransition || page.activity.startsWith("com.taobao.themis.")
                 when {
@@ -278,6 +292,7 @@ object TaobaoPlatformRule : PaymentPlatformRule {
                     // on live tracking pages so a single above-the-fold dish price is never booked.
                     taobaoFlashLive -> if (effectiveActualAmounts.size == 1) null else "taobao_flash_structure"
                     dedicatedCashier -> null
+                    bannerFallbackCents != null -> null
                     effectiveActualAmounts.size != 1 && !(transaction != null && hasTime) &&
                         !(taobaoFlashResultHost && completionControl && prepared.texts.none { it.contains("商品价格") }) -> "taobao_structure"
                     else -> null

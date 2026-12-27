@@ -12,6 +12,7 @@ package com.evenau25.qingjian.core
 
 import com.evenau25.qingjian.core.platforms.MeituanFamilySupport
 import com.evenau25.qingjian.core.platforms.PaymentPlatformRegistry
+import com.evenau25.qingjian.core.platforms.PlatformAmountMatcher
 import com.evenau25.qingjian.core.platforms.TaobaoPlatformRule
 import kotlin.math.abs
 
@@ -54,7 +55,7 @@ internal object OcrMerchantExtractor {
             "可直接消费|可用于发红包|资金已存入|转入零钱通|点击查看|微信收款|二维码收款|扫一扫向我付钱|无需加好友|个人收款码|收钱码|" +
             "商家收款|向我付钱|设置金额|清除金额|保存收款码|收款小账本|收款记录|收款语音提醒|语音播报|开启语音播报|微信收款到账|" +
             "支付宝到账|支付宝收款到账|收款到账|二维码收款到账|向你付款|今日收款|共计|累计收款|今日合计|微信支付有优惠|领金币|笔笔攒|" +
-            "花呗立减|继续转账|通知收款人|电子回单|查看回单|查看订单|继续逛逛|返回首页|农行掌银|中国农业银行|农业银行|京东支付|多多支付|" +
+            "花呗立减|继续转账|通知收款人|电子回单|查看回单|查看订单|查看訂单|继续逛逛|返回首页|回首页|农行掌银|中国农业银行|农业银行|京东支付|多多支付|" +
             "抖音支付|支付宝支付|微信支付|银联支付|云闪付|确认订单|实付款|实付金额|合计实付|实付合计|订单实付|已付金额|" +
             "^(?:在线支付|实付|合计|总计|小计)[：:]?$|待.{1,40}确认收款|等待.{1,20}收[款钱]|朋友未确认|将退还给你|退还给你|" +
             "未确认.*退还|账单详情|交易详情|交易明细|转账详情|全部账单|返回商家|完成|当前状态|账单服务|收款方服务|支付方式|付款方式|零钱|余额|" +
@@ -77,6 +78,15 @@ internal object OcrMerchantExtractor {
     private val genericTransferRecipients = setOf("对方", "朋友", "好友", "收款人", "收款方", "他", "她")
     private val productLabel = Regex("^(?:商品|商品说明|商品名称|交易说明)[：:]?")
     private val incomeTransferStatusCue = Regex("已收钱|已收款|你已收钱|你已收款|收款成功|收钱成功|二维码收款|个人收款码|收钱码|向你付款|向您付款|微信收款|支付宝收款")
+    private val taobaoOrderAnchor = Regex("^(?:查看订单|查看订单详情)[>〉›》→]?$")
+    private val taobaoOrderSuccessStatus = Regex("已下单|下单成功|订单支付成功|订单已支付|订单已付款成功|支付成功|付款成功")
+    private val headsUpBannerLineCue = Regex(
+        "^(?:交易提醒|支付提醒|付款提醒|动账提醒|支付宝|微信支付)$|^.{0,2}刚刚\\s*[⌄∨vV<]?$|你有一笔.*支出|支付宝积分",
+    )
+    private val taobaoOrderCardPromoReject = Regex(
+        "猜你喜欢|为你推荐|为您推荐|加码补贴|百亿补贴|领.{0,8}补贴|点击领取|全网热销|热销|首单价|大促价|元包邮|已售|已拼|好物推荐|精选好物",
+    )
+    private val trailingEllipsis = Regex("(?:\\.{2,}|…+)$")
 
     fun isMerchantInterfaceText(value: String): Boolean {
         val compact = value.filterNot(Char::isWhitespace)
@@ -191,6 +201,15 @@ internal object OcrMerchantExtractor {
                         !uiText.containsMatchIn(it) && !numericMerchant.containsMatchIn(it)
                 }
         }?.let { return it.take(80) }
+
+        taobaoOrderCardProductMerchant(
+            lines = lines,
+            height = height,
+            originPkg = originPkg,
+            compact = compact,
+            isPlausible = isPlausible,
+            sameRowVertically = sameRowVertically,
+        )?.let { return it }
 
         return ""
     }
@@ -307,5 +326,71 @@ internal object OcrMerchantExtractor {
             }.maxByOrNull { it.right }?.let { cleanFlashStore(it.text) }
         }.distinct()
         return actionAnchored.singleOrNull()
+    }
+
+    /**
+     * Fallback product title extractor for Taobao order-completion pages (`已下单` + `查看订单`)
+     * that omit store/amount headers (e.g. `UltronTradeHybridActivity` with an Alipay banner).
+     * Strictly anchored below any top heads-up banner and above / left-adjacent to `查看订单`
+     * so lower promo rows and "猜你喜欢" recommendations can never hijack the merchant.
+     */
+    private fun taobaoOrderCardProductMerchant(
+        lines: List<LocalOcrLine>,
+        height: Int,
+        originPkg: String,
+        compact: String,
+        isPlausible: (String) -> Boolean,
+        sameRowVertically: (LocalOcrLine, LocalOcrLine) -> Boolean,
+    ): String? {
+        if (originPkg != PaymentApps.TAOBAO) return null
+        if (!taobaoOrderSuccessStatus.containsMatchIn(compact)) return null
+        val anchors = lines.filter { taobaoOrderAnchor.matches(it.text.filterNot(Char::isWhitespace)) }
+        if (anchors.isEmpty()) return null
+
+        fun cleanProductCandidate(raw: String): String? {
+            val stripped = raw.trim().replace(trailingEllipsis, "").trim()
+            val compactLine = stripped.filterNot(Char::isWhitespace)
+            if (compactLine.length < 2) return null
+            if (taobaoOrderCardPromoReject.containsMatchIn(compactLine)) return null
+            if (PlatformAmountMatcher.isPromotionOrFeeLine(compactLine)) return null
+            return stripped.takeIf(isPlausible)?.take(80)
+        }
+
+        val geometricAnchors = anchors.filter { it.bottom > it.top && it.right > it.left }
+        if (geometricAnchors.isNotEmpty()) {
+            val anchor = geometricAnchors.minBy { it.top }
+            val anchorH = (anchor.bottom - anchor.top).coerceAtLeast(1)
+            val bannerBottom = lines.filter { line ->
+                line.bottom > line.top && line.top < anchor.top &&
+                    headsUpBannerLineCue.containsMatchIn(line.text.filterNot(Char::isWhitespace))
+            }.maxOfOrNull { it.bottom } ?: 0
+            val maxCardSpan = if (height > 0) maxOf((height * 0.28).toInt(), anchorH * 6) else anchorH * 8
+            val minTop = maxOf(bannerBottom, anchor.top - maxCardSpan)
+
+            val best = lines.mapNotNull { line ->
+                if (line === anchor || line.bottom <= line.top || line.right <= line.left) return@mapNotNull null
+                if (headsUpBannerLineCue.containsMatchIn(line.text.filterNot(Char::isWhitespace))) return@mapNotNull null
+                if (line.top < minTop) return@mapNotNull null
+                val aboveAnchor = line.bottom <= anchor.top + anchorH * 0.5
+                val sameRowLeft = sameRowVertically(line, anchor) && line.right <= anchor.left + anchorH * 0.5
+                if (!aboveAnchor && !sameRowLeft) return@mapNotNull null
+                val candidate = cleanProductCandidate(line.text) ?: return@mapNotNull null
+                Triple(line, candidate, abs(anchor.top - line.bottom))
+            }.minWithOrNull(
+                compareBy<Triple<LocalOcrLine, String, Int>> { it.third }
+                    .thenByDescending { it.first.top }
+                    .thenBy { it.first.left },
+            )
+            return best?.second
+        }
+
+        val anchorIdx = lines.indexOfFirst { taobaoOrderAnchor.matches(it.text.filterNot(Char::isWhitespace)) }
+        if (anchorIdx <= 0) return null
+        for (i in (anchorIdx - 1) downTo maxOf(0, anchorIdx - 3)) {
+            val text = lines[i].text
+            if (headsUpBannerLineCue.containsMatchIn(text.filterNot(Char::isWhitespace))) break
+            cleanProductCandidate(text)?.let { return it }
+        }
+        return null
     }
 }

@@ -57,7 +57,7 @@ object OcrTextLexicon {
     val STATUS_TRAILING_DECORATIONS = Regex("[!！。.,，>〉›》＞»→⟩\\s]+$")
 
     val ECOMMERCE_SUCCESS_STATUSES: List<String> = listOf(
-        "订单支付成功", "订单已支付", "付款已成功",
+        "订单已付款成功", "订单支付成功", "订单已支付", "付款已成功",
         "支付成功", "付款成功", "支付完成", "付款完成", "交易成功", "下单成功", "购买成功",
         "已下单",
     ).distinct().sortedByDescending { it.length }

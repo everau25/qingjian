@@ -61,6 +61,39 @@
     }
   },
   {
+    "id": "jd_cashierfinish_pos_inline_channel_discount",
+    "description": "JD CashierUserContentCompleteActivity inline channel paid + discount with promo coupon clutter",
+    "packageName": "com.jingdong.app.mall",
+    "activity": "com.jingdong.app.mall.bundle.cashierfinish.view.CashierUserContentCompleteActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "支付成功", "left": 380, "top": 200, "right": 660, "bottom": 256 },
+      { "text": "回首页", "left": 860, "top": 204, "right": 1000, "bottom": 250 },
+      { "text": "京东支付¥19.67，共优惠¥1.23", "left": 180, "top": 310, "right": 900, "bottom": 368 },
+      { "text": "查看訂单", "left": 390, "top": 430, "right": 690, "bottom": 484 },
+      { "text": "领¥100补贴", "left": 140, "top": 680, "right": 460, "bottom": 730 },
+      { "text": "3.27元支付券", "left": 140, "top": 780, "right": 480, "bottom": 830 },
+      { "text": "1元包邮", "left": 560, "top": 780, "right": 820, "bottom": 830 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 1967,
+      "discountCents": 123,
+      "direction": "EXPENSE",
+      "merchant": "京东消费",
+      "category": "购物消费",
+      "reliable": true,
+      "timeExplicit": false,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:02:00"
+    }
+  },
+  {
     "id": "jd_neg_orderdetail_ineligible",
     "description": "JD OrderDetailActivity is blocked as ineligible",
     "packageName": "com.jingdong.app.mall",
@@ -647,6 +680,42 @@
       "reliable": true,
       "timeExplicit": false,
       "transactionId": "TB2026061500000001"
+    }
+  },
+  {
+    "id": "taobao_ultron_pos_banner_product_title",
+    "description": "Taobao UltronTradeHybridActivity explicit success uses just-now Alipay banner amount and order-card product title while shielding recommendation prices",
+    "packageName": "com.taobao.taobao",
+    "activity": "com.alibaba.android.ultron.vfw.weex2.highPerformance.widget.UltronTradeHybridActivity",
+    "livePaymentLocalDateTime": "2026-06-15T12:02:00",
+    "lines": [
+      { "text": "交易提醒", "left": 120, "top": 80, "right": 340, "bottom": 120 },
+      { "text": "刚刚", "left": 860, "top": 80, "right": 960, "bottom": 120 },
+      { "text": "你有一笔18.90元的支出，点击领取2个", "left": 120, "top": 132, "right": 920, "bottom": 174 },
+      { "text": "支付宝积分。", "left": 120, "top": 180, "right": 360, "bottom": 220 },
+      { "text": "示例商品名..", "left": 220, "top": 340, "right": 740, "bottom": 392 },
+      { "text": "查看订单", "left": 720, "top": 430, "right": 940, "bottom": 482 },
+      { "text": "已下单，预计后天送达", "left": 120, "top": 500, "right": 680, "bottom": 548 },
+      { "text": "3元3件加码补贴", "left": 120, "top": 740, "right": 520, "bottom": 788 },
+      { "text": "20元无门槛券", "left": 580, "top": 740, "right": 920, "bottom": 788 },
+      { "text": "¥16.6首单价已售3000+", "left": 100, "top": 1185, "right": 480, "bottom": 1235 },
+      { "text": "¥20.8 全网热销1000+", "left": 560, "top": 1185, "right": 960, "bottom": 1235 }
+    ],
+    "expectDetect": {
+      "matched": true,
+      "reason": "matched_expense",
+      "direction": "EXPENSE",
+      "statusKind": "explicit_success"
+    },
+    "expectParse": {
+      "parsed": true,
+      "amountCents": 1890,
+      "discountCents": 0,
+      "direction": "EXPENSE",
+      "merchant": "示例商品名",
+      "reliable": true,
+      "timeExplicit": false,
+      "expectedOccurredLocalDateTime": "2026-06-15T12:02:00"
     }
   },
   {

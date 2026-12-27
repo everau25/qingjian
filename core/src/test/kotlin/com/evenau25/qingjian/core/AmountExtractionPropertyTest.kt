@@ -416,4 +416,176 @@ class AmountExtractionPropertyTest {
             merchantQrParsed.reliable.shouldBeTrue()
         }
     }
+
+    @Test
+    fun `U-1 JD completion page parses 订单已付款成功 and inline channel paid with discount while shielding promo prices`() = runBugProperty(
+        bugId = "U-1",
+        testName = "jd_completion_inline_channel_paid_and_promo_price_shielding",
+    ) { config ->
+        val jdActivity = "com.jingdong.app.mall.bundle.cashierfinish.view.CashierUserContentCompleteActivity"
+        val channelArb = Arb.of("京东支付", "白条支付", "京东白条支付", "云闪付支付", "微信支付", "支付宝支付")
+        val sepArb = Arb.of("，", ",", " ", "")
+        val promoLineArb = Arb.of(
+            "3.27元支付券",
+            "1元包邮",
+            "领¥100补贴",
+            "3元3件加码补贴",
+            "20元无门槛券",
+            "¥16.6首单价已售3000+",
+            "¥20.8 全网热销1000+",
+            "大促价¥8.53",
+            "¥12.9 已拼10万+件",
+        )
+        val fakeChannelPromoArb = Arb.of(
+            "开通京东支付¥0.01",
+            "京东支付立减¥5.00",
+            "京东支付¥1.00，领¥100补贴",
+            "微信支付1元领券",
+            "京东支付0.01元抽免单",
+            "美团支付¥0.01开会员",
+        )
+
+        checkAll(
+            config,
+            SyntheticArbs.realisticBillCents().withEdgecases(1_967L, 2_990L),
+            SyntheticArbs.realisticBillCents().withEdgecases(123L, 500L),
+            channelArb,
+            sepArb,
+            promoLineArb,
+            fakeChannelPromoArb,
+        ) { paidCents, discountCents, channel, sep, extraPromo, fakeChannelPromo ->
+            // 1. JD transition frame with 订单已付款成功 -> must match (never no_expense_status).
+            val transitionTexts = listOf(
+                "订单已付款成功",
+                "¥${Money.format(paidCents)}",
+                "查看訂单",
+            )
+            val transitionDiag = PaymentPageDetector.diagnose(
+                PaymentPage(PaymentApps.JD, 91, jdActivity, transitionTexts),
+            )
+            transitionDiag.reason shouldBe "matched_expense"
+            transitionDiag.match.shouldNotBeNull().amountCents shouldBe paidCents
+
+            val transitionParsed = LocalOcrBillParser.parse(
+                lines = listOf(
+                    SyntheticArbs.ocrLine("订单已付款成功", 320, 220, 440, 56),
+                    SyntheticArbs.ocrLine("¥${Money.format(paidCents)}", 340, 320, 340, 76),
+                    SyntheticArbs.ocrLine("查看訂单", 380, 540, 260, 48),
+                ),
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.JD}",
+            )
+            transitionParsed.shouldNotBeNull()
+            transitionParsed.amountCents shouldBe paidCents
+            transitionParsed.merchant shouldBe "京东消费"
+            transitionParsed.reliable.shouldBeTrue()
+
+            // 2. JD stable completion frame with inline "<channel>¥X，共优惠¥Y" + coupon/baoyou/recommend clutter.
+            val inlineLine = "${channel}¥${Money.format(paidCents)}${sep}共优惠¥${Money.format(discountCents)}"
+            val stableTexts = listOf(
+                "支付成功",
+                "回首页",
+                inlineLine,
+                "查看訂单",
+                "领¥100补贴",
+                "3.27元支付券",
+                "1元包邮",
+                extraPromo,
+            )
+            val stableDiag = PaymentPageDetector.diagnose(
+                PaymentPage(PaymentApps.JD, 92, jdActivity, stableTexts),
+            )
+            stableDiag.reason shouldBe "matched_expense"
+            stableDiag.match.shouldNotBeNull().amountCents shouldBe paidCents
+            stableDiag.signals.shouldNotBeNull().hasCompletionControl.shouldBeTrue()
+
+            val stableLines = listOf(
+                SyntheticArbs.ocrLine("支付成功", 380, 200, 280, 52),
+                SyntheticArbs.ocrLine("回首页", 840, 200, 160, 44),
+                SyntheticArbs.ocrLine(inlineLine, 180, 320, 720, 56),
+                SyntheticArbs.ocrLine("查看訂单", 380, 460, 260, 48),
+                SyntheticArbs.ocrLine("领¥100补贴", 140, 720, 340, 44),
+                SyntheticArbs.ocrLine("3.27元支付券", 140, 820, 360, 44),
+                SyntheticArbs.ocrLine("1元包邮", 560, 820, 260, 44),
+                SyntheticArbs.ocrLine(extraPromo, 140, 960, 520, 44),
+            )
+            val stableParsed = LocalOcrBillParser.parse(
+                lines = stableLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.JD}",
+            )
+            stableParsed.shouldNotBeNull()
+            stableParsed.amountCents shouldBe paidCents
+            stableParsed.discountCents shouldBe discountCents
+            stableParsed.merchant shouldBe "京东消费"
+            stableParsed.direction shouldBe Direction.EXPENSE
+            stableParsed.reliable.shouldBeTrue()
+
+            // Manual screenshot of the same JD completion page also extracts amount & discount cleanly.
+            val manualParsed = LocalOcrBillParser.parse(
+                lines = stableLines,
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = null,
+                expenseOnly = false,
+                origin = "manual:${PaymentApps.JD}",
+                automatic = false,
+            )
+            manualParsed.shouldNotBeNull()
+            manualParsed.amountCents shouldBe paidCents
+            manualParsed.discountCents shouldBe discountCents
+            manualParsed.reliable.shouldBeTrue()
+
+            // 3. Tier-1 explicit 实付款 ALWAYS wins over Tier-2 inline channel amount.
+            val tier1OverrideCents = paidCents + 100L
+            val tier1Diag = PaymentPageDetector.diagnose(
+                PaymentPage(
+                    PaymentApps.JD,
+                    93,
+                    jdActivity,
+                    listOf("支付成功", "实付款 ¥${Money.format(tier1OverrideCents)}", inlineLine, "完成"),
+                ),
+            )
+            tier1Diag.reason shouldBe "matched_expense"
+            tier1Diag.match.shouldNotBeNull().amountCents shouldBe tier1OverrideCents
+
+            // 4. Fake promotional channel copy + recommend clutter WITHOUT a real paid line must NEVER fabricate an amount.
+            val fakePage = PaymentPage(
+                PaymentApps.JD,
+                94,
+                jdActivity,
+                listOf("支付成功", "回首页", fakeChannelPromo, "3.27元支付券", "1元包邮", extraPromo),
+            )
+            PaymentPageDetector.detect(fakePage).shouldBeNull()
+
+            val fakeParsed = LocalOcrBillParser.parse(
+                lines = listOf(
+                    SyntheticArbs.ocrLine("支付成功", 380, 200, 280, 52),
+                    SyntheticArbs.ocrLine(fakeChannelPromo, 160, 360, 700, 48),
+                    SyntheticArbs.ocrLine("3.27元支付券", 160, 520, 360, 44),
+                    SyntheticArbs.ocrLine("1元包邮", 560, 520, 260, 44),
+                    SyntheticArbs.ocrLine(extraPromo, 160, 640, 520, 44),
+                ),
+                width = 1080,
+                height = 2400,
+                capturedAt = nowMs,
+                livePaymentAt = nowMs,
+                expenseOnly = true,
+                origin = "payment_auto:${PaymentApps.JD}",
+            )
+            if (fakeParsed != null) {
+                fakeParsed.amountCents.shouldBeNull()
+                fakeParsed.reliable.shouldBeFalse()
+            }
+        }
+    }
 }

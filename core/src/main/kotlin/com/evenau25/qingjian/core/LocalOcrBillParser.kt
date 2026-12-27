@@ -18,7 +18,7 @@ import com.evenau25.qingjian.core.platforms.TaobaoPlatformRule
 /** Conservative, entirely offline extraction of a single completed transaction. */
 object LocalOcrBillParser {
     private val paid = Regex(
-        "支付成功|付款成功|碰一下支付成功|碰一下付款成功|碰一下支付完成|订单支付成功|订单已支付|下单成功|已下单|购买成功|" +
+        "支付成功|付款成功|碰一下支付成功|碰一下付款成功|碰一下支付完成|订单已付款成功|订单支付成功|订单已支付|下单成功|已下单|购买成功|" +
             "转账成功|汇款成功|交易成功|支付完成|付款完成|转账完成|转账已受理|汇款已受理|跨行转账已受理|缴费成功|还款成功|" +
             "已转入对方(?:支付宝)?账户|扣款成功|成功扣款|已支付|已付款|你有一笔[0-9.,]+元?的支出",
     )
@@ -137,13 +137,16 @@ object LocalOcrBillParser {
                 normalizedZeroLines, orderPaidTotal, inlineOrderPaidTotal, trailingOrderPaidLabel, ::fieldLabel,
             )
         } else null
+        val channelPaidTotal = if (explicitTotal == null && orderTotal == null) {
+            PlatformAmountMatcher.extractChannelPaidAmounts(clean.map { it.text.replace(" ", "") }).singleOrNull()
+        } else null
         val liveEcommerceMode = originPkg in ecommerceApps && expenseOnly && livePaymentAt != null
-        val summaryTotal = if (explicitTotal == null && orderTotal == null && liveEcommerceMode) {
+        val summaryTotal = if (explicitTotal == null && orderTotal == null && channelPaidTotal == null && liveEcommerceMode) {
             OcrFieldExtractor.uniqueOrderAmount(
                 normalizedZeroLines, ecommerceSummaryLabel, inlineEcommerceSummaryTotal, trailingEcommerceSummaryLabel, ::fieldLabel,
             )
         } else null
-        val bannerTotal = if (explicitTotal == null && orderTotal == null && summaryTotal == null &&
+        val bannerTotal = if (explicitTotal == null && orderTotal == null && channelPaidTotal == null && summaryTotal == null &&
             originPkg == PaymentApps.TAOBAO && liveEcommerceMode &&
             TaobaoPlatformRule.alipayBannerTitles.any(compact::contains) && compact.contains("刚刚")
         ) {
@@ -152,7 +155,7 @@ object LocalOcrBillParser {
         } else null
         val hasConflictingHeaderAmounts = header == null &&
             OcrFieldExtractor.hasConflictingProminentHeaderAmounts(clean, width, height)
-        val successAnchoredTotal = if (explicitTotal == null && orderTotal == null && summaryTotal == null &&
+        val successAnchoredTotal = if (explicitTotal == null && orderTotal == null && channelPaidTotal == null && summaryTotal == null &&
             bannerTotal == null && platformHints?.preferredAmountCents == null &&
             (originPkg in ecommerceApps || !hasConflictingHeaderAmounts)
         ) {
@@ -160,7 +163,7 @@ object LocalOcrBillParser {
         } else {
             null
         }
-        val total = explicitTotal ?: orderTotal ?: summaryTotal ?: bannerTotal ?: platformHints?.preferredAmountCents ?: successAnchoredTotal
+        val total = explicitTotal ?: orderTotal ?: channelPaidTotal ?: summaryTotal ?: bannerTotal ?: platformHints?.preferredAmountCents ?: successAnchoredTotal
 
         val itemPrice = OcrFieldExtractor.uniqueLabeledAmount(
             clean.map { it.copy(text = it.text.replace(priceDetails, "")) }, itemPriceLabel, ::fieldLabel,
@@ -180,6 +183,7 @@ object LocalOcrBillParser {
                 platformHints.preferredAmountCents
             } else {
                 OcrFieldExtractor.agreedAmount(clean, explicitPaidTotal, genericAmountLabel, header?.second, ::fieldLabel)
+                    ?: channelPaidTotal?.takeIf { header == null }
                     ?: successAnchoredTotal
             }
         val manualExpense = manualCapture && !expenseOnly && livePaymentAt == null && !isRefund &&
