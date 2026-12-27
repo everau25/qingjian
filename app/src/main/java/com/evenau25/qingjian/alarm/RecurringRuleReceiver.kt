@@ -18,8 +18,11 @@ import com.evenau25.qingjian.domain.usecase.RecurringRuleFailure
 import com.evenau25.qingjian.domain.usecase.RecurringRunSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.time.ZonedDateTime
@@ -33,25 +36,26 @@ class RecurringRuleReceiver : BroadcastReceiver() {
         scope.launch {
             var diagnostics = CaptureDiagnosticSink.NoOp
             try {
-                withTimeoutOrNull(RECEIVER_TIMEOUT_MS) {
-                    if (!host.awaitDatabaseReady()) return@withTimeoutOrNull
-                    val runRecurring = host.runRecurringUseCase ?: return@withTimeoutOrNull
-                    val recurringRepo = host.recurringRepository ?: return@withTimeoutOrNull
-                    diagnostics = CaptureRuntimeHost.from(context)?.diagnostics ?: CaptureDiagnosticSink.NoOp
-                    executeRecurringSweep(
-                        runDue = { runRecurring.runDue() },
-                        recurringRepo = recurringRepo,
-                        clock = host.clock,
-                        diagnostics = diagnostics,
-                        reschedule = { rules, nowZdt, excludedRuleIds ->
-                            host.alarmScheduler.rescheduleRecurring(
-                                rules = rules,
-                                nowZdt = nowZdt,
-                                excludedRuleIds = excludedRuleIds,
-                            )
-                        },
-                    )
-                }
+                val dbReady = withTimeoutOrNull(DB_WAIT_TIMEOUT_MS) {
+                    host.awaitDatabaseReady()
+                } == true
+                if (!dbReady) return@launch
+                val runRecurring = host.runRecurringUseCase ?: return@launch
+                val recurringRepo = host.recurringRepository ?: return@launch
+                diagnostics = CaptureRuntimeHost.from(context)?.diagnostics ?: CaptureDiagnosticSink.NoOp
+                executeRecurringSweep(
+                    runDue = { runRecurring.runDue() },
+                    recurringRepo = recurringRepo,
+                    clock = host.clock,
+                    diagnostics = diagnostics,
+                    reschedule = { rules, nowZdt, excludedRuleIds ->
+                        host.alarmScheduler.rescheduleRecurring(
+                            rules = rules,
+                            nowZdt = nowZdt,
+                            excludedRuleIds = excludedRuleIds,
+                        )
+                    },
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -62,13 +66,19 @@ class RecurringRuleReceiver : BroadcastReceiver() {
                     detailJson = """{"error":"${escapeJson(t::class.simpleName ?: "Throwable")}"}""",
                 )
             } finally {
-                pendingResult.finish()
+                try {
+                    runCatching { pendingResult.finish() }
+                } finally {
+                    scope.cancel()
+                }
             }
         }
     }
 
     companion object {
-        private const val RECEIVER_TIMEOUT_MS = 8_500L
+        internal const val DB_WAIT_TIMEOUT_MS = 1_500L
+        internal const val RUN_DUE_TIMEOUT_MS = 6_000L
+        internal const val RESCHEDULE_TIMEOUT_MS = 2_000L
 
         internal suspend fun executeRecurringSweep(
             runDue: suspend () -> RecurringRunSummary,
@@ -76,46 +86,75 @@ class RecurringRuleReceiver : BroadcastReceiver() {
             clock: ClockPort,
             diagnostics: CaptureDiagnosticSink,
             reschedule: (rules: List<RecurringRule>, nowZdt: ZonedDateTime, excludedRuleIds: Set<Long>) -> Long?,
+            runDueTimeoutMs: Long = RUN_DUE_TIMEOUT_MS,
+            rescheduleTimeoutMs: Long = RESCHEDULE_TIMEOUT_MS,
         ): RecurringRunSummary? {
             var summary: RecurringRunSummary? = null
             var failedRuleIds: Set<Long> = emptySet()
             try {
-                summary = runDue()
-                failedRuleIds = summary.failedRuleIds
-                if (summary.failedRules.isNotEmpty()) {
+                try {
+                    val completed = withTimeoutOrNull(runDueTimeoutMs) {
+                        runDue()
+                    }
+                    if (completed == null) {
+                        diagnostics.recordEvent(
+                            category = "recurring",
+                            stage = "run_due",
+                            outcome = "timeout",
+                            detailJson = """{"timeoutMs":$runDueTimeoutMs}""",
+                        )
+                    } else {
+                        summary = completed
+                        failedRuleIds = completed.failedRuleIds
+                        if (completed.failedRules.isNotEmpty()) {
+                            diagnostics.recordEvent(
+                                category = "recurring",
+                                stage = "run_due",
+                                outcome = "partial_failure",
+                                detailJson = formatFailuresJson(completed.failedRules),
+                            )
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
                     diagnostics.recordEvent(
                         category = "recurring",
                         stage = "run_due",
-                        outcome = "partial_failure",
-                        detailJson = formatFailuresJson(summary.failedRules),
+                        outcome = "error",
+                        detailJson = """{"error":"${escapeJson(t::class.simpleName ?: "Throwable")}"}""",
                     )
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                diagnostics.recordEvent(
-                    category = "recurring",
-                    stage = "run_due",
-                    outcome = "error",
-                    detailJson = """{"error":"${escapeJson(t::class.simpleName ?: "Throwable")}"}""",
-                )
-            }
-
-            try {
-                val nowZdt = ZonedDateTime.ofInstant(
-                    Instant.ofEpochMilli(clock.nowMillis()),
-                    clock.zoneId(),
-                )
-                reschedule(recurringRepo.getAll(), nowZdt, failedRuleIds)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                diagnostics.recordEvent(
-                    category = "recurring",
-                    stage = "reschedule",
-                    outcome = "error",
-                    detailJson = """{"error":"${escapeJson(t::class.simpleName ?: "Throwable")}"}""",
-                )
+            } finally {
+                withContext(NonCancellable) {
+                    try {
+                        val rescheduled = withTimeoutOrNull(rescheduleTimeoutMs) {
+                            val nowZdt = ZonedDateTime.ofInstant(
+                                Instant.ofEpochMilli(clock.nowMillis()),
+                                clock.zoneId(),
+                            )
+                            reschedule(recurringRepo.getAll(), nowZdt, failedRuleIds)
+                            true
+                        }
+                        if (rescheduled != true) {
+                            diagnostics.recordEvent(
+                                category = "recurring",
+                                stage = "reschedule",
+                                outcome = "timeout",
+                                detailJson = """{"timeoutMs":$rescheduleTimeoutMs}""",
+                            )
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        diagnostics.recordEvent(
+                            category = "recurring",
+                            stage = "reschedule",
+                            outcome = "error",
+                            detailJson = """{"error":"${escapeJson(t::class.simpleName ?: "Throwable")}"}""",
+                        )
+                    }
+                }
             }
             return summary
         }

@@ -593,4 +593,54 @@ class BudgetAndRecurringManagePropertyTest {
             )
             dialogsFile.readText(Charsets.UTF_8) shouldContain "LocalAppLocked.current"
         }
+
+    @Test
+    fun `P1-6 buildSavedRecurringRule clears stale toAccountId when switching TRANSFER rule to EXPENSE or INCOME`() {
+        val originalTransfer = RecurringRule(
+            id = 55L,
+            uid = "rec-transfer-55",
+            name = "每月还房贷转账",
+            ledgerId = 3L,
+            type = TransactionKind.TRANSFER,
+            amountCents = 300_000L,
+            categoryId = null,
+            accountId = 1L,
+            toAccountId = 2L,
+            merchant = "房贷转账",
+            frequency = RecurrenceFrequency.MONTHLY,
+            startEpochDay = today.toEpochDay(),
+            nextDueEpochDay = today.toEpochDay(),
+        )
+
+        val editedToExpense = buildSavedRecurringRule(
+            initial = originalTransfer,
+            activeLedgerId = 1L,
+            name = "每月房贷支出",
+            type = TransactionKind.EXPENSE,
+            amountCents = 300_000L,
+            categoryId = 6L,
+            accountId = 1L,
+            frequency = RecurrenceFrequency.MONTHLY,
+            today = today,
+        )
+        editedToExpense.type shouldBe TransactionKind.EXPENSE
+        editedToExpense.ledgerId shouldBe 3L
+        editedToExpense.categoryId shouldBe 6L
+        editedToExpense.toAccountId.shouldBeNull()
+
+        val editedToIncome = buildSavedRecurringRule(
+            initial = originalTransfer,
+            activeLedgerId = 1L,
+            name = "每月返现",
+            type = TransactionKind.INCOME,
+            amountCents = 10_000L,
+            categoryId = 11L,
+            accountId = 1L,
+            frequency = RecurrenceFrequency.MONTHLY,
+            today = today,
+        )
+        editedToIncome.type shouldBe TransactionKind.INCOME
+        editedToIncome.toAccountId.shouldBeNull()
+        editedToIncome.categoryId shouldBe 11L
+    }
 }

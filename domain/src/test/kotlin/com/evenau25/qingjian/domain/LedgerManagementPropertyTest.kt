@@ -391,6 +391,122 @@ class LedgerManagementPropertyTest {
     }
 
     @Test
+    fun `P1-6 saveRecurringRule clears toAccountId on non-TRANSFER and validates REFUND, TRANSFER accounts, foreign keys, and category direction`() =
+        runTest {
+            val clock = TestClockPort(baseMs)
+            val db = FakeDomainDatabase()
+            val fixture = db.useCases(clock)
+            val basics = db.seedBasicLedgerAndCategories()
+            val acc1 = db.seedAccount("acc_1", "微信零钱", AccountType.ASSET, 50_000L)
+            val acc2 = db.seedAccount("acc_2", "招行卡", AccountType.ASSET, 50_000L)
+            val incomeCatId = fixture.manage.saveCategory(Category(uid = "", name = "工资", direction = Direction.INCOME))
+
+            // 1. Non-TRANSFER rule carrying stale toAccountId MUST forcibly clear toAccountId = null.
+            val staleExpenseId = fixture.manage.saveRecurringRule(
+                RecurringRule(
+                    uid = "",
+                    name = "房租支出",
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 200_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc1.id,
+                    toAccountId = acc2.id,
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    startEpochDay = baseEpochDay,
+                    nextDueEpochDay = baseEpochDay,
+                ),
+            )
+            db.recurringRepo.getById(staleExpenseId).shouldNotBeNull().toAccountId.shouldBeNull()
+
+            // 2. TRANSFER rule enforces distinct valid accounts and clears categoryId = null.
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveRecurringRule(
+                    RecurringRule(
+                        uid = "",
+                        name = "缺转入账户",
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.TRANSFER,
+                        amountCents = 10_000L,
+                        accountId = acc1.id,
+                        toAccountId = null,
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        startEpochDay = baseEpochDay,
+                        nextDueEpochDay = baseEpochDay,
+                    ),
+                )
+            }.message.shouldNotBeNull() shouldContain "转入账户"
+
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveRecurringRule(
+                    RecurringRule(
+                        uid = "",
+                        name = "同账户互转",
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.TRANSFER,
+                        amountCents = 10_000L,
+                        accountId = acc1.id,
+                        toAccountId = acc1.id,
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        startEpochDay = baseEpochDay,
+                        nextDueEpochDay = baseEpochDay,
+                    ),
+                )
+            }.message.shouldNotBeNull() shouldContain "不能相同"
+
+            val validTransferId = fixture.manage.saveRecurringRule(
+                RecurringRule(
+                    uid = "",
+                    name = "每月定投转账",
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.TRANSFER,
+                    amountCents = 100_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc1.id,
+                    toAccountId = acc2.id,
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    startEpochDay = baseEpochDay,
+                    nextDueEpochDay = baseEpochDay,
+                ),
+            )
+            val savedTransfer = db.recurringRepo.getById(validTransferId).shouldNotBeNull()
+            savedTransfer.toAccountId shouldBe acc2.id
+            savedTransfer.categoryId.shouldBeNull()
+
+            // 3. REFUND recurring rule, mismatched category direction, and missing foreign keys MUST be rejected.
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, acc1.id, basics.foodCategoryId).copy(type = TransactionKind.REFUND),
+                )
+            }.message.shouldNotBeNull() shouldContain "退款"
+
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, acc1.id, incomeCatId),
+                )
+            }.message.shouldNotBeNull() shouldContain "方向"
+
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveRecurringRule(
+                    sampleRecurring(999_999L, acc1.id, basics.foodCategoryId),
+                )
+            }.message.shouldNotBeNull() shouldContain "账本"
+
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, 999_999L, basics.foodCategoryId),
+                )
+            }.message.shouldNotBeNull() shouldContain "账户"
+
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, acc1.id, basics.foodCategoryId)
+                        .copy(endEpochDay = baseEpochDay - 1L),
+                )
+            }.message.shouldNotBeNull() shouldContain "结束日期"
+        }
+
+    @Test
     fun `batch delete orders REFUND first rolls back atomically and snapshot-restore preserves all fields and balance`() =
         runBugProperty(
             bugId = "PLAN-3A",

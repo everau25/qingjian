@@ -172,17 +172,25 @@ internal fun buildSavedRecurringRule(
     today: LocalDate,
     nowMs: Long = System.currentTimeMillis(),
     uidProvider: () -> String = { UUID.randomUUID().toString() },
+    toAccountId: Long? = null,
 ): RecurringRule {
     val clean = name.trim()
     val targetLedgerId = initial?.ledgerId?.takeIf { it > 0L } ?: activeLedgerId
+    val sanitizedToAccountId = if (type == TransactionKind.TRANSFER) {
+        toAccountId ?: initial?.toAccountId
+    } else {
+        null
+    }
+    val sanitizedCategoryId = if (type == TransactionKind.TRANSFER) null else categoryId
     if (initial != null) {
         return initial.copy(
             name = clean,
             ledgerId = targetLedgerId,
             type = type,
             amountCents = amountCents,
-            categoryId = categoryId,
+            categoryId = sanitizedCategoryId,
             accountId = accountId,
+            toAccountId = sanitizedToAccountId,
             merchant = clean,
             frequency = frequency,
         )
@@ -195,8 +203,9 @@ internal fun buildSavedRecurringRule(
         ledgerId = targetLedgerId,
         type = type,
         amountCents = amountCents,
-        categoryId = categoryId,
+        categoryId = sanitizedCategoryId,
         accountId = accountId,
+        toAccountId = sanitizedToAccountId,
         merchant = clean,
         frequency = frequency,
         dayOfMonth = today.dayOfMonth,

@@ -8,6 +8,7 @@ package com.evenau25.qingjian.domain.usecase
 
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.MerchantMatchMode
+import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Budget
@@ -373,14 +374,62 @@ class LedgerManagementUseCase(
     suspend fun saveRecurringRule(rule: RecurringRule): Long {
         val trimmed = rule.name.trim()
         if (trimmed.isEmpty()) throw DomainValidationException("请输入规则名称")
+        if (rule.type == TransactionKind.REFUND) {
+            throw DomainValidationException("周期规则不支持退款类型")
+        }
         if (rule.amountCents <= 0L) throw DomainValidationException("金额必须大于 0")
-        return recurringRepo.upsert(
-            rule.copy(
-                uid = rule.uid.ifBlank { "rec_${UUID.randomUUID()}" },
-                name = trimmed,
-                createdAtMs = if (rule.createdAtMs > 0L) rule.createdAtMs else clock.nowMillis(),
-            ),
-        )
+        if (rule.amountCents > Money.MAX_CENTS) throw DomainValidationException("金额超出允许范围")
+        if (rule.intervalCount < 1) throw DomainValidationException("周期间隔必须大于 0")
+        if (rule.timeOfDayMinutes !in 0..RunRecurringUseCase.END_OF_DAY_MINUTES) {
+            throw DomainValidationException("执行时间无效")
+        }
+        if (rule.endEpochDay != null && rule.endEpochDay < rule.startEpochDay) {
+            throw DomainValidationException("结束日期不可早于开始日期")
+        }
+        val sanitizedToAccountId: Long?
+        val sanitizedCategoryId: Long?
+        if (rule.type == TransactionKind.TRANSFER) {
+            val toId = rule.toAccountId
+            if (toId == null || toId <= 0L) {
+                throw DomainValidationException("转账周期规则必须选择转入账户")
+            }
+            if (toId == rule.accountId) {
+                throw DomainValidationException("转账转出与转入账户不能相同")
+            }
+            sanitizedToAccountId = toId
+            sanitizedCategoryId = null
+        } else {
+            sanitizedToAccountId = null
+            sanitizedCategoryId = rule.categoryId
+        }
+        return txRunner.inTransaction {
+            if (ledgerRepo.getById(rule.ledgerId) == null) {
+                throw DomainValidationException("所属账本不存在")
+            }
+            if (accountRepo.getById(rule.accountId) == null) {
+                throw DomainValidationException("关联账户不存在")
+            }
+            if (sanitizedToAccountId != null && accountRepo.getById(sanitizedToAccountId) == null) {
+                throw DomainValidationException("转入账户不存在")
+            }
+            if (sanitizedCategoryId != null) {
+                val cat = categoryRepo.getById(sanitizedCategoryId)
+                    ?: throw DomainValidationException("关联分类不存在")
+                val expectedDir = if (rule.type == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
+                if (cat.direction != expectedDir) {
+                    throw DomainValidationException("分类方向与周期规则类型不匹配")
+                }
+            }
+            recurringRepo.upsert(
+                rule.copy(
+                    uid = rule.uid.ifBlank { "rec_${UUID.randomUUID()}" },
+                    name = trimmed,
+                    categoryId = sanitizedCategoryId,
+                    toAccountId = sanitizedToAccountId,
+                    createdAtMs = if (rule.createdAtMs > 0L) rule.createdAtMs else clock.nowMillis(),
+                ),
+            )
+        }
     }
 
     suspend fun deleteRecurringRule(ruleId: Long) {

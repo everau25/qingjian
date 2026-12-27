@@ -22,10 +22,13 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.property.checkAll
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Test
+import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -192,5 +195,81 @@ class RecurringAlarmAndReceiverPropertyTest {
                 reschedule = { _, _, _ -> null },
             )
         }
+    }
+
+    @Test
+    fun `P1-6 runDue timeout still executes reschedule in finally with independent fallback budget and onReceive cancels temporary scope`() = runTest {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val today = LocalDate.of(2026, 6, 15)
+        val at0805 = ZonedDateTime.of(today, java.time.LocalTime.of(8, 5), zone)
+        val clock = StubClock(at0805.toInstant().toEpochMilli(), zone)
+        val eveningRule = sampleRule(id = 20L, nextDueDate = today, timeOfDayMinutes = 22 * 60)
+        val repo = StubRecurringRepo(listOf(eveningRule))
+
+        // 1. Even if runDue hangs past the old 8.5s receiver cap (e.g. 9s), runDue times out independently at 6s
+        //    and reschedule() STILL runs inside finally so future recurring alarms are never permanently lost.
+        val events = mutableListOf<Pair<String, String>>()
+        var rescheduleCalled = false
+        var scheduledTriggerMs: Long? = null
+        withTimeoutOrNull(8_500L) {
+            RecurringRuleReceiver.executeRecurringSweep(
+                runDue = {
+                    delay(9_000L)
+                    RecurringRunSummary(1, emptyList(), 0)
+                },
+                recurringRepo = repo,
+                clock = clock,
+                diagnostics = CaptureDiagnosticSink { _, stage, outcome, _ ->
+                    events += stage to outcome
+                },
+                reschedule = { rules, nowZdt, excluded ->
+                    rescheduleCalled = true
+                    AlarmScheduler.computeNextRecurringTriggerMs(rules, nowZdt, excluded).also {
+                        scheduledTriggerMs = it
+                    }
+                },
+            )
+        }
+        rescheduleCalled shouldBe true
+        scheduledTriggerMs shouldBe ZonedDateTime.of(today, java.time.LocalTime.of(22, 0), zone).toInstant().toEpochMilli()
+        events shouldBe listOf("run_due" to "timeout")
+
+        // 2. Even on explicit CancellationException in runDue, finally still runs reschedule with NonCancellable and rethrows.
+        var rescheduledOnCancel = false
+        shouldThrow<CancellationException> {
+            RecurringRuleReceiver.executeRecurringSweep(
+                runDue = { throw CancellationException("external_cancel") },
+                recurringRepo = repo,
+                clock = clock,
+                diagnostics = CaptureDiagnosticSink.NoOp,
+                reschedule = { _, _, _ ->
+                    rescheduledOnCancel = true
+                    null
+                },
+            )
+        }
+        rescheduledOnCancel shouldBe true
+
+        // 3. Source-level guard: RecurringRuleReceiver cancels its temporary CoroutineScope in finally.
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        var repoRoot: File? = null
+        while (dir != null) {
+            if (File(dir, "settings.gradle.kts").isFile && File(dir, "app/build.gradle.kts").isFile) {
+                repoRoot = dir
+                break
+            }
+            val child = File(dir, "qingjian")
+            if (File(child, "settings.gradle.kts").isFile && File(child, "app/build.gradle.kts").isFile) {
+                repoRoot = child
+                break
+            }
+            dir = dir.parentFile
+        }
+        val receiverSrc = File(
+            requireNotNull(repoRoot),
+            "app/src/main/java/com/evenau25/qingjian/alarm/RecurringRuleReceiver.kt",
+        ).readText(Charsets.UTF_8)
+        receiverSrc.contains("scope.cancel()") shouldBe true
+        receiverSrc.contains("NonCancellable") shouldBe true
     }
 }
