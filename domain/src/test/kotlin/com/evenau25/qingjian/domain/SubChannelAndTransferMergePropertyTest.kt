@@ -34,6 +34,7 @@ import io.kotest.property.Arb
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.element
 import io.kotest.property.arbitrary.long
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import org.junit.Test
 import java.time.Instant
@@ -268,6 +269,91 @@ class SubChannelAndTransferMergePropertyTest {
                 committed.summary.type shouldBe TransactionKind.INCOME
                 // Original expense with linked refund MUST remain EXPENSE (never corrupted or crashing)
                 db.txRepo.getById(origExp.id)!!.type shouldBe TransactionKind.EXPENSE
+            }
+        }
+
+    @Test
+    fun `P1-3 internal transfer merge preserves second-leg identities across prepareCandidate and commitCandidate`() =
+        runBugProperty(
+            bugId = "P1-3",
+            testName = "internal_transfer_merge_preserves_second_leg_identities",
+        ) { config ->
+            val baseMs = Instant.parse("2026-12-25T10:00:00Z").toEpochMilli()
+            checkAll(
+                config,
+                SyntheticArbs.realisticBillCents().withEdgecases(10_000L, 50_000L),
+                SyntheticArbs.syntheticTxId(),
+                SyntheticArbs.syntheticTxId(),
+                Arb.boolean(),
+            ) { cents, leg1TxId, rawLeg2TxId, mergeInPhase2 ->
+                val leg2TxId = if (rawLeg2TxId == leg1TxId) "${rawLeg2TxId}B" else rawLeg2TxId
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                db.seedBasicLedgerAndCategories()
+                val debitInit = 1_000_000L
+                val wechatInit = 200_000L
+                val debit = db.seedAccount("a_abc_debit", "农行储蓄卡 2211", AccountType.ASSET, debitInit)
+                val wechatAcc = db.seedAccount("a_wechat", "微信零钱", AccountType.ASSET, wechatInit)
+                db.channelDefaultRepo.setChannelDefault("wechat", wechatAcc.id)
+
+                val leg1Cap = Capture(
+                    source = Source.OCR,
+                    origin = "payment_auto:${PaymentApps.ABC_BANK}",
+                    text = "转账成功\n农行储蓄卡(2211)\n零钱充值\n¥${Money.format(cents)}\n交易单号：$leg1TxId",
+                    receivedAt = baseMs,
+                )
+                val leg1Bill = ParsedBill(cents, Direction.EXPENSE, "零钱充值", "其他", baseMs, leg1TxId, true, "ok", true)
+
+                val leg2Cap = Capture(
+                    source = Source.OCR,
+                    origin = "payment_auto:${PaymentApps.WECHAT}",
+                    text = "已存入零钱\n零钱充值\n¥${Money.format(cents)}\n微信支付单号：$leg2TxId",
+                    receivedAt = baseMs + 20_000L,
+                )
+                val leg2Bill = ParsedBill(cents, Direction.INCOME, "零钱充值", "其他", baseMs + 20_000L, leg2TxId, true, "ok", true)
+
+                val mergedTxId = if (!mergeInPhase2) {
+                    // Phase 1 merge: commit Leg 1 first, then prepare Leg 2.
+                    val prep1 = fixture.capture.prepareCandidate(leg1Cap, leg1Bill, "p13-l1-$cents", false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    fixture.capture.commitCandidate(prep1.candidate, null)
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+                    val prep2 = fixture.capture.prepareCandidate(leg2Cap, leg2Bill, "p13-l2-$cents", false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                    prep2.mergedAsTransfer.shouldBeTrue()
+                    prep2.existing.transactionId
+                } else {
+                    // Phase 2 merge: prepare Leg 2 before Leg 1 commits, then commit Leg 1, then commit Leg 2.
+                    val prep2 = fixture.capture.prepareCandidate(leg2Cap, leg2Bill, "p13-l2-$cents", false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val prep1 = fixture.capture.prepareCandidate(leg1Cap, leg1Bill, "p13-l1-$cents", false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    fixture.capture.commitCandidate(prep1.candidate, null)
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+                    val commit2 = fixture.capture.commitCandidate(prep2.candidate, null)
+                        .shouldBeInstanceOf<CaptureIngestResult.DuplicateSkipped>()
+                    commit2.mergedAsTransfer.shouldBeTrue()
+                    commit2.existing.transactionId
+                }
+
+                // Merged transfer MUST carry BOTH leg 1 and leg 2 scoped identities.
+                val storedIds = db.identityRepo.getByTransactionId(mergedTxId)
+                storedIds.any { it.scope == "wechat" && it.value == leg2TxId }.shouldBeTrue()
+
+                // Replaying Leg 2 later with a brand-new eventKey MUST be suppressed by scoped identity!
+                val replay2 = fixture.capture.prepareCandidate(
+                    capture = leg2Cap.copy(receivedAt = baseMs + 600_000L),
+                    bill = leg2Bill.copy(occurredAt = baseMs + 600_000L),
+                    eventKey = "p13-l2-replay-$cents",
+                    requireReview = false,
+                ).shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                replay2.existing.transactionId shouldBe mergedTxId
+                db.txRepo.getAll().size shouldBe 1
+                db.accountRepo.getById(debit.id)!!.balanceCents shouldBe (debitInit - cents)
+                db.accountRepo.getById(wechatAcc.id)!!.balanceCents shouldBe (wechatInit + cents)
             }
         }
 }

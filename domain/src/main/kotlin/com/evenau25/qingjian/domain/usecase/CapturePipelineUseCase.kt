@@ -181,6 +181,7 @@ class CapturePipelineUseCase(
                 direction = direction,
                 resolvedAccount = resolvedAccount,
                 recentTxs = preDedup.recentTxs,
+                identities = identities,
                 eventKey = eventKey,
                 alreadyInTransaction = false,
             )
@@ -247,6 +248,7 @@ class CapturePipelineUseCase(
         var resolvedRefundAmount = overrides?.amountCents ?: candidate.amountCents
         var refundParentIsReview = false
         var refundOriginalCategoryId: Long? = null
+        var resolvedDuplicateOfId = candidate.duplicateOfId
         if (isRefund) {
             val refundDecision = CapturePipelineSupport.resolveRefundCommitInTx(
                 candidate = candidate,
@@ -267,36 +269,51 @@ class CapturePipelineUseCase(
         } else {
             val effectiveAmount = overrides?.amountCents ?: candidate.amountCents
             val effectiveType = overrides?.type ?: candidate.type
-            val effectiveDir = if (effectiveType == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
-
-            val preDedup = when (
-                val check = dedupResolver.checkPreAccountDedup(
-                    capture = candidate.capture,
-                    bill = candidate.bill,
+            if (effectiveType == TransactionKind.EXPENSE || effectiveType == TransactionKind.INCOME) {
+                val effectiveDir = if (effectiveType == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
+                val effectiveMerchant = (overrides?.merchant ?: candidate.merchant).trim()
+                val effectiveDiscount = if (effectiveType == TransactionKind.EXPENSE) {
+                    (overrides?.discountCents ?: candidate.discountCents)
+                        .coerceIn(0L, (Money.MAX_CENTS - effectiveAmount).coerceAtLeast(0L))
+                } else {
+                    0L
+                }
+                val effectiveBill = candidate.bill.copy(
                     amountCents = effectiveAmount,
                     direction = effectiveDir,
-                    identities = candidate.identities,
-                    eventKey = candidate.eventKey,
-                    alreadyInTransaction = true,
-                    persistSimpleDuplicateSideEffects = true,
-                    exactDupMissingSummaryReason = "重复账单已被删除",
+                    merchant = effectiveMerchant,
+                    discountCents = effectiveDiscount,
                 )
-            ) {
-                is DedupCheckResult.Duplicate -> return@inTransaction check.toIngestResult()
-                is DedupCheckResult.Skipped -> return@inTransaction CaptureIngestResult.Skipped(check.reason)
-                is DedupCheckResult.Continue -> check
-            }
 
-            if (effectiveType == TransactionKind.EXPENSE || effectiveType == TransactionKind.INCOME) {
+                val preDedup = when (
+                    val check = dedupResolver.checkPreAccountDedup(
+                        capture = candidate.capture,
+                        bill = effectiveBill,
+                        amountCents = effectiveAmount,
+                        direction = effectiveDir,
+                        identities = candidate.identities,
+                        eventKey = candidate.eventKey,
+                        alreadyInTransaction = true,
+                        persistSimpleDuplicateSideEffects = true,
+                        exactDupMissingSummaryReason = "重复账单已被删除",
+                    )
+                ) {
+                    is DedupCheckResult.Duplicate -> return@inTransaction check.toIngestResult()
+                    is DedupCheckResult.Skipped -> return@inTransaction CaptureIngestResult.Skipped(check.reason)
+                    is DedupCheckResult.Continue -> check
+                }
+                resolvedDuplicateOfId = preDedup.possibleDuplicateId
+
                 val resolvedAcc = (overrides?.accountId ?: candidate.accountId)?.let { accountRepo.getById(it) }
                 when (
                     val transfer = dedupResolver.evaluateAndMergeTransfer(
                         capture = candidate.capture,
-                        bill = candidate.bill,
+                        bill = effectiveBill,
                         amountCents = effectiveAmount,
                         direction = effectiveDir,
                         resolvedAccount = resolvedAcc,
                         recentTxs = preDedup.recentTxs,
+                        identities = candidate.identities,
                         eventKey = candidate.eventKey,
                         alreadyInTransaction = true,
                     )
@@ -353,7 +370,7 @@ class CapturePipelineUseCase(
                 externalTxId = candidate.bill.transactionId,
                 externalRefundId = candidate.externalRefundId,
                 reviewState = finalReviewState,
-                duplicateOfId = candidate.duplicateOfId,
+                duplicateOfId = resolvedDuplicateOfId,
                 identities = if (isRefund) emptyList() else candidate.identities,
             ),
         )

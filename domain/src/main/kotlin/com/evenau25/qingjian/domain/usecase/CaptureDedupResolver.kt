@@ -257,6 +257,7 @@ internal class CaptureDedupResolver(
         direction: Direction,
         resolvedAccount: Account?,
         recentTxs: List<Transaction>,
+        identities: List<TransactionIdentity> = emptyList(),
         eventKey: String?,
         alreadyInTransaction: Boolean,
     ): TransferCheckResult {
@@ -279,7 +280,14 @@ internal class CaptureDedupResolver(
                         toAccountId = transferDecision.toAccountId,
                         label = transferDecision.label,
                     )
-                    if (applied && eventKey != null) captureEventRepo.remember(eventKey, capture.receivedAt)
+                    if (applied) {
+                        CapturePipelineSupport.mergeIdentitiesSafely(
+                            txId = transferDecision.existingTxId,
+                            incoming = identities,
+                            identityRepo = identityRepo,
+                        )
+                        if (eventKey != null) captureEventRepo.remember(eventKey, capture.receivedAt)
+                    }
                     applied
                 }
                 if (merged) {

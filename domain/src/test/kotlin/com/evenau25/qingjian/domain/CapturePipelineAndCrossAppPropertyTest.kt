@@ -25,6 +25,7 @@ import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
+import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.usecase.AccountChannelResolver
 import com.evenau25.qingjian.pbt.SyntheticArbs
 import com.evenau25.qingjian.pbt.runBugProperty
@@ -37,6 +38,7 @@ import io.kotest.property.Arb
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.element
 import io.kotest.property.arbitrary.long
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import org.junit.Test
 
@@ -1265,6 +1267,131 @@ class CapturePipelineAndCrossAppPropertyTest {
                     )
                 }
                 orphanRefResult.exceptionOrNull().shouldBeInstanceOf<DomainValidationException>()
+            }
+        }
+
+    @Test
+    fun `P1-3 Phase-2 commitCandidate applies overlay overrides before cross-app duplicate and transfer checks`() =
+        runBugProperty(
+            bugId = "P1-3",
+            testName = "phase2_commit_applies_overlay_overrides_before_dedup_and_transfer",
+        ) { config ->
+            checkAll(
+                config,
+                SyntheticArbs.wholeSecondEpochMs(),
+                SyntheticArbs.realisticBillCents().withEdgecases(1_500L, 2_890L),
+                SyntheticArbs.syntheticTxId(),
+            ) { ts, amount, txId ->
+                val clock = TestClockPort(ts)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val aliAcc = db.seedAccount("a_ali", "支付宝", AccountType.ASSET, 500_000L)
+                db.channelDefaultRepo.setChannelDefault("alipay", aliAcc.id)
+
+                // 1. Concrete merchant override prevents false cross-app (d1b) merge with a different concrete merchant.
+                val existingTb = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = amount,
+                        categoryId = basics.foodCategoryId,
+                        accountId = aliAcc.id,
+                        merchant = "星河咖啡",
+                        occurredAtMs = ts,
+                        origin = "payment_auto:${PaymentApps.TAOBAO}",
+                        reviewState = TransactionReviewState.POSTED,
+                    ),
+                )
+                val aliCap1 = Capture(Source.OCR, "payment_auto:${PaymentApps.ALIPAY}", "支付成功\n¥${com.evenau25.qingjian.core.Money.format(amount)}", ts + 15_000L)
+                val aliBill1 = ParsedBill(amount, Direction.EXPENSE, "支付宝支出", "餐饮美食", ts + 15_000L, null, true, "ok", true)
+                val aliCand1 = PendingCaptureCandidate(
+                    eventKey = "p13-override-conflict-$ts",
+                    capture = aliCap1,
+                    bill = aliBill1,
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = amount,
+                    categoryId = basics.foodCategoryId,
+                    categoryName = "餐饮美食",
+                    accountId = aliAcc.id,
+                    accountName = aliAcc.name,
+                    merchant = "支付宝支出",
+                    note = "",
+                    occurredAtMs = ts + 15_000L,
+                    timeExplicit = true,
+                    reviewState = TransactionReviewState.POSTED,
+                )
+                val savedDifferentMerchant = fixture.capture.commitCandidate(
+                    candidate = aliCand1,
+                    overrides = CaptureUserOverrides(merchant = "麦当劳", confirmPosted = true),
+                ).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                savedDifferentMerchant.summary.merchant shouldBe "麦当劳"
+                db.txRepo.getById(existingTb.id)!!.merchant shouldBe "星河咖啡"
+
+                // 2. Concrete merchant override enriches an existing generic wallet bill on cross-app (d1) merge.
+                val genericAli = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = amount + 100L,
+                        categoryId = basics.foodCategoryId,
+                        accountId = aliAcc.id,
+                        merchant = "支付宝支出",
+                        occurredAtMs = ts + 300_000L,
+                        origin = "payment_auto:${PaymentApps.ALIPAY}",
+                        reviewState = TransactionReviewState.POSTED,
+                    ),
+                )
+                val tbCap2 = Capture(Source.OCR, "payment_auto:${PaymentApps.TAOBAO}", "支付成功\n¥${com.evenau25.qingjian.core.Money.format(amount + 100L)}", ts + 315_000L)
+                val tbBill2 = ParsedBill(amount + 100L, Direction.EXPENSE, "淘宝消费", "日用购物", ts + 315_000L, null, true, "ok", true)
+                val tbCand2 = aliCand1.copy(
+                    eventKey = "p13-override-enrich-$ts",
+                    capture = tbCap2,
+                    bill = tbBill2,
+                    amountCents = amount + 100L,
+                    merchant = "淘宝消费",
+                    occurredAtMs = ts + 315_000L,
+                )
+                val enrichedDup = fixture.capture.commitCandidate(
+                    candidate = tbCand2,
+                    overrides = CaptureUserOverrides(merchant = "肯德基", confirmPosted = true),
+                ).shouldBeInstanceOf<CaptureIngestResult.DuplicateSkipped>()
+                enrichedDup.existing.transactionId shouldBe genericAli.id
+                enrichedDup.enrichedMerchant shouldBe "肯德基"
+                db.txRepo.getById(genericAli.id)!!.merchant shouldBe "肯德基"
+
+                // 3. Amount override prevents false DuplicateDetector.Exact suppression against an old same-txId bill.
+                fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = amount + 200L,
+                        categoryId = basics.foodCategoryId,
+                        accountId = aliAcc.id,
+                        merchant = "全家便利店",
+                        occurredAtMs = ts + 600_000L,
+                        origin = "payment_auto:${PaymentApps.WECHAT}",
+                        externalTxId = txId,
+                        reviewState = TransactionReviewState.POSTED,
+                    ),
+                )
+                val wxCap = Capture(Source.OCR, "payment_auto:${PaymentApps.WECHAT}", "支付成功\n全家便利店", ts + 605_000L)
+                val wxBill = ParsedBill(amount + 200L, Direction.EXPENSE, "全家便利店", "日用购物", ts + 605_000L, txId, true, "ok", true)
+                val wxCand = aliCand1.copy(
+                    eventKey = "p13-override-amount-$ts",
+                    capture = wxCap,
+                    bill = wxBill,
+                    amountCents = amount + 200L,
+                    merchant = "全家便利店",
+                    occurredAtMs = ts + 605_000L,
+                )
+                val editedAmount = amount + 500L
+                val savedEditedAmount = fixture.capture.commitCandidate(
+                    candidate = wxCand,
+                    overrides = CaptureUserOverrides(amountCents = editedAmount, confirmPosted = true),
+                ).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                savedEditedAmount.summary.amountCents shouldBe editedAmount
             }
         }
 }
