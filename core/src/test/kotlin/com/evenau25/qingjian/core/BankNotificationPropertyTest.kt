@@ -356,9 +356,10 @@ class BankNotificationPropertyTest {
                 "星巴克咖啡" to "餐饮美食",
                 "抖音电商" to "购物消费",
             )
-            val tailArb = Arb.int(1000..9999)
+            val tailArb = Arb.int(1000..9999).withEdgecases(1000, 1711, 7110, 7711)
+            val centsArb = SyntheticArbs.realisticBillCents().withEdgecases(71100L, 771100L, 1230600L)
 
-            checkAll(config, expenseCases, tailArb, SyntheticArbs.realisticBillCents()) { (merchant, expectedCat), tailNum, cents ->
+            checkAll(config, expenseCases, tailArb, centsArb) { (merchant, expectedCat), tailNum, cents ->
                 val tail = tailNum.toString()
                 val amt = Money.format(cents)
 
@@ -397,6 +398,17 @@ class BankNotificationPropertyTest {
                 // 3. Genuine postal courier still maps cleanly to "通讯网络".
                 MerchantLexicon.inferCategory("中国邮政快递寄件", Direction.EXPENSE) shouldBe "通讯网络"
                 MerchantLexicon.inferCategory("中国邮政储蓄银行消费", Direction.EXPENSE) shouldBe "其他"
+
+                // 4. Numeric brand tokens (7-11 / 12306) must not collide with amounts, card tails, or dates.
+                MerchantLexicon.inferCategory("7-11便利店", Direction.EXPENSE) shouldBe "日用购物"
+                MerchantLexicon.inferCategory("广东赛壹便利店(7-11)", Direction.EXPENSE) shouldBe "日用购物"
+                MerchantLexicon.inferCategory("北京711", Direction.EXPENSE) shouldBe "日用购物"
+                MerchantLexicon.inferCategory("中国铁路12306", Direction.EXPENSE) shouldBe "交通出行"
+                MerchantLexicon.inferCategory("12306购票", Direction.EXPENSE) shouldBe "交通出行"
+                MerchantLexicon.inferCategory("您尾号7711的储蓄卡于2026-07-11消费711.00元", Direction.EXPENSE) shouldBe "其他"
+                MerchantLexicon.inferCategory("您尾号1000的储蓄卡于2026-7-11消费711元", Direction.EXPENSE) shouldBe "其他"
+                MerchantLexicon.inferCategory("消费¥711", Direction.EXPENSE) shouldBe "其他"
+                MerchantLexicon.inferCategory("您尾号1000的储蓄卡支出12306.00元", Direction.EXPENSE) shouldBe "其他"
             }
         }
 

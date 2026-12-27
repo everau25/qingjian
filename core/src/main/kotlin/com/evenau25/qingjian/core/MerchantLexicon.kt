@@ -11,8 +11,11 @@ package com.evenau25.qingjian.core
  * (12 expense categories + 7 income categories).
  */
 object MerchantLexicon {
+    private const val NUM_BRAND_LEFT = "(?<![0-9.,¥￥\$+/\\-])"
+    private const val NUM_BRAND_RIGHT = "(?![0-9.,%元块角分圆年月日时時分秒:/]|\\s*(?:元|块|人民币|RMB|CNY))"
+
     private val transportRegex = Regex(
-        "ETC|高速|停车|地铁|公交|公共交通|通卡|乘车码|羊城通|深圳通|一卡通|出租|打车|滴滴|高德打车|曹操出行|T3出行|花小猪|享道|哈啰|青桔|美团单车|单车|骑行|加油|中石化|中石油|壳牌|道达尔|充电桩|特来电|星星充电|铁路|12306|高铁|火车|航空|机票|机场|携程|去哪儿|飞猪|航旅|轮渡|客运",
+        "ETC|高速|停车|地铁|公交|公共交通|通卡|乘车码|羊城通|深圳通|一卡通|出租|打车|滴滴|高德打车|曹操出行|T3出行|花小猪|享道|哈啰|青桔|美团单车|单车|骑行|加油|中石化|中石油|壳牌|道达尔|充电桩|特来电|星星充电|铁路|${NUM_BRAND_LEFT}12306${NUM_BRAND_RIGHT}|高铁|火车|航空|机票|机场|携程|去哪儿|飞猪|航旅|轮渡|客运",
         RegexOption.IGNORE_CASE,
     )
     private val diningRegex = Regex(
@@ -20,7 +23,7 @@ object MerchantLexicon {
         RegexOption.IGNORE_CASE,
     )
     private val householdRegex = Regex(
-        "超市|便利店|7-?11|全家|FamilyMart|罗森|Lawson|美宜佳|天福|喜士多|百货|日用|买菜|盒马|山姆|开市客|Costco|永辉|大润发|沃尔玛|家乐福|华润万家|物美|胖东来|叮咚买菜|朴朴|小象超市|美团买菜|钱大妈|名创优品|MINISO|无印良品|MUJI|宜家|IKEA|屈臣氏|菜市场|生鲜|粮油|五金|干洗|洗衣",
+        "超市|便利店|${NUM_BRAND_LEFT}7-?11${NUM_BRAND_RIGHT}|全家|FamilyMart|罗森|Lawson|美宜佳|天福|喜士多|百货|日用|买菜|盒马|山姆|开市客|Costco|永辉|大润发|沃尔玛|家乐福|华润万家|物美|胖东来|叮咚买菜|朴朴|小象超市|美团买菜|钱大妈|名创优品|MINISO|无印良品|MUJI|宜家|IKEA|屈臣氏|菜市场|生鲜|粮油|五金|干洗|洗衣",
         RegexOption.IGNORE_CASE,
     )
     private val medicalRegex = Regex(
