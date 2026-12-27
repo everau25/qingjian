@@ -27,9 +27,10 @@ python scripts/check-public-source.py
 
 1. **零网络权限与零高危权限**：严禁引入网络库（如 OkHttp/Retrofit）、统计 SDK、无障碍服务、通知监听服务、短信权限或 Shizuku 依赖。
 2. **纯 App、零注入**：严禁写入 Magisk/KernelSU/SukiSU 系统模块或对第三方支付/银行 App 执行 Hook 注入。
-3. **零删库迁移**：禁止使用 `fallbackToDestructiveMigration`；凡涉及 Room 表结构变更，必须同步导出 `app/schemas/` 并提供显式 `Migration` 及回放测试。
-4. **金额精度与测试覆盖**：所有金额均使用整数「分」（`Long`）计算；修复解析规则或核心业务 Bug 时，请补充对应单元测试或 Kotest 属性测试（附脱敏回归样本）。
-5. **仓库卫生**：切勿提交 `*.apk`、`*.aab`、签名密钥、`local.properties`、构建缓存或含真实个人信息的样本。
+3. **零删库迁移**：禁止使用 `fallbackToDestructiveMigration`；凡涉及 Room 表结构变更（当前 Room v5），必须同步导出 `app/schemas/` 并提供显式 `Migration` 及回放测试。
+4. **金额精度、退款约束与测试覆盖**：所有金额均使用整数「分」（`Long`）计算；退款仅可关联同账本根支出且不得记为普通收入；修复解析规则或核心业务 Bug 时，请补充对应单元测试或 Kotest 属性测试（附脱敏回归样本）。
+5. **模块边界与篇幅红线**：严守 `:core` / `:domain`（纯 JVM 零 Android 依赖）与 `:app` 分层；全仓生产 Kotlin 文件遵循 500 行软上限、650 行硬门禁（由 `scripts/check-public-source.py` 自动拦截，需 0 警告通过）。
+6. **仓库卫生**：切勿提交 `*.apk`、`*.aab`、签名密钥、`local.properties`、构建缓存或含真实个人信息的样本。
 
 ## 开源协议声明
 
