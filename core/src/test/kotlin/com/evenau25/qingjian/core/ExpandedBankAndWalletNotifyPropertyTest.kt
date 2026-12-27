@@ -222,4 +222,109 @@ class ExpandedBankAndWalletNotifyPropertyTest {
                 signedWechatInc.parsed.shouldNotBeNull().amountCents shouldBe cents
             }
         }
+
+    @Test
+    fun `P1-4 WeChat folded notifications and payment-worded group names block chat spoofing while keeping official folded notices`() =
+        runBugProperty(
+            bugId = "P1-4",
+            testName = "wechat_folded_and_group_name_spoof_protection",
+        ) { config ->
+            val spoofSenderArb = Arb.of("老王", "家庭群", "产品讨论群", "张三")
+            val spoofTitleArb = Arb.of("公司收款群", "房租收款(3)", "微信支付交流群", "微信支付 讨论群", "张三(收款)")
+            val foldCountArb = Arb.int(2..9)
+
+            checkAll(
+                config,
+                SyntheticArbs.realisticBillCents(),
+                spoofSenderArb,
+                spoofTitleArb,
+                foldCountArb,
+            ) { cents, chatSender, spoofTitle, foldCount ->
+                val amt = Money.format(cents)
+
+                // 1. Folded WeChat summary notifications (title = "微信" or blank) containing chat quotes MUST be rejected.
+                val foldedSpoofs = listOf(
+                    "微信" to "[$foldCount 条]".replace(" ", "") + "$chatSender: 微信支付已扣款${amt}元",
+                    "微信" to "[${foldCount}条] $chatSender: 微信收款到账${amt}元",
+                    "微信" to "$chatSender: 微信支付：已支付¥$amt",
+                    "微信" to "收款到账${amt}元",
+                    "微信" to "[${foldCount}条]微信支付(群): 已支付¥$amt",
+                    "微信" to "微信支付 群里说已支付${amt}元",
+                    "" to "$chatSender: 微信支付成功${amt}元",
+                )
+                for ((title, body) in foldedSpoofs) {
+                    val res = BankNotificationParser.parse(
+                        packageName = PaymentApps.WECHAT,
+                        title = title,
+                        body = body,
+                        postedAtMs = postedAtMs,
+                        zoneId = zone,
+                    )
+                    res.parsed.shouldBeNull()
+                    res.reason shouldBe "wechat_not_payment_sender"
+                }
+
+                // 2. Group chats or contacts whose titles contain "收款" or "微信支付" MUST be rejected.
+                val groupSpoofBodies = listOf(
+                    "收款到账${amt}元",
+                    "微信收款到账${amt}元",
+                    "微信支付：已支付¥$amt",
+                    "$chatSender: 微信支付已扣款${amt}元",
+                )
+                for (body in groupSpoofBodies) {
+                    val res = BankNotificationParser.parse(
+                        packageName = PaymentApps.WECHAT,
+                        title = spoofTitle,
+                        body = body,
+                        postedAtMs = postedAtMs,
+                        zoneId = zone,
+                    )
+                    res.parsed.shouldBeNull()
+                    res.reason shouldBe "wechat_not_payment_sender"
+                }
+
+                // 3. Genuine folded official WeChat Pay & Collect notifications MUST still parse cleanly.
+                val foldedPay = BankNotificationParser.parse(
+                    packageName = PaymentApps.WECHAT,
+                    title = "微信",
+                    body = "[${foldCount}条]微信支付：已支付¥$amt，商户：瑞幸咖啡",
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                )
+                foldedPay.reason shouldBe "matched_expense"
+                foldedPay.parsed.shouldNotBeNull().amountCents shouldBe cents
+                foldedPay.parsed!!.direction shouldBe Direction.EXPENSE
+
+                val foldedDirectPay = BankNotificationParser.parse(
+                    packageName = PaymentApps.WECHAT,
+                    title = "微信",
+                    body = "微信支付已扣款${amt}元",
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                )
+                foldedDirectPay.reason shouldBe "matched_expense"
+                foldedDirectPay.parsed.shouldNotBeNull().amountCents shouldBe cents
+
+                val foldedCollect = BankNotificationParser.parse(
+                    packageName = PaymentApps.WECHAT,
+                    title = "微信",
+                    body = "[${foldCount}条]微信收款到账${amt}元",
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                )
+                foldedCollect.reason shouldBe "matched_income"
+                foldedCollect.parsed.shouldNotBeNull().amountCents shouldBe cents
+                foldedCollect.parsed!!.direction shouldBe Direction.INCOME
+
+                val foldedTitleCount = BankNotificationParser.parse(
+                    packageName = PaymentApps.WECHAT,
+                    title = "[${foldCount}条] 微信支付",
+                    body = "已支付¥$amt，商户：瑞幸咖啡",
+                    postedAtMs = postedAtMs,
+                    zoneId = zone,
+                )
+                foldedTitleCount.reason shouldBe "matched_expense"
+                foldedTitleCount.parsed.shouldNotBeNull().amountCents shouldBe cents
+            }
+        }
 }

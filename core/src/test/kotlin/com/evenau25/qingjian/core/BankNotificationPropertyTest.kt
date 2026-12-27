@@ -22,6 +22,7 @@ import io.kotest.property.arbitrary.element
 import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.long
 import io.kotest.property.arbitrary.of
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import org.junit.Test
 import java.time.Instant
@@ -482,6 +483,59 @@ class BankNotificationPropertyTest {
                 parsedInc.direction shouldBe Direction.INCOME
                 parsedInc.amountCents shouldBe cents
                 parsedInc.toParsedBill().refund.shouldBeNull()
+            }
+        }
+
+    @Test
+    fun `P1-4 BankCardHintExtractor ignores years dates and amounts after card keywords while keeping genuine 2026 tails`() =
+        runBugProperty(
+            bugId = "P1-4",
+            testName = "card_tail_extractor_rejects_years_dates_and_amounts",
+        ) { config ->
+            val yearArb = Arb.int(2020..2035)
+            val fourDigitAmountArb = Arb.int(1000..9999)
+            val tailArb = Arb.int(1000..9999).withEdgecases(2025, 2026, 1375)
+
+            checkAll(config, yearArb, fourDigitAmountArb, tailArb) { year, wholeAmt, tailNum ->
+                val tail = tailNum.toString()
+
+                // 1. Years/dates right after card or account keywords MUST NEVER be captured as cardTail.
+                val dateTrapSamples = listOf(
+                    "您的招行信用卡${year}年12月17日消费16.99元，可用额度50000.00元。",
+                    "您的招行信用卡 ${year} 年12月17日消费16.99元。",
+                    "您的工行储蓄卡${year}-12-17 14:01消费50.00元，余额1000.00元。",
+                    "您的农行借记卡${year}/05/01入账100.00元，余额2000.00元。",
+                    "您的银行卡${year}.05.01消费88.00元，余额3000.00元。",
+                    "您的招商银行信用卡(${year}年)消费28.00元。",
+                )
+                for (sample in dateTrapSamples) {
+                    BankCardHintExtractor.extract(sample, originPackage = "cmb.pb")?.cardTail.shouldBeNull()
+                    BankCardHintExtractor.extract(sample, originPackage = null)?.cardTail.shouldBeNull()
+                }
+
+                // 2. Four-digit amounts right after card/account keywords MUST NEVER be captured as cardTail.
+                val amountTrapSamples = listOf(
+                    "您的招行信用卡${wholeAmt}.00元消费成功，可用额度50000.00元。",
+                    "您的工行储蓄卡${wholeAmt}元转出成功，余额1000.00元。",
+                    "您的账户 ${wholeAmt} 元入账成功。",
+                    "您的账号${wholeAmt}人民币消费成功。",
+                    "您的银行卡(${wholeAmt}元)消费成功。",
+                )
+                for (sample in amountTrapSamples) {
+                    BankCardHintExtractor.extract(sample, originPackage = "cmb.pb")?.cardTail.shouldBeNull()
+                    BankCardHintExtractor.extract(sample, originPackage = null)?.cardTail.shouldBeNull()
+                }
+
+                // 3. When a date trap precedes a real tail later in the same SMS, skip the date and extract the real tail.
+                val mixedSms = "您的招商银行信用卡${year}年12月17日消费16.99元，卡号*${tail}。"
+                BankCardHintExtractor.extract(mixedSms, originPackage = "cmb.pb").shouldNotBeNull().cardTail shouldBe tail
+
+                // 4. Genuine card tails (including 2025/2026!) inside 尾号 or parentheses MUST still extract accurately.
+                val genuineSms = "您尾号为${tail}的农行信用卡于${year}年12月17日消费16.99元。"
+                BankCardHintExtractor.extract(genuineSms, originPackage = "com.android.bankabc").shouldNotBeNull().cardTail shouldBe tail
+
+                val genuineScreen = "支付成功 ¥16.99\n支付方式\n中国农业银行信用卡(${tail})\n完成"
+                BankCardHintExtractor.extract(genuineScreen).shouldNotBeNull().cardTail shouldBe tail
             }
         }
 }

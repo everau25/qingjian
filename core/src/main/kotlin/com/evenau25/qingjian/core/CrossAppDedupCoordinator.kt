@@ -109,16 +109,29 @@ object CrossAppDedupCoordinator {
         "拼多多", "拼多多消费", "拼多多支出", "拼多多商户", "拼多多平台商户", "上海寻梦信息技术有限公司",
         "京东", "京东消费", "京东支出", "京东商城", "京东商户", "京东平台商户", "北京京东世纪信息技术有限公司",
         "抖音", "抖音消费", "抖音支出", "抖音商城", "抖音商城消费", "抖音支付", "抖音小店", "武汉合众易宝科技有限公司",
-        "微信支付", "微信支出", "微信商户", "财付通",
-        "支付宝", "支付宝支出", "支付宝商户",
-        "银行卡消费", "银行卡支出", "银行卡入账", "银行卡收入",
-        "银行消费", "信用卡消费", "储蓄卡消费", "借记卡消费",
+        "微信支付", "微信支出", "微信商户", "微信收款", "微信入账", "微信退款", "财付通",
+        "支付宝", "支付宝支出", "支付宝商户", "支付宝收款", "支付宝入账", "支付宝退款",
+        "二维码收款", "收钱码", "商家收款", "个人收款码", "收款码",
+        "云闪付", "云闪付消费", "云闪付支出", "云闪付收入", "云闪付入账", "云闪付收款", "云闪付退款",
+        "银行卡消费", "银行卡支出", "银行卡入账", "银行卡收入", "银行卡收款", "银行卡退款",
+        "银行消费", "银行支出", "银行入账", "银行收入", "银行收款", "银行退款",
+        "信用卡消费", "信用卡支出", "信用卡入账", "信用卡收入", "信用卡收款", "信用卡退款",
+        "储蓄卡消费", "储蓄卡支出", "储蓄卡入账", "储蓄卡收入", "储蓄卡收款", "储蓄卡退款",
+        "借记卡消费", "借记卡支出", "借记卡入账", "借记卡收入", "借记卡收款", "借记卡退款",
     )
 
     private val genericMerchantPatterns: List<Regex> = listOf(
         Regex("^(?:美团|大众点评|淘宝|天猫|饿了么|拼多多|京东|抖音)(?:商城|平台)?(?:商户|订单|消费|支出|收银台|外卖|小店)?$"),
         Regex("^(?:北京三快|上海汉涛|浙江淘宝|拉扎斯|上海寻梦|北京京东|武汉合众易宝).*有限公司$"),
-        Regex("^(?:中国)?(?:农业|工商|建设|中国|交通|招商|邮储|中信|浦发|兴业|光大|民生|平安|广发|华夏|北京|上海|宁波|江苏|浙商|微众|银联|云闪付|农行|工行|建行|中行|交行|招行)(?:银行)?(?:信用卡|储蓄卡|借记卡)?(?:消费|支出|收入|入账|付款|扣款)?$"),
+        Regex("^(?:中国)?(?:农业|工商|建设|中国|交通|招商|邮储|中信|浦发|兴业|光大|民生|平安|广发|华夏|北京|上海|宁波|江苏|浙商|微众|银联|云闪付|农行|工行|建行|中行|交行|招行)(?:银行)?(?:信用卡|储蓄卡|借记卡|贷记卡)?(?:消费|支出|收入|入账|收款|付款|扣款|退款)?$"),
+        Regex("^[\\u4e00-\\u9fa5]{2,14}(?:银行|农商行|农商银行|农村商业银行|农信|信用社|村镇银行)(?:信用卡|储蓄卡|借记卡|贷记卡)?(?:消费|支出|收入|入账|收款|付款|扣款|退款)?$"),
+    )
+
+    private val regionalBankNameExtractor = Regex(
+        "^([\\u4e00-\\u9fa5]{2,14}(?:银行|农商行|农商银行|农村商业银行|农信|信用社|村镇银行))(?:信用卡|储蓄卡|借记卡|贷记卡|消费|支出|收入|入账|收款|付款|扣款|退款|$)",
+    )
+    private val genericBankNonConcretePrefixes: Set<String> = setOf(
+        "手机银行", "网上银行", "掌上银行", "直销银行", "商业银行", "农村商业银行",
     )
 
     fun evaluate(
@@ -338,7 +351,13 @@ object CrossAppDedupCoordinator {
         }
         val channel = classifySourceChannel(origin, isBankNotificationHint = null)
         if (isBankTier(channel) || isGenericExternalMerchant(merchant)) {
-            return BankNotificationApp.matchBankInText(merchant)?.id
+            val known = BankNotificationApp.matchBankInText(merchant)?.id
+            if (known != null) return known
+            val compact = normalizeMerchantKey(merchant)
+            val regional = regionalBankNameExtractor.find(compact)?.groupValues?.get(1)
+            if (regional != null && regional !in genericBankNonConcretePrefixes) {
+                return "bank_sms_generic:$regional"
+            }
         }
         return null
     }

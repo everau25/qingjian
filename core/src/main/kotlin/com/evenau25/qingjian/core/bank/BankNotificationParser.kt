@@ -111,10 +111,13 @@ data class BankNotificationParseResult(
 
 /** Extracts explicit bank + card-tail hints from either a bank notification or payment-method OCR text. */
 object BankCardHintExtractor {
+    private const val CARD_TAIL_RIGHT_BOUNDARY =
+        "(?![0-9%年月日时時分秒:：元块]|[./-][0-9]|,[0-9]{3}|\\s*(?:年|元|块|人民币|RMB|CNY))"
+
     private val explicitCardTailPatterns = listOf(
-        Regex("尾号(?:为|是)?\\s*([0-9]{4})(?![0-9])"),
-        Regex("(?:信用卡|储蓄卡|借记卡|贷记卡|银行卡|白金卡|卡号?|账户|账号)[\\s(（【*]*([0-9]{4})[)）】]?(?![0-9])"),
-        Regex("[*＊]{2,}\\s*([0-9]{4})(?![0-9])"),
+        Regex("尾号(?:为|是)?\\s*([0-9]{4})$CARD_TAIL_RIGHT_BOUNDARY"),
+        Regex("(?:信用卡|储蓄卡|借记卡|贷记卡|银行卡|白金卡|卡号?|账户|账号)[\\s(（【*]*([0-9]{4})$CARD_TAIL_RIGHT_BOUNDARY"),
+        Regex("[*＊]{2,}\\s*([0-9]{4})$CARD_TAIL_RIGHT_BOUNDARY"),
         Regex("(?:银行|农行|工行|建行|中行|交行|招行|邮储|中信|浦发|兴业|光大|民生|平安|广发|华夏|微众|银联)[^\\n]{0,12}[(（]([0-9]{4})[)）]"),
     )
 

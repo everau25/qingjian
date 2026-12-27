@@ -23,11 +23,14 @@ import java.time.ZoneId
  *   OTP codes, and failed attempts).
  */
 internal object WalletNotificationParser {
-    private val wechatPaymentTitleOrPrefix = Regex(
-        "^(?:\\[[0-9]+条\\]\\s*)?(?:微信支付(?:凭证)?|微信收款(?:助手|商业版|到账)?|二维码收款(?:到账)?|微信零钱|零钱通)(?:[：:]|$|\\s)",
+    private val wechatOfficialPaymentTitle = Regex(
+        "^(?:\\[[0-9]+条\\]\\s*)?(?:微信支付(?:凭证)?|微信收款(?:助手|商业版)?|二维码收款|微信零钱|零钱通)$",
     )
-    private val wechatDirectReceiptPrefix = Regex(
-        "(?:微信收款到账|二维码收款到账|个人收款码到账|收款到账|微信支付凭证|微信支付已扣款|微信支付成功)",
+    private val wechatFoldedOfficialBodyPrefix = Regex(
+        "^(?:\\[[0-9]+条\\]\\s*)?(?:" +
+            "(?:微信支付(?:凭证)?|微信收款(?:助手|商业版)|二维码收款|微信零钱|零钱通)[：:]|" +
+            "(?:微信收款到账|二维码收款到账|个人收款码到账|微信支付凭证|微信支付已扣款|微信支付成功|微信支付已支付)" +
+            ")",
     )
     private val alipayPaymentCue = Regex(
         "交易提醒|支付提醒|付款提醒|动账提醒|收款通知|收款到账|支付宝到账|支付宝收款|你有一笔|成功支付|已支付|已付款|付款成功|支付成功|扣款成功|免密扣款|自动扣款|向你付款|向您付款|已转入|" +
@@ -96,19 +99,10 @@ internal object WalletNotificationParser {
 
         val isWechat = packageName == PaymentApps.WECHAT
         if (isWechat) {
-            val validSender = wechatPaymentTitleOrPrefix.containsMatchIn(normTitle) ||
-                wechatPaymentTitleOrPrefix.containsMatchIn(normBody) ||
-                wechatDirectReceiptPrefix.containsMatchIn(combined)
-            if (!validSender) {
-                return BankNotificationParseResult(null, "wechat_not_payment_sender")
-            }
-            // Reject group-chat quotes containing a colon before sender name like "老王: 微信支付已支付10元"
-            if (normTitle.isNotBlank() &&
-                !wechatPaymentTitleOrPrefix.containsMatchIn(normTitle) &&
-                normTitle != "微信" &&
-                !normTitle.contains("微信支付") &&
-                !normTitle.contains("收款")
-            ) {
+            val isOfficialTitle = wechatOfficialPaymentTitle.matches(normTitle)
+            val isFoldedOfficialBody = (normTitle.isBlank() || normTitle == "微信") &&
+                wechatFoldedOfficialBodyPrefix.containsMatchIn(normBody)
+            if (!isOfficialTitle && !isFoldedOfficialBody) {
                 return BankNotificationParseResult(null, "wechat_not_payment_sender")
             }
         } else {

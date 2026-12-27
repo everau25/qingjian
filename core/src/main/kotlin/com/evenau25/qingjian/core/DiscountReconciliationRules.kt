@@ -109,6 +109,36 @@ internal object DiscountReconciliationRules {
             }
         }
 
+        // (d1b) Exact actual-amount match (External Wallet after Merchant — symmetric to d1).
+        if (incomingIsExternalWallet) {
+            val exactMerchantFirst = recentExternalPayments
+                .asSequence()
+                .filter { existing ->
+                    normalizeProvider(existing.provider) in CrossAppDedupCoordinator.POST_CASHIER_MERCHANT_PROVIDERS &&
+                        existing.direction == Direction.EXPENSE &&
+                        existing.amountCents == incoming.amountCents &&
+                        abs(incoming.occurredAtMs - existing.occurredAtMs) <= effectiveWindow &&
+                        !hasConflictingConcreteMerchants(existing.merchant, incoming.merchant)
+                }
+                .minWithOrNull(
+                    compareBy<ConfirmedExternalPayment> { abs(incoming.occurredAtMs - it.occurredAtMs) }
+                        .thenByDescending { it.occurredAtMs }
+                        .thenByDescending { it.txId },
+                )
+            if (exactMerchantFirst != null) {
+                val enrichedDiscount = if (exactMerchantFirst.discountCents == 0L && incomingDiscount > 0L) {
+                    incomingDiscount.takeIf { it <= Money.MAX_CENTS - exactMerchantFirst.amountCents }
+                } else {
+                    null
+                }
+                return CrossAppDedupDecision.SuppressDuplicate(
+                    existingTxId = exactMerchantFirst.txId,
+                    enrichedMerchantIfBetter = selectBetterMerchant(exactMerchantFirst.merchant, incoming.merchant),
+                    enrichedDiscountCents = enrichedDiscount,
+                )
+            }
+        }
+
         // (d2b) Merchant arrived first (A_high, D_merchant >= 0); External Wallet arrives with A_low + D_wallet == A_high.
         if (incomingIsExternalWallet && incomingDiscount > 0L) {
             val stackedMerchantFirst = recentExternalPayments

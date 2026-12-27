@@ -909,4 +909,161 @@ class CrossAppDedupPropertyTest {
                 sameMerchantRes.newDiscountCents shouldBe realDiscount
             }
         }
+
+    @Test
+    fun `P1-4 reverse merchant-first to wallet-second same-amount dedup and regional bank or receipt generic placeholders`() =
+        runBugProperty(
+            bugId = "P1-4",
+            testName = "reverse_merchant_first_dedup_and_generic_regional_or_receipt_placeholders",
+        ) { config ->
+            val deltaArb = Arb.long(0L..180_000L).withEdgecases(0L, 5_000L, 120_000L, 120_001L, 150_000L)
+            val regionalMerchantArb = Arb.of(
+                "南京银行储蓄卡消费",
+                "杭州银行信用卡消费",
+                "成都农商银行储蓄卡入账",
+                "广州农商行消费",
+                "河北农村商业银行消费",
+                "陕西农信入账",
+                "农村信用社消费",
+                "徽商村镇银行消费",
+                "农业银行信用卡退款",
+                "微信收款",
+                "支付宝收款",
+            )
+            val discountArb = Arb.long(50L..500L).withEdgecases(100L)
+
+            checkAll(
+                config,
+                merchantProviderArb,
+                walletProviderArb,
+                SyntheticArbs.realisticBillCents(),
+                deltaArb,
+                discountArb,
+                regionalMerchantArb,
+                SyntheticArbs.syntheticBranchStore(),
+            ) { merchantApp, walletApp, amount, absDelta, discount, genericPlaceholder, realStore ->
+                // 1. Symmetric reverse same-amount cross-app dedup: Merchant booked FIRST, Wallet arrives SECOND.
+                val merchantFirstConcrete = ConfirmedExternalPayment(
+                    txId = 9701L,
+                    provider = merchantApp,
+                    amountCents = amount,
+                    occurredAtMs = baseTime,
+                    merchant = realStore,
+                    direction = Direction.EXPENSE,
+                )
+                val walletIncomingGeneric = IncomingPostCashierDetection(
+                    provider = walletApp,
+                    amountCents = amount,
+                    occurredAtMs = baseTime + absDelta,
+                    merchant = "美团平台商户",
+                    direction = Direction.EXPENSE,
+                    discountCents = discount,
+                )
+                val reverseDecision = CrossAppDedupCoordinator.evaluate(walletIncomingGeneric, listOf(merchantFirstConcrete))
+                if (absDelta <= CrossAppDedupCoordinator.CROSS_APP_DEDUP_WINDOW_MS) {
+                    val suppressed = reverseDecision.shouldBeInstanceOf<CrossAppDedupDecision.SuppressDuplicate>()
+                    suppressed.existingTxId shouldBe 9701L
+                    suppressed.enrichedMerchantIfBetter.shouldBeNull()
+                    suppressed.correctedAmountCents.shouldBeNull()
+                    suppressed.enrichedDiscountCents shouldBe discount
+
+                    // When merchant-first had generic placeholder and wallet has real store, enrich merchant.
+                    val merchantFirstGeneric = merchantFirstConcrete.copy(txId = 9702L, merchant = "美团外卖")
+                    val walletIncomingConcrete = walletIncomingGeneric.copy(merchant = realStore, discountCents = 0L)
+                    val enriched = CrossAppDedupCoordinator.evaluate(walletIncomingConcrete, listOf(merchantFirstGeneric))
+                        .shouldBeInstanceOf<CrossAppDedupDecision.SuppressDuplicate>()
+                    enriched.existingTxId shouldBe 9702L
+                    enriched.enrichedMerchantIfBetter shouldBe Normalizer.normalize(realStore, Normalizer.Form.NFKC)
+                } else {
+                    reverseDecision shouldBe CrossAppDedupDecision.AllowNew
+                }
+
+                // Conflicting concrete merchants in reverse order MUST NOT falsely suppress.
+                CrossAppDedupCoordinator.evaluate(
+                    IncomingPostCashierDetection(
+                        provider = walletApp,
+                        amountCents = amount,
+                        occurredAtMs = baseTime + 5_000L,
+                        merchant = "瑞幸咖啡",
+                        direction = Direction.EXPENSE,
+                    ),
+                    listOf(merchantFirstConcrete.copy(merchant = "肯德基")),
+                ) shouldBe CrossAppDedupDecision.AllowNew
+
+                // Wallet-after-wallet MUST still AllowNew.
+                CrossAppDedupCoordinator.evaluate(
+                    walletIncomingGeneric.copy(occurredAtMs = baseTime + 5_000L),
+                    listOf(merchantFirstConcrete.copy(provider = walletApp)),
+                ) shouldBe CrossAppDedupDecision.AllowNew
+
+                // 2. Regional bank (bank_sms_generic) & wallet receipt placeholders are recognized as generic.
+                CrossAppDedupCoordinator.isGenericExternalMerchant(genericPlaceholder).shouldBeTrue()
+                CrossAppDedupCoordinator.isGenericExternalMerchant("农行食堂").shouldBeFalse()
+                CrossAppDedupCoordinator.isGenericExternalMerchant("南京银行大厦咖啡厅").shouldBeFalse()
+
+                // Regional bank SMS (bank_sms_generic) <-> screen capture merges cleanly & enriches merchant.
+                val regionalSmsFirst = ConfirmedExternalPayment(
+                    txId = 9703L,
+                    provider = "bank_notify:com.oplus.mms",
+                    amountCents = amount,
+                    occurredAtMs = baseTime,
+                    merchant = "南京银行储蓄卡消费",
+                    direction = Direction.EXPENSE,
+                    bankId = "bank_sms_generic",
+                )
+                val screenAfterRegionalSms = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = false,
+                    incomingOrigin = "payment_auto:${PaymentApps.WECHAT}",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = amount,
+                    incomingOccurredAtMs = baseTime + 8_000L,
+                    incomingMerchant = realStore,
+                    recentTransactions = listOf(regionalSmsFirst),
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                screenAfterRegionalSms.existingTxId shouldBe 9703L
+                screenAfterRegionalSms.enrichedMerchantIfBetter shouldBe Normalizer.normalize(realStore, Normalizer.Form.NFKC)
+
+                // Regional bank SMS MUST NOT falsely merge with an explicit different known bank (ABC).
+                val abcScreen = ConfirmedExternalPayment(
+                    txId = 9704L,
+                    provider = "payment_auto:${PaymentApps.ALIPAY}",
+                    amountCents = amount,
+                    occurredAtMs = baseTime,
+                    merchant = realStore,
+                    direction = Direction.EXPENSE,
+                    bankId = "bank_abc",
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.oplus.mms",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = amount,
+                    incomingOccurredAtMs = baseTime + 8_000L,
+                    incomingMerchant = "南京银行储蓄卡消费",
+                    recentTransactions = listOf(abcScreen),
+                    incomingBankId = "bank_sms_generic",
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // Wallet receipt placeholder ("微信收款" / "支付宝收款") merges with concrete payer screen capture.
+                val receiptFirst = ConfirmedExternalPayment(
+                    txId = 9705L,
+                    provider = "bank_notify:${PaymentApps.ALIPAY}",
+                    amountCents = amount,
+                    occurredAtMs = baseTime,
+                    merchant = "支付宝收款",
+                    direction = Direction.INCOME,
+                )
+                val screenAfterReceipt = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = false,
+                    incomingOrigin = "payment_auto:${PaymentApps.ALIPAY}",
+                    incomingDirection = Direction.INCOME,
+                    incomingAmountCents = amount,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = realStore,
+                    recentTransactions = listOf(receiptFirst),
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                screenAfterReceipt.existingTxId shouldBe 9705L
+                screenAfterReceipt.enrichedMerchantIfBetter shouldBe Normalizer.normalize(realStore, Normalizer.Form.NFKC)
+            }
+        }
 }
