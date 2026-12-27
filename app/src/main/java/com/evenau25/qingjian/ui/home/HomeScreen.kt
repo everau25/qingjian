@@ -45,6 +45,7 @@ import com.evenau25.qingjian.ui.components.QingJianSnackbarHost
 import com.evenau25.qingjian.ui.components.RootRecoveryBanner
 import com.evenau25.qingjian.ui.components.SummarySkeletonCard
 import com.evenau25.qingjian.ui.components.SwipeableTransactionRow
+import com.evenau25.qingjian.ui.components.reconcileRevealedRowId
 import com.evenau25.qingjian.ui.components.shouldShowHomeRootRecoveryBanner
 import com.evenau25.qingjian.ui.lock.LocalAppLocked
 import com.evenau25.qingjian.ui.lock.shouldShowInAppModal
@@ -75,6 +76,7 @@ fun HomeScreen(
     val selectionScope = selectionScopeOf(state)
     var lastSelectionScope by remember { mutableStateOf(selectionScope) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var revealedTxId by remember { mutableStateOf<Long?>(null) }
     var detailTxId by remember { mutableStateOf<Long?>(null) }
     var showLedgerPicker by remember { mutableStateOf(false) }
     var showMonthPicker by remember { mutableStateOf(false) }
@@ -88,6 +90,7 @@ fun HomeScreen(
     val allVisibleIds = remember(state.filteredMonthTransactions) {
         state.filteredMonthTransactions.mapTo(HashSet()) { it.id }
     }
+    val activeRevealedTxId = reconcileRevealedRowId(revealedTxId, allVisibleIds, inSelectionMode)
     val selectedPendingReviewCount = remember(activeSelectedIds, state.allLedgerTransactions) {
         if (activeSelectedIds.isEmpty()) {
             0
@@ -101,15 +104,18 @@ fun HomeScreen(
     LaunchedEffect(selectionScope) {
         if (lastSelectionScope != selectionScope) {
             selectedIds = emptySet()
+            revealedTxId = null
             showBatchDeleteConfirm = false
             lastSelectionScope = selectionScope
         }
     }
 
-    BackHandler(enabled = inSelectionMode || searchActive) {
+    BackHandler(enabled = inSelectionMode || activeRevealedTxId != null || searchActive) {
         if (inSelectionMode) {
             selectedIds = emptySet()
             showBatchDeleteConfirm = false
+        } else if (activeRevealedTxId != null) {
+            revealedTxId = null
         } else {
             val next = resolveHomeSearchToggle(searchExpanded, state.activeFilter.isActive)
             searchExpanded = next.nextSearchExpanded
@@ -118,13 +124,14 @@ fun HomeScreen(
     }
 
     fun deleteWithUndo(txId: Long) {
+        if (revealedTxId == txId) revealedTxId = null
         viewModel.deleteTransactionWithUndo(txId) { deleted ->
             scope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
                 val res = snackbarHostState.showSnackbar(
                     message = "已删除账单",
                     actionLabel = "撤销",
-                    duration = SnackbarDuration.Short,
+                    duration = SnackbarDuration.Long,
                 )
                 if (res == SnackbarResult.ActionPerformed) viewModel.restoreDeletedTransaction(deleted)
             }
@@ -283,6 +290,16 @@ fun HomeScreen(
                                         isOrphanedRefund = isOrphan,
                                         selectionMode = inSelectionMode,
                                         selected = tx.id in activeSelectedIds,
+                                        isRevealed = activeRevealedTxId == tx.id,
+                                        hasOtherRevealedRow = activeRevealedTxId != null && activeRevealedTxId != tx.id,
+                                        onRevealChange = { open ->
+                                            revealedTxId = when {
+                                                open -> tx.id
+                                                revealedTxId == tx.id -> null
+                                                else -> revealedTxId
+                                            }
+                                        },
+                                        onCloseAnyRevealed = { revealedTxId = null },
                                         onClick = {
                                             if (inSelectionMode) {
                                                 selectedIds = if (tx.id in activeSelectedIds) activeSelectedIds - tx.id else activeSelectedIds + tx.id

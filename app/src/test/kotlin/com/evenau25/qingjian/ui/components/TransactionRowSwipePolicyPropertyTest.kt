@@ -6,68 +6,157 @@
  */
 package com.evenau25.qingjian.ui.components
 
-import androidx.compose.material3.SwipeToDismissBoxValue
 import com.evenau25.qingjian.pbt.runBugProperty
 import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.property.Arb
+import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.enum
+import io.kotest.property.arbitrary.float
 import io.kotest.property.arbitrary.long
 import io.kotest.property.checkAll
 import org.junit.Test
 
 /**
- * Property-based tests for `BUG-021`:
- * - Swipe actions always return `false` from `confirmValueChange` so rows never stick swiped out
- *   after triggering edit or cancelling delete.
- * - Rebinding the callback holder (as `rememberUpdatedState` does when items shift) always routes
- *   actions to the latest bound transaction ID rather than a stale earlier slot ID.
+ * Property-based tests for `U-6` (preventing accidental delete on slight left swipe via explicit
+ * reveal-then-tap tray) while preserving `BUG-021` (callbacks always target the latest bound tx ID):
+ * 1. Dragging/settling left NEVER triggers delete or edit on its own; slight drags (< 20% width)
+ *    always snap closed regardless of flick velocity.
+ * 2. Delete and edit fire ONLY when the tray is already [TransactionSwipeRevealState.REVEALED] AND
+ *    the user explicitly taps the corresponding button, always closing the tray afterward.
+ * 3. Tapping row content while revealed closes the tray instead of opening detail; entering
+ *    selection mode or losing the revealed row clears the active revealed ID.
  */
 class TransactionRowSwipePolicyPropertyTest {
 
     @Test
-    fun `BUG-021 swipe dispatch routes to latest target and always returns false to snap row back`() = runBugProperty(
-        bugId = "BUG-021",
-        testName = "swipe_dispatch_latest_target_and_snap_back",
+    fun `U-6 slight left swipe snaps closed and swipe settle alone never deletes`() = runBugProperty(
+        bugId = "U-6",
+        testName = "swipe_reveal_threshold_and_never_auto_delete",
     ) { config ->
         checkAll(
             config,
-            Arb.enum<SwipeToDismissBoxValue>(),
-            Arb.long(1L..100_000L),
-            Arb.long(100_001L..200_000L),
-        ) { dir, oldTxId, latestTxId ->
-            val editedIds = mutableListOf<Long>()
-            val deletedIds = mutableListOf<Long>()
-            var activeId = oldTxId
-            var currentEdit: () -> Unit = { editedIds += activeId }
-            var currentDelete: () -> Unit = { deletedIds += activeId }
+            Arb.float(100f..500f),
+            Arb.float(-3000f..3000f),
+        ) { revealWidthPx, velocityPxPerSec ->
+            // Tiny accidental leftward drag (< 20% of tray width) MUST snap CLOSED even with fast flick!
+            val slightDrag = -(revealWidthPx * 0.19f)
+            resolveSwipeSettleTarget(
+                offsetPx = slightDrag,
+                velocityPxPerSec = velocityPxPerSec,
+                revealWidthPx = revealWidthPx,
+            ) shouldBe TransactionSwipeRevealState.CLOSED
 
-            // Simulate item shift updating callbacks to a new transaction ID in the slot.
-            activeId = latestTxId
-            currentEdit = { editedIds += latestTxId }
-            currentDelete = { deletedIds += latestTxId }
+            // Rightward drag or zero offset always snaps CLOSED.
+            resolveSwipeSettleTarget(
+                offsetPx = 0f,
+                velocityPxPerSec = velocityPxPerSec,
+                revealWidthPx = revealWidthPx,
+            ) shouldBe TransactionSwipeRevealState.CLOSED
 
-            val consumed = dispatchTransactionSwipeAction(
-                targetValue = dir,
-                onEdit = { currentEdit() },
-                onDelete = { currentDelete() },
-            )
-            consumed.shouldBeFalse()
+            // Deliberate drag >= 45% of tray width settles to REVEALED (still does NOT delete!).
+            val deliberateDrag = -(revealWidthPx * 0.50f)
+            resolveSwipeSettleTarget(
+                offsetPx = deliberateDrag,
+                velocityPxPerSec = 0f,
+                revealWidthPx = revealWidthPx,
+            ) shouldBe TransactionSwipeRevealState.REVEALED
 
-            when (dir) {
-                SwipeToDismissBoxValue.StartToEnd -> {
-                    editedIds shouldBe listOf(latestTxId)
-                    deletedIds shouldBe emptyList()
-                }
-                SwipeToDismissBoxValue.EndToStart -> {
-                    editedIds shouldBe emptyList()
-                    deletedIds shouldBe listOf(latestTxId)
-                }
-                SwipeToDismissBoxValue.Settled -> {
-                    editedIds shouldBe emptyList()
-                    deletedIds shouldBe emptyList()
-                }
-            }
+            // Moderate drag (>= 20%) paired with deliberate leftward flick settles to REVEALED.
+            resolveSwipeSettleTarget(
+                offsetPx = -(revealWidthPx * 0.25f),
+                velocityPxPerSec = -800f,
+                revealWidthPx = revealWidthPx,
+            ) shouldBe TransactionSwipeRevealState.REVEALED
+
+            // Moderate drag (>= 20% but < 45%) with rightward/slow velocity snaps CLOSED.
+            resolveSwipeSettleTarget(
+                offsetPx = -(revealWidthPx * 0.25f),
+                velocityPxPerSec = 100f,
+                revealWidthPx = revealWidthPx,
+            ) shouldBe TransactionSwipeRevealState.CLOSED
+
+            // Clamped drag offset stays strictly within [-revealWidthPx, 0f].
+            clampSwipeRevealOffset(-revealWidthPx * 2f, revealWidthPx) shouldBe -revealWidthPx
+            clampSwipeRevealOffset(50f, revealWidthPx) shouldBe 0f
         }
     }
+
+    @Test
+    fun `U-6 and BUG-021 explicit button tap dispatches to latest tx ID only when revealed and closes tray`() =
+        runBugProperty(
+            bugId = "U-6",
+            testName = "explicit_button_tap_latest_target_and_tray_reconciliation",
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<TransactionSwipeRevealState>(),
+                Arb.enum<TransactionSwipeButton>(),
+                Arb.long(1L..100_000L),
+                Arb.long(100_001L..200_000L),
+                Arb.boolean(),
+            ) { revealState, button, oldTxId, latestTxId, selectionMode ->
+                val editedIds = mutableListOf<Long>()
+                val deletedIds = mutableListOf<Long>()
+                var activeId = oldTxId
+                var currentEdit: () -> Unit = { editedIds += activeId }
+                var currentDelete: () -> Unit = { deletedIds += activeId }
+
+                // Simulate list item shift rebinding callbacks to latestTxId (BUG-021).
+                activeId = latestTxId
+                currentEdit = { editedIds += latestTxId }
+                currentDelete = { deletedIds += latestTxId }
+
+                var closedTray = false
+                val dispatched = dispatchRevealedSwipeButton(
+                    revealState = revealState,
+                    button = button,
+                    onCloseTray = { closedTray = true },
+                    onEdit = { currentEdit() },
+                    onDelete = { currentDelete() },
+                )
+
+                if (revealState == TransactionSwipeRevealState.CLOSED) {
+                    dispatched.shouldBeFalse()
+                    closedTray.shouldBeFalse()
+                    editedIds shouldBe emptyList()
+                    deletedIds shouldBe emptyList()
+                    resolveSwipeRowTap(isRevealed = false, hasOtherRevealedRow = false) shouldBe SwipeRowTapAction.OPEN_DETAIL
+                    resolveSwipeRowTap(isRevealed = false, hasOtherRevealedRow = true) shouldBe SwipeRowTapAction.CLOSE_TRAY
+                } else {
+                    dispatched.shouldBeTrue()
+                    closedTray.shouldBeTrue()
+                    resolveSwipeRowTap(isRevealed = true, hasOtherRevealedRow = false) shouldBe SwipeRowTapAction.CLOSE_TRAY
+                    when (button) {
+                        TransactionSwipeButton.EDIT -> {
+                            editedIds shouldBe listOf(latestTxId)
+                            deletedIds shouldBe emptyList()
+                        }
+                        TransactionSwipeButton.DELETE -> {
+                            editedIds shouldBe emptyList()
+                            deletedIds shouldBe listOf(latestTxId)
+                        }
+                    }
+                }
+
+                // Reconcile revealed row ID across selection mode and row visibility changes.
+                val reconciled = reconcileRevealedRowId(
+                    currentRevealedId = latestTxId,
+                    visibleTxIds = setOf(latestTxId),
+                    selectionMode = selectionMode,
+                )
+                if (selectionMode) {
+                    reconciled.shouldBeNull()
+                } else {
+                    reconciled shouldBe latestTxId
+                }
+                reconcileRevealedRowId(
+                    currentRevealedId = oldTxId,
+                    visibleTxIds = setOf(latestTxId),
+                    selectionMode = false,
+                ).shouldBeNull()
+            }
+        }
 }
