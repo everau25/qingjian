@@ -17,9 +17,12 @@ import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
 import com.evenau25.qingjian.pbt.runBugProperty
+import com.evenau25.qingjian.ui.state.formatFullTimestamp
 import io.kotest.common.ExperimentalKotest
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.ints.shouldBeGreaterThanOrEqual
+import io.kotest.matchers.ints.shouldBeLessThanOrEqual
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
@@ -28,7 +31,11 @@ import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
 import io.kotest.property.Arb
 import io.kotest.property.Exhaustive
+import io.kotest.property.arbitrary.boolean
+import io.kotest.property.arbitrary.enum
+import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.long
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import io.kotest.property.exhaustive.collection
 import org.junit.Test
@@ -38,7 +45,8 @@ import java.time.ZoneId
 /**
  * Property & unit tests for Phase 4A UI helpers:
  * - Category-first primary title + merchant subtitle (zero title truncation from bank fallbacks).
- * - Omitting redundant `M月d日` inside day headers when `timeExplicit == false && showFullDate == false`.
+ * - Uniform `HH:mm` / `M/d HH:mm` clock display regardless of `timeExplicit` while still omitting
+ *   redundant `M月d日` inside day headers.
  * - Transfer rows never duplicate `"from → to"` across Line 2 left and right.
  * - Strict privacy-mask redaction on discount pills and strikethrough original prices.
  * - Legacy gray seed `#7B8782` / `#6C7A89` color remap while preserving custom user hexes.
@@ -117,19 +125,153 @@ class TransactionRowHelpersPropertyTest {
     }
 
     @Test
-    fun `timeExplicit false inside day header omits redundant date string`() {
-        val tx = sampleTx(merchant = "农业银行信用卡消费", timeExplicit = false)
+    fun `U-4 timeExplicit false still renders uniform HHmm without redundant day-header date`() {
+        val tx = sampleTx(merchant = "支付宝支出", timeExplicit = false)
         val cat = sampleCategory(name = "其他")
         val acc = sampleAccount(name = "农行1375")
 
         val subtitleInDayGroup = resolveRowSubtitle(tx, cat, acc, null, zone, showFullDate = false)
-        subtitleInDayGroup shouldBe "农业银行信用卡消费"
+        subtitleInDayGroup shouldBe "14:35 · 支付宝支出"
         subtitleInDayGroup shouldNotContain "12月26日"
         subtitleInDayGroup shouldNotContain "12/26"
-        subtitleInDayGroup shouldNotContain "·"
 
         val subtitleWithFullDate = resolveRowSubtitle(tx, cat, acc, null, zone, showFullDate = true)
-        subtitleWithFullDate shouldBe "12/26 · 农业银行信用卡消费"
+        subtitleWithFullDate shouldBe "12/26 14:35 · 支付宝支出"
+
+        formatFullTimestamp(tx, zone) shouldBe "2026-12-26 14:35"
+    }
+
+    @Test
+    fun `U-4 uniform clock time holds across all sources and timeExplicit flags in rows and detail sheet`() = runBugProperty(
+        bugId = "U-4-TIME",
+        testName = "uniform_clock_time_across_sources_and_time_explicit",
+    ) { config ->
+        checkAll(
+            config,
+            Arb.enum<TransactionSource>(),
+            Arb.boolean(),
+            Arb.int(1..12),
+            Arb.int(1..28),
+            Arb.int(0..23),
+            Arb.int(0..59),
+        ) { source, timeExplicit, month, day, hour, minute ->
+            val occurredAtMs = LocalDateTime.of(2026, month, day, hour, minute)
+                .atZone(zone)
+                .toInstant()
+                .toEpochMilli()
+            val expectedClock = "%02d:%02d".format(hour, minute)
+            val expectedShortDateTime = "$month/$day $expectedClock"
+            val expectedFullDateTime = "2026-%02d-%02d %s".format(month, day, expectedClock)
+
+            val txWithMerchant = sampleTx(
+                merchant = "京东商城",
+                timeExplicit = timeExplicit,
+                source = source,
+            ).copy(occurredAtMs = occurredAtMs)
+            val cat = sampleCategory(name = "其他")
+            val acc = sampleAccount(name = "农业银行信用卡(1375)")
+
+            resolveRowTimeLabel(txWithMerchant, zone, showFullDate = false) shouldBe expectedClock
+            resolveRowTimeLabel(txWithMerchant, zone, showFullDate = true) shouldBe expectedShortDateTime
+            resolveRowSubtitle(txWithMerchant, cat, acc, null, zone, showFullDate = false) shouldBe "$expectedClock · 京东商城"
+            resolveRowSubtitle(txWithMerchant, cat, acc, null, zone, showFullDate = true) shouldBe "$expectedShortDateTime · 京东商城"
+            formatFullTimestamp(txWithMerchant, zone) shouldBe expectedFullDateTime
+
+            // Blank merchant & note must never emit a dangling "·" separator.
+            val txNoDetail = txWithMerchant.copy(merchant = "", note = "")
+            val bareDaySubtitle = resolveRowSubtitle(txNoDetail, cat, acc, null, zone, showFullDate = false)
+            bareDaySubtitle shouldBe expectedClock
+            bareDaySubtitle shouldNotContain "·"
+        }
+    }
+
+    @Test
+    fun `U-4 Line 2 width allocation protects left subtitle from long account names without wasting space`() = runBugProperty(
+        bugId = "U-4-LINE2",
+        testName = "line2_width_allocation_protects_left_subtitle",
+    ) { config ->
+        // Realistic phone widths in px (e.g., 360dp/392dp at 3x density, selection mode, tiny/zero bounds).
+        val availableArb = Arb.int(0..2_000).withEdgecases(0, 1, 16, 624, 726, 822, 900)
+        val gapArb = Arb.int(0..48).withEdgecases(0, 24)
+        val leftArb = Arb.int(0..1_500).withEdgecases(0, 108, 312, 465, 600)
+        val rightArb = Arb.int(0..1_500).withEdgecases(0, 90, 315, 537, 696)
+
+        checkAll(config, availableArb, gapArb, leftArb, rightArb) { available, gap, leftWant, rightWant ->
+            val (leftAlloc, rightAlloc) = allocateTransactionLine2Widths(
+                availablePx = available,
+                gapPx = gap,
+                leftIntrinsicPx = leftWant,
+                rightIntrinsicPx = rightWant,
+            )
+
+            // Non-negative and never exceeding intrinsic request or total available width.
+            leftAlloc shouldBeGreaterThanOrEqual 0
+            rightAlloc shouldBeGreaterThanOrEqual 0
+            leftAlloc shouldBeLessThanOrEqual leftWant
+            rightAlloc shouldBeLessThanOrEqual rightWant
+            leftAlloc shouldBeLessThanOrEqual available
+            rightAlloc shouldBeLessThanOrEqual available
+
+            if (leftWant > 0 && rightWant > 0) {
+                val usable = (available - gap).coerceAtLeast(0)
+                (leftAlloc + rightAlloc) shouldBeLessThanOrEqual usable
+
+                if (leftWant + rightWant <= usable) {
+                    // Both fit comfortably: zero unnecessary truncation on either side.
+                    leftAlloc shouldBe leftWant
+                    rightAlloc shouldBe rightWant
+                } else {
+                    // Contested: left always gets at least floor(usable * 56%) up to its demand,
+                    // and any unused left budget flows back to right with zero dead gap.
+                    val minLeftFloor = (usable * LINE2_MIN_LEFT_FRACTION).toInt().coerceIn(0, usable)
+                    leftAlloc shouldBeGreaterThanOrEqual minOf(leftWant, minLeftFloor)
+                    (leftAlloc + rightAlloc) shouldBe usable
+                }
+            } else if (leftWant == 0) {
+                leftAlloc shouldBe 0
+                rightAlloc shouldBe minOf(rightWant, available)
+            } else {
+                rightAlloc shouldBe 0
+                leftAlloc shouldBe minOf(leftWant, available)
+            }
+        }
+
+        // Regression scenarios matching the reported screenshot (3x density on ~392dp screen, col=822px, gap=24px):
+        // 1) "12:00 · 支付宝支出" (312px) vs "农业银行信用卡(1375) 自动" (537px): left stays 100% intact!
+        val (alipayLeft, alipayRight) = allocateTransactionLine2Widths(
+            availablePx = 822,
+            gapPx = 24,
+            leftIntrinsicPx = 312,
+            rightIntrinsicPx = 537,
+        )
+        alipayLeft shouldBe 312
+        alipayRight shouldBe 486
+
+        // 2) "12:03 · 农业银行信用卡消费" (465px) vs "农业银行信用卡(1375) 自动" (537px): left never crushed to "12:03..."
+        val (abcLeft, abcRight) = allocateTransactionLine2Widths(
+            availablePx = 822,
+            gapPx = 24,
+            leftIntrinsicPx = 465,
+            rightIntrinsicPx = 537,
+        )
+        abcLeft shouldBeGreaterThanOrEqual 446
+        abcRight shouldBe (798 - abcLeft)
+
+        // 3) "11:55 · 支付宝支出" (312px) vs short "农行1375 自动" (315px): both fit with zero truncation.
+        val (shortLeft, shortRight) = allocateTransactionLine2Widths(
+            availablePx = 822,
+            gapPx = 24,
+            leftIntrinsicPx = 312,
+            rightIntrinsicPx = 315,
+        )
+        shortLeft shouldBe 312
+        shortRight shouldBe 315
+
+        // 4) Negative / Int.MAX_VALUE edge safety (no overflow, no negative allocations).
+        allocateTransactionLine2Widths(-10, 24, 100, 100) shouldBe (0 to 0)
+        val (maxL, maxR) = allocateTransactionLine2Widths(800, 24, Int.MAX_VALUE, Int.MAX_VALUE)
+        (maxL + maxR) shouldBe 776
+        maxL shouldBeGreaterThanOrEqual (776 * LINE2_MIN_LEFT_FRACTION).toInt()
     }
 
     @Test

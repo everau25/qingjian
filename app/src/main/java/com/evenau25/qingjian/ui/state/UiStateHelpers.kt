@@ -36,7 +36,6 @@ const val PRIVACY_MASK_TEXT: String = "****"
 
 private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 private val DATE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT)
-private val DATE_ONLY_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ROOT)
 private val SHORT_DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("M月d日", Locale.ROOT)
 private val BIGINT_MAX_LONG = BigInteger.valueOf(Long.MAX_VALUE)
 private val BIGINT_MIN_LONG = BigInteger.valueOf(Long.MIN_VALUE)
@@ -85,10 +84,8 @@ fun formatDayHeader(date: LocalDate, today: LocalDate): String {
     }
 }
 
-fun formatFullTimestamp(tx: Transaction, zoneId: ZoneId): String {
-    val zdt = Instant.ofEpochMilli(tx.occurredAtMs).atZone(zoneId)
-    return if (tx.timeExplicit) zdt.format(DATE_TIME_FORMATTER) else zdt.format(DATE_ONLY_FORMATTER)
-}
+fun formatFullTimestamp(tx: Transaction, zoneId: ZoneId): String =
+    Instant.ofEpochMilli(tx.occurredAtMs).atZone(zoneId).format(DATE_TIME_FORMATTER)
 
 fun formatTimeOnly(tx: Transaction, zoneId: ZoneId): String {
     val zdt = Instant.ofEpochMilli(tx.occurredAtMs).atZone(zoneId)

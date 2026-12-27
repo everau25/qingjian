@@ -192,57 +192,60 @@ fun TransactionRow(
             val hasLine2Right = refundAnnotation != null || accountLabel != null || sourceLabel != null
             if (subtitleText.isNotEmpty() || hasLine2Right) {
                 Spacer(modifier = Modifier.height(3.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = subtitleText,
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (hasLine2Right) {
-                        Spacer(modifier = Modifier.width(JadeSpacing.sm))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            if (refundAnnotation != null) {
-                                Text(
-                                    text = refundAnnotation,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (transaction.type == TransactionKind.EXPENSE) {
-                                        jade.refund
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 1,
-                                )
-                            }
-                            if (accountLabel != null) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    AccountMiniIcon(account = account, size = 14.dp)
+                TransactionLine2Layout(
+                    gap = JadeSpacing.sm,
+                    leftContent = {
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    rightContent = if (hasLine2Right) {
+                        {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (refundAnnotation != null) {
                                     Text(
-                                        text = accountLabel,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                        text = refundAnnotation,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (transaction.type == TransactionKind.EXPENSE) {
+                                            jade.refund
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                            }
-                            if (sourceLabel != null) {
-                                RowSourceChip(text = sourceLabel)
+                                if (accountLabel != null) {
+                                    Row(
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        AccountMiniIcon(account = account, size = 14.dp)
+                                        Text(
+                                            text = accountLabel,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (sourceLabel != null) {
+                                    RowSourceChip(text = sourceLabel)
+                                }
                             }
                         }
-                    }
-                }
+                    } else {
+                        null
+                    },
+                )
             }
         }
     }

@@ -7,12 +7,18 @@
 package com.evenau25.qingjian.ui.components
 
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Dp
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
@@ -28,6 +34,96 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val ROW_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+
+internal const val LINE2_MIN_LEFT_FRACTION: Float = 0.56f
+
+/**
+ * Allocates horizontal space between Line 2 left (`time · merchant/platform`) and right
+ * (`[refund] icon account [source]`):
+ * - When both sides fit within `availablePx - gapPx`, each keeps its full natural width (zero truncation).
+ * - When they contest space, left is guaranteed at least `floor(usable * minLeftFraction)` capped at
+ *   `leftIntrinsicPx`, and any unused left budget flows back to the right account name.
+ */
+internal fun allocateTransactionLine2Widths(
+    availablePx: Int,
+    gapPx: Int,
+    leftIntrinsicPx: Int,
+    rightIntrinsicPx: Int,
+    minLeftFraction: Float = LINE2_MIN_LEFT_FRACTION,
+): Pair<Int, Int> {
+    if (availablePx <= 0) return 0 to 0
+    val safeGap = gapPx.coerceAtLeast(0)
+    val safeLeft = leftIntrinsicPx.coerceAtLeast(0)
+    val safeRight = rightIntrinsicPx.coerceAtLeast(0)
+    if (safeRight == 0) return minOf(safeLeft, availablePx) to 0
+    if (safeLeft == 0) return 0 to minOf(safeRight, availablePx)
+    val usable = (availablePx - safeGap).coerceAtLeast(0)
+    if (safeLeft <= usable && safeRight <= usable - safeLeft) {
+        return safeLeft to safeRight
+    }
+    val fraction = minLeftFraction.coerceIn(0f, 1f)
+    val minLeft = (usable * fraction).toInt().coerceIn(0, usable)
+    val guaranteedLeft = minOf(safeLeft, minLeft)
+    val rightWidth = minOf(safeRight, (usable - guaranteedLeft).coerceAtLeast(0))
+    val leftWidth = minOf(safeLeft, (usable - rightWidth).coerceAtLeast(0))
+    return leftWidth to rightWidth
+}
+
+/**
+ * Single-pass Line 2 layout powered by [allocateTransactionLine2Widths] so long right-side account
+ * names ellipsize cleanly before crushing left-side `"time · merchant/platform"` subtitles.
+ */
+@Composable
+internal fun TransactionLine2Layout(
+    gap: Dp,
+    leftContent: @Composable () -> Unit,
+    rightContent: (@Composable () -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    Layout(
+        content = {
+            leftContent()
+            rightContent?.invoke()
+        },
+        modifier = modifier.fillMaxWidth(),
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        if (measurables.size == 1) {
+            val left = measurables[0].measure(loose)
+            val width = if (constraints.hasBoundedWidth) constraints.maxWidth else left.width
+            return@Layout layout(width = width, height = left.height) { left.placeRelative(0, 0) }
+        }
+        val gapPx = gap.roundToPx()
+        val leftMeasurable = measurables[0]
+        val rightMeasurable = measurables[1]
+        if (!constraints.hasBoundedWidth) {
+            val left = leftMeasurable.measure(loose)
+            val right = rightMeasurable.measure(loose)
+            val height = maxOf(left.height, right.height)
+            val spacing = if (left.width > 0 && right.width > 0) gapPx else 0
+            val width = left.width + spacing + right.width
+            return@Layout layout(width = width, height = height) {
+                left.placeRelative(0, Alignment.CenterVertically.align(left.height, height))
+                right.placeRelative(width - right.width, Alignment.CenterVertically.align(right.height, height))
+            }
+        }
+        val availablePx = constraints.maxWidth
+        val (leftMaxPx, rightMaxPx) = allocateTransactionLine2Widths(
+            availablePx = availablePx,
+            gapPx = gapPx,
+            leftIntrinsicPx = leftMeasurable.maxIntrinsicWidth(constraints.maxHeight),
+            rightIntrinsicPx = rightMeasurable.maxIntrinsicWidth(constraints.maxHeight),
+        )
+        val left = leftMeasurable.measure(loose.copy(maxWidth = leftMaxPx))
+        val right = rightMeasurable.measure(loose.copy(maxWidth = rightMaxPx))
+        val height = maxOf(left.height, right.height)
+        layout(width = availablePx, height = height) {
+            left.placeRelative(0, Alignment.CenterVertically.align(left.height, height))
+            val rightX = (availablePx - right.width).coerceAtLeast(left.width)
+            right.placeRelative(rightX, Alignment.CenterVertically.align(right.height, height))
+        }
+    }
+}
 
 @Immutable
 internal data class TransactionBadgeSpec(
@@ -62,11 +158,10 @@ internal fun resolveRowTitle(
 }
 
 /**
- * Formats the timestamp portion for Line 2:
- * - Inside a day-grouped list (`showFullDate == false`): returns `"HH:mm"` ONLY when
- *   `tx.timeExplicit == true`; returns `""` when `timeExplicit == false` (eliminating redundant
- *   `"12月26日"` under a `"12月26日 周六 · 今天"` sticky header).
- * - Outside day headers (`showFullDate == true`): returns `"M/d HH:mm"` or `"M/d"`.
+ * Formats the timestamp portion for Line 2 uniformly across all capture/entry sources:
+ * - Inside a day-grouped list (`showFullDate == false`): always returns `"HH:mm"` (never repeating
+ *   `"12月26日"` under a day header and never hiding clock time on capture-timestamped rows).
+ * - Outside day headers (`showFullDate == true`): always returns `"M/d HH:mm"`.
  */
 internal fun resolveRowTimeLabel(
     tx: Transaction,
@@ -75,13 +170,9 @@ internal fun resolveRowTimeLabel(
 ): String {
     val zdt = Instant.ofEpochMilli(tx.occurredAtMs).atZone(zoneId)
     return if (showFullDate) {
-        if (tx.timeExplicit) {
-            String.format(Locale.ROOT, "%d/%d %02d:%02d", zdt.monthValue, zdt.dayOfMonth, zdt.hour, zdt.minute)
-        } else {
-            "${zdt.monthValue}/${zdt.dayOfMonth}"
-        }
+        String.format(Locale.ROOT, "%d/%d %02d:%02d", zdt.monthValue, zdt.dayOfMonth, zdt.hour, zdt.minute)
     } else {
-        if (tx.timeExplicit) zdt.format(ROW_TIME_FORMATTER) else ""
+        zdt.format(ROW_TIME_FORMATTER)
     }
 }
 
