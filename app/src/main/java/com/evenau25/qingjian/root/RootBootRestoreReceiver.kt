@@ -23,6 +23,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
+/** Outcome of bounded DB-open wait at boot / package-replace. */
+internal enum class BootDbWaitState {
+    READY,
+    TIMED_OUT_OPENING,
+    FAILED_OR_BLOCKED,
+}
+
 /** Outcome of a bounded boot / package-replace restoration pass. */
 internal data class BootRestoreOutcome(
     val alarmsRescheduled: Boolean,
@@ -30,6 +37,7 @@ internal data class BootRestoreOutcome(
     val rootOk: Boolean,
     val timedOut: Boolean,
     val summary: String,
+    val dbTimedOutOpening: Boolean = false,
 )
 
 /**
@@ -53,37 +61,17 @@ class RootBootRestoreReceiver internal constructor(
         val pendingResult = goAsync() ?: return
         host.applicationScope.launch(dispatcher) {
             try {
-                val startedAt = SystemClock.elapsedRealtime()
-                val dbReady = withTimeoutOrNull(minOf(DB_OPEN_BUDGET_MS, timeoutMs)) {
-                    try {
-                        host.awaitDatabaseReady()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Throwable) {
-                        false
-                    }
-                } == true
-                if (!dbReady) return@launch
-                val prefsBudget = minOf(
-                    PREFS_LOAD_BUDGET_MS,
-                    (timeoutMs - (SystemClock.elapsedRealtime() - startedAt)).coerceAtLeast(100L),
-                )
-                withTimeoutOrNull(prefsBudget) {
-                    try {
-                        host.awaitPreferencesLoaded()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Throwable) {
-                        Unit
-                    }
-                }
-                val loadedSettings = host.settingsSnapshot()
                 val rootAuthorized = RootPrivilegeManager.isRootEverAuthorized(appContext)
-                val shouldRestoreNow = loadedSettings.bootAutoRestoreEnabled && loadedSettings.anyCaptureEnabled
-                val remainingMs = (timeoutMs - (SystemClock.elapsedRealtime() - startedAt)).coerceAtLeast(100L)
-                val outcome = executeRestore(
-                    timeoutMs = remainingMs,
-                    shouldRestoreRoot = shouldRestoreNow,
+                val outcome = executeBootPass(
+                    timeoutMs = timeoutMs,
+                    nowElapsedMs = SystemClock::elapsedRealtime,
+                    awaitDatabaseReady = { host.awaitDatabaseReady() },
+                    isDatabaseStartupBlocked = { host.isDatabaseStartupBlocked },
+                    awaitPreferencesLoaded = { host.awaitPreferencesLoaded() },
+                    shouldRestoreRootProvider = {
+                        val settings = host.bootPreferencesSnapshot()
+                        settings.bootAutoRestoreEnabled && settings.anyCaptureEnabled
+                    },
                     rootEverAuthorized = rootAuthorized,
                     rescheduleAlarms = {
                         host.alarmRescheduler.rescheduleAll()
@@ -92,7 +80,7 @@ class RootBootRestoreReceiver internal constructor(
                         }
                     },
                     restoreRoot = { manager.applyPureRootSetup(stage = "root_boot_restore") },
-                )
+                ) ?: return@launch
                 val label = when {
                     outcome.timedOut -> "timeout"
                     !outcome.rootAttempted -> "alarms_only"
@@ -107,6 +95,7 @@ class RootBootRestoreReceiver internal constructor(
                         detailJson = JSONObject()
                             .put("action", action)
                             .put("alarmsRescheduled", outcome.alarmsRescheduled)
+                            .put("dbTimedOutOpening", outcome.dbTimedOutOpening)
                             .put("rootAuthorized", rootAuthorized)
                             .put("rootAttempted", outcome.rootAttempted)
                             .put("ok", outcome.rootOk)
@@ -137,18 +126,81 @@ class RootBootRestoreReceiver internal constructor(
 
     companion object {
         const val BOOT_RESTORE_TIMEOUT_MS = 8_500L
-        private const val DB_OPEN_BUDGET_MS = 4_000L
-        private const val PREFS_LOAD_BUDGET_MS = 2_000L
+        internal const val DB_OPEN_BUDGET_MS = 4_000L
+        internal const val PREFS_LOAD_BUDGET_MS = 2_000L
         private val SUPPORTED_ACTIONS = setOf(
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
         )
+
+        /**
+         * Full bounded boot-restore seam distinguishing DB open timeout (`TIMED_OUT_OPENING`, still
+         * restores Root guard using loaded preferences) from permanent DB block/failure
+         * (`FAILED_OR_BLOCKED`, aborts cleanly to protect `PreUpgradeDbGuard`).
+         */
+        internal suspend fun executeBootPass(
+            timeoutMs: Long = BOOT_RESTORE_TIMEOUT_MS,
+            dbOpenBudgetMs: Long = DB_OPEN_BUDGET_MS,
+            prefsLoadBudgetMs: Long = PREFS_LOAD_BUDGET_MS,
+            nowElapsedMs: () -> Long,
+            awaitDatabaseReady: suspend () -> Boolean,
+            isDatabaseStartupBlocked: () -> Boolean,
+            awaitPreferencesLoaded: suspend () -> Unit,
+            shouldRestoreRootProvider: () -> Boolean,
+            rootEverAuthorized: Boolean,
+            rescheduleAlarms: suspend () -> Unit,
+            restoreRoot: suspend () -> RootActionReport,
+        ): BootRestoreOutcome? {
+            val startedAt = nowElapsedMs()
+            val dbWaitResult: Boolean? = withTimeoutOrNull(minOf(dbOpenBudgetMs, timeoutMs)) {
+                try {
+                    awaitDatabaseReady()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            val dbState = when {
+                isDatabaseStartupBlocked() -> BootDbWaitState.FAILED_OR_BLOCKED
+                dbWaitResult == true -> BootDbWaitState.READY
+                dbWaitResult == false -> BootDbWaitState.FAILED_OR_BLOCKED
+                else -> BootDbWaitState.TIMED_OUT_OPENING
+            }
+            if (dbState == BootDbWaitState.FAILED_OR_BLOCKED) return null
+
+            val prefsBudget = minOf(
+                prefsLoadBudgetMs,
+                (timeoutMs - (nowElapsedMs() - startedAt)).coerceAtLeast(100L),
+            )
+            withTimeoutOrNull(prefsBudget) {
+                try {
+                    awaitPreferencesLoaded()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    Unit
+                }
+            }
+            if (isDatabaseStartupBlocked()) return null
+            val shouldRestoreNow = shouldRestoreRootProvider()
+            val remainingMs = (timeoutMs - (nowElapsedMs() - startedAt)).coerceAtLeast(100L)
+            return executeRestore(
+                timeoutMs = remainingMs,
+                shouldRestoreRoot = shouldRestoreNow,
+                rootEverAuthorized = rootEverAuthorized,
+                dbReady = dbState == BootDbWaitState.READY,
+                rescheduleAlarms = rescheduleAlarms,
+                restoreRoot = restoreRoot,
+            )
+        }
 
         /** Pure suspend seam for deterministic PBT verification of the 8.5s ANR bound and Root gating. */
         internal suspend fun executeRestore(
             timeoutMs: Long = BOOT_RESTORE_TIMEOUT_MS,
             shouldRestoreRoot: Boolean,
             rootEverAuthorized: Boolean = true,
+            dbReady: Boolean = true,
             rescheduleAlarms: suspend () -> Unit,
             restoreRoot: suspend () -> RootActionReport,
         ): BootRestoreOutcome {
@@ -156,13 +208,15 @@ class RootBootRestoreReceiver internal constructor(
             var alarmsOk = false
             var report: RootActionReport? = null
             val finished = withTimeoutOrNull(timeoutMs) {
-                alarmsOk = try {
-                    rescheduleAlarms()
-                    true
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    false
+                if (dbReady) {
+                    alarmsOk = try {
+                        rescheduleAlarms()
+                        true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        false
+                    }
                 }
                 if (attemptRoot) {
                     report = restoreRoot()
@@ -183,6 +237,7 @@ class RootBootRestoreReceiver internal constructor(
                 rootOk = report?.ok == true,
                 timedOut = timedOut,
                 summary = summary,
+                dbTimedOutOpening = !dbReady,
             )
         }
     }

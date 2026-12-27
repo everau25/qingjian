@@ -110,6 +110,10 @@ class RootCaptureService : Service() {
                     desiredBankNotificationTargets = ::desiredBankNotificationTargets,
                     onNotificationEvent = { notifEvent -> if (isOperational()) bankWatcher?.onNotificationEvent(notifEvent) },
                     onStreamReady = { isReconnect -> if (isReconnect && isOperational()) syncTopResumedForegroundAsync() },
+                    onRootRevoked = {
+                        RootPrivilegeManager.clearAuthorizationOnRevocation(this)
+                        mainHandler.post { lifecycleGuard.markStoppingIntentionally(); deactivateAndStop() }
+                    },
                     healthWatchdog = activeHost.rootHealthWatchdog,
                 )
                 probeRunner = RootCaptureProbeRunner(
@@ -446,7 +450,7 @@ class RootCaptureService : Service() {
         fun sync(context: Context, recordFailure: Boolean = true): Boolean {
             val appContext = context.applicationContext ?: return false
             val runtimeHost = CaptureRuntimeHost.from(appContext) ?: return false
-            val shouldRun = runtimeHost.settingsSnapshot().anyCaptureEnabled &&
+            val shouldRun = runtimeHost.bootPreferencesSnapshot().anyCaptureEnabled &&
                 RootPrivilegeManager.isRootEverAuthorized(appContext)
             val active = current
             val outcome = RootCaptureServiceGuards.syncService(

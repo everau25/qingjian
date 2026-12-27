@@ -653,4 +653,99 @@ class RootCaptureServiceAndStreamPropertyTest {
                 }
             }
         }
+
+    @Test
+    fun `P1-1 stream controller stops immediately on explicit revocation and pauses after repeated su unavailable`(): Unit =
+        runBlocking {
+            val revocationCases = listOf(
+                RootCommandResult(13, "", ""),
+                RootCommandResult(126, "", ""),
+                RootCommandResult(1, "", "Permission denied"),
+                RootCommandResult(255, "", "request rejected by SukiSU"),
+                RootCommandResult(0, "uid=2000(shell) gid=2000(shell)", ""),
+            )
+            for (revokedResult in revocationCases) {
+                val attempts = AtomicInteger(0)
+                val revokedCallbacks = AtomicInteger(0)
+                val fakeShell = object : ShellRunner {
+                    override suspend fun run(command: String, timeoutMs: Long): RootCommandResult = revokedResult
+                    override suspend fun streamLines(
+                        command: String,
+                        onLine: suspend (String) -> Unit,
+                    ): RootCommandResult {
+                        attempts.incrementAndGet()
+                        return revokedResult
+                    }
+                }
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    var elapsed = 10_000L
+                    val controller = RootEventStreamController(
+                        ownPackage = "com.evenau25.qingjian",
+                        scope = scope,
+                        diagnostics = CaptureDiagnosticSink.NoOp,
+                        shouldStayActive = { true },
+                        desiredTargets = { setOf(PaymentApps.WECHAT) },
+                        onEvent = { _, _ -> },
+                        onRootRevoked = { revokedCallbacks.incrementAndGet() },
+                        shell = fakeShell,
+                        nowElapsedMs = { elapsed.also { elapsed += 10L } },
+                        nowEpochMs = { 1_760_000_000_000L },
+                        initialBackoffMs = 5L,
+                        maxBackoffMs = 10L,
+                    )
+                    controller.ensureStarted()
+                    kotlinx.coroutines.delay(100L)
+                    controller.stop()
+                    attempts.get() shouldBe 1
+                    revokedCallbacks.get() shouldBe 1
+                    controller.streamConnected.shouldBeFalse()
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // Repeated su unavailable MUST stop after bounded attempts rather than looping forever,
+            // and MUST NOT invoke onRootRevoked (never clears KEY_ROOT_EVER_AUTHORIZED).
+            val unavailAttempts = AtomicInteger(0)
+            val unavailRevokedCallbacks = AtomicInteger(0)
+            val unavailShell = object : ShellRunner {
+                override suspend fun run(command: String, timeoutMs: Long): RootCommandResult =
+                    RootCommandResult(-1, "", "su unavailable")
+                override suspend fun streamLines(
+                    command: String,
+                    onLine: suspend (String) -> Unit,
+                ): RootCommandResult {
+                    unavailAttempts.incrementAndGet()
+                    return RootCommandResult(-1, "", "su unavailable")
+                }
+            }
+            val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                var elapsed2 = 20_000L
+                val controller = RootEventStreamController(
+                    ownPackage = "com.evenau25.qingjian",
+                    scope = scope2,
+                    diagnostics = CaptureDiagnosticSink.NoOp,
+                    shouldStayActive = { true },
+                    desiredTargets = { setOf(PaymentApps.WECHAT) },
+                    onEvent = { _, _ -> },
+                    onRootRevoked = { unavailRevokedCallbacks.incrementAndGet() },
+                    shell = unavailShell,
+                    nowElapsedMs = { elapsed2.also { elapsed2 += 10L } },
+                    nowEpochMs = { 1_760_000_000_000L },
+                    initialBackoffMs = 5L,
+                    maxBackoffMs = 10L,
+                )
+                controller.ensureStarted()
+                kotlinx.coroutines.delay(150L)
+                controller.stop()
+                unavailAttempts.get() shouldBe RootEventStreamController.MAX_CONSECUTIVE_SU_UNAVAILABLE
+                unavailRevokedCallbacks.get() shouldBe 0
+                controller.lastStreamError shouldBe RootEventStreamController.SU_UNAVAILABLE_PAUSED_ERROR
+                controller.streamConnected.shouldBeFalse()
+            } finally {
+                scope2.cancel()
+            }
+        }
 }

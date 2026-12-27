@@ -38,6 +38,7 @@ internal class RootEventStreamController(
     private val desiredBankNotificationTargets: () -> Set<String> = { emptySet() },
     private val onNotificationEvent: (RootNotificationEvent) -> Unit = {},
     private val onStreamReady: (Boolean) -> Unit = {},
+    private val onRootRevoked: (RootCommandResult) -> Unit = {},
     private val healthWatchdog: RootHealthWatchdog? = null,
     private val shell: ShellRunner = SuShellRunner,
     private val nowElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
@@ -45,6 +46,7 @@ internal class RootEventStreamController(
     private val watchdogMs: Long = STREAM_WATCHDOG_MS,
     private val initialBackoffMs: Long = INITIAL_BACKOFF_MS,
     private val maxBackoffMs: Long = MAX_BACKOFF_MS,
+    private val maxConsecutiveSuUnavailable: Int = MAX_CONSECUTIVE_SU_UNAVAILABLE,
 ) {
     private val rawLinesReceived = AtomicLong(0L)
     @Volatile private var streamJob: Job? = null
@@ -89,6 +91,7 @@ internal class RootEventStreamController(
             val selfJob = coroutineContext[Job]
             var backoffMs = initialBackoffMs
             var attemptIndex = 0
+            var consecutiveSuUnavailable = 0
             while (isActive && shouldStayActive()) {
                 val isReconnect = attemptIndex++ > 0
                 val startedAt = nowElapsedMs()
@@ -109,6 +112,7 @@ internal class RootEventStreamController(
                 val result = coroutineScope {
                     val runner = async {
                         shell.streamLines(streamCommand) { line ->
+                            consecutiveSuUnavailable = 0
                             val rawTotal = rawLinesReceived.incrementAndGet()
                             val now = nowElapsedMs()
                             lastRawLineAtElapsedMs = now
@@ -180,6 +184,30 @@ internal class RootEventStreamController(
                 if (!isActive || !shouldStayActive()) break
                 val now = nowElapsedMs()
                 lastStreamError = result.stderr.ifBlank { "stream_exit_${result.exitCode}" }
+                if (!result.timedOut && RootPrivilegeManager.isExplicitRootRevocation(result)) {
+                    healthWatchdog?.recordWatchdogRestart(lastStreamError.take(80), now)
+                    recordDiag("revoked") {
+                        JSONObject()
+                            .put("exitCode", result.exitCode)
+                            .put("stderr", lastStreamError.take(160))
+                            .toString()
+                    }
+                    onRootRevoked(result)
+                    break
+                }
+                if (RootPrivilegeManager.isSuUnavailable(result)) {
+                    consecutiveSuUnavailable += 1
+                    if (consecutiveSuUnavailable >= maxConsecutiveSuUnavailable) {
+                        lastStreamError = SU_UNAVAILABLE_PAUSED_ERROR
+                        healthWatchdog?.recordWatchdogRestart(lastStreamError, now)
+                        recordDiag("su_unavailable_paused") {
+                            JSONObject().put("attempts", consecutiveSuUnavailable).toString()
+                        }
+                        break
+                    }
+                } else {
+                    consecutiveSuUnavailable = 0
+                }
                 healthWatchdog?.recordWatchdogRestart(lastStreamError.take(80), now)
                 recordDiag("exited") {
                     JSONObject()
@@ -213,6 +241,8 @@ internal class RootEventStreamController(
         const val STREAM_WATCHDOG_MS = 3_000L
         const val INITIAL_BACKOFF_MS = 1_500L
         const val MAX_BACKOFF_MS = 15_000L
+        const val MAX_CONSECUTIVE_SU_UNAVAILABLE = 3
+        const val SU_UNAVAILABLE_PAUSED_ERROR = "su_unavailable_paused"
         internal const val INITIAL_TAIL_CLOCK_SKEW_MS = 50L
         private const val HEARTBEAT_THROTTLE_MS = 30_000L
 

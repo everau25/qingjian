@@ -259,9 +259,10 @@ class RootPrivilegeManagerPropertyTest {
                 RootCommandResult(1, "", "Operation not permitted"),
                 RootCommandResult(1, "", "Not allowed"),
                 RootCommandResult(255, "", "request rejected by SukiSU"),
-                RootCommandResult(-1, "", "su unavailable"),
+                RootCommandResult(1, "", "no root"),
             )
             val transientFailureArb = Arb.of(
+                RootCommandResult(-1, "", "su unavailable"),
                 RootCommandResult(-1, "", "command timed out after 5000ms", timedOut = true),
                 RootCommandResult(13, "", "Permission denied", timedOut = true),
                 RootCommandResult(-1, "", "io error"),
@@ -467,7 +468,6 @@ class RootPrivilegeManagerPropertyTest {
                 { FallbackSuProcess(code = 126, stderr = "") },
                 { FallbackSuProcess(code = 255, stderr = "request rejected by SukiSU") },
                 { FallbackSuProcess(code = 0, stdout = "uid=2000(shell) gid=2000(shell)") },
-                { null }, // hidden su -> "su unavailable"
             )
             for (brokenPipe in listOf(false, true)) {
                 for (wasRunning in listOf(false, true)) {
@@ -489,8 +489,9 @@ class RootPrivilegeManagerPropertyTest {
                 }
             }
 
-            // 2. Transient IO / signal kill from one-shot fallback MUST preserve rootEverAuthorized (BUG-008a).
-            val transientFactories: List<() -> Process> = listOf(
+            // 2. Transient IO / signal kill / su unavailable from one-shot fallback MUST preserve rootEverAuthorized.
+            val transientFactories: List<() -> Process?> = listOf(
+                { null }, // early boot / su not mounted -> "su unavailable" (P1-1)
                 { FallbackSuProcess(code = -1, stderr = "io error") },
                 { FallbackSuProcess(code = -1, stderr = "Broken pipe") },
                 { FallbackSuProcess(code = 137, stderr = "Killed") },
@@ -551,6 +552,33 @@ class RootPrivilegeManagerPropertyTest {
                 persistentSpawns shouldBe 2
                 oneShotCalls shouldBe 1
                 probe.ok.shouldBeTrue()
+                host.rootEverAuthorized.shouldBeTrue()
+                host.syncCalls shouldBe 0
+            }
+        }
+
+    @Test
+    fun `P1-1 su unavailable is treated as not-ready rather than explicit revocation and preserves KEY_ROOT_EVER_AUTHORIZED`() =
+        runBugProperty(
+            bugId = "P1-1",
+            testName = "suUnavailableNeverClearsRootAuthorization",
+            iterations = 40,
+        ) { config ->
+            val unavailArb = Arb.of(
+                RootCommandResult(-1, "", "su unavailable"),
+                RootCommandResult(1, "", "su unavailable"),
+                RootCommandResult(-1, "", "SU UNAVAILABLE"),
+            )
+            checkAll(config, unavailArb, Arb.boolean()) { unavailRes, wasServiceRunning ->
+                RootPrivilegeManager.isExplicitRootRevocation(unavailRes).shouldBeFalse()
+                RootPrivilegeManager.isSuUnavailable(unavailRes).shouldBeTrue()
+                val host = FakeRootHost().apply {
+                    rootEverAuthorized = true
+                    serviceRunning = wasServiceRunning
+                }
+                val mgr = newManager(host, RecordingShell { unavailRes })
+                val probe = mgr.probeRoot()
+                probe.ok.shouldBeFalse()
                 host.rootEverAuthorized.shouldBeTrue()
                 host.syncCalls shouldBe 0
             }

@@ -219,4 +219,72 @@ class RootConcurrencyLifecyclePropertyTest {
                 }
             }
         }
+
+    @Test
+    fun `P1-1 bootPass still launches Root guard when DB open times out while aborting when DB startup is blocked`() =
+        runBugProperty(
+            bugId = "P1-1",
+            testName = "bootPassContinuesRootRestoreOnDbTimeoutAndAbortsWhenBlocked",
+            iterations = 50,
+        ) { config ->
+            checkAll(config, Arb.boolean(), Arb.boolean(), Arb.boolean()) {
+                shouldRestoreRoot, rootAuthorized, rootOk ->
+                // 1. Slow DB open (exceeds 4s DB budget) while NOT permanently blocked -> MUST still run Root restore!
+                runTest(StandardTestDispatcher()) {
+                    var alarmCalls = 0
+                    var rootCalls = 0
+                    var prefsLoadedCalls = 0
+                    val outcome = RootBootRestoreReceiver.executeBootPass(
+                        timeoutMs = RootBootRestoreReceiver.BOOT_RESTORE_TIMEOUT_MS,
+                        nowElapsedMs = { currentTime },
+                        awaitDatabaseReady = {
+                            delay(RootBootRestoreReceiver.DB_OPEN_BUDGET_MS + 1_000L)
+                            true
+                        },
+                        isDatabaseStartupBlocked = { false },
+                        awaitPreferencesLoaded = { prefsLoadedCalls += 1 },
+                        shouldRestoreRootProvider = { shouldRestoreRoot },
+                        rootEverAuthorized = rootAuthorized,
+                        rescheduleAlarms = { alarmCalls += 1 },
+                        restoreRoot = {
+                            rootCalls += 1
+                            RootActionReport(ok = rootOk, summary = if (rootOk) "ok" else "fail", steps = emptyList())
+                        },
+                    )
+                    val res = requireNotNull(outcome)
+                    prefsLoadedCalls shouldBe 1
+                    alarmCalls shouldBe 0
+                    res.dbTimedOutOpening.shouldBeTrue()
+                    res.alarmsRescheduled.shouldBeFalse()
+                    val expectRoot = shouldRestoreRoot && rootAuthorized
+                    rootCalls shouldBe if (expectRoot) 1 else 0
+                    res.rootAttempted shouldBe expectRoot
+                    res.rootOk shouldBe (expectRoot && rootOk)
+                    res.timedOut.shouldBeFalse()
+                }
+
+                // 2. Permanently blocked DB (e.g. DowngradeBlocked / BackupFailed) -> MUST abort without running alarms or Root!
+                runTest(StandardTestDispatcher()) {
+                    var alarmCalls = 0
+                    var rootCalls = 0
+                    val outcome = RootBootRestoreReceiver.executeBootPass(
+                        timeoutMs = RootBootRestoreReceiver.BOOT_RESTORE_TIMEOUT_MS,
+                        nowElapsedMs = { currentTime },
+                        awaitDatabaseReady = { false },
+                        isDatabaseStartupBlocked = { true },
+                        awaitPreferencesLoaded = {},
+                        shouldRestoreRootProvider = { true },
+                        rootEverAuthorized = true,
+                        rescheduleAlarms = { alarmCalls += 1 },
+                        restoreRoot = {
+                            rootCalls += 1
+                            RootActionReport(ok = true, summary = "should not run", steps = emptyList())
+                        },
+                    )
+                    (outcome == null).shouldBeTrue()
+                    alarmCalls shouldBe 0
+                    rootCalls shouldBe 0
+                }
+            }
+        }
 }

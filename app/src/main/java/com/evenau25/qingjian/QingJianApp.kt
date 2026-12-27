@@ -121,6 +121,10 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
     override val isDatabaseAvailable: Boolean
         get() = readyData != null
 
+    override val isDatabaseStartupBlocked: Boolean
+        get() = dataOpenResult.value is DataOpenResult.DowngradeBlocked ||
+            dataOpenResult.value is DataOpenResult.BackupFailed
+
     override val runRecurringUseCase: RunRecurringUseCase?
         get() = readyData?.runRecurringUseCase
 
@@ -306,8 +310,13 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         }
     }
 
-    override fun settingsSnapshot(): CaptureSettingsSnapshot {
-        if (!isDatabaseAvailable) return CaptureSettingsSnapshot()
+    override fun settingsSnapshot(): CaptureSettingsSnapshot =
+        if (!isDatabaseAvailable) CaptureSettingsSnapshot() else buildSettingsSnapshot()
+
+    override fun bootPreferencesSnapshot(): CaptureSettingsSnapshot =
+        if (isDatabaseStartupBlocked) CaptureSettingsSnapshot(bankNotifyEnabled = false) else buildSettingsSnapshot()
+
+    private fun buildSettingsSnapshot(): CaptureSettingsSnapshot {
         val prefs = preferencesRepository.current
         return CaptureSettingsSnapshot(
             autoBookkeepingEnabled = prefs.autoBookkeepingEnabled,

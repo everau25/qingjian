@@ -122,7 +122,7 @@ private class AndroidRootHost(private val appContext: Context) : RootHost {
     }.getOrDefault(false)
 
     override fun isCaptureEnabled(): Boolean =
-        runtimeHost?.settingsSnapshot()?.anyCaptureEnabled == true
+        runtimeHost?.bootPreferencesSnapshot()?.anyCaptureEnabled == true
 
     override fun syncRootCaptureService(): Boolean = RootCaptureService.sync(appContext)
 
@@ -406,14 +406,14 @@ class RootPrivilegeManager internal constructor(
             "unauthorized",
             "revoked",
             "rejected",
-            "su unavailable",
             "no root",
         )
 
         /**
          * Returns `true` ONLY when [result] explicitly indicates Root permission was revoked/denied
-         * (clean non-root UID, `EACCES`/`126` exit code, or explicit denial/`su unavailable` stderr).
-         * Returns `false` for timeouts, transient IO/interrupt errors, or generic signal kills.
+         * (clean non-root UID, `EACCES`/`126` exit code, or explicit denial stderr).
+         * Returns `false` for `su unavailable` (boot not-ready / binary missing), timeouts,
+         * transient IO/interrupt errors, or generic signal kills.
          */
         internal fun isExplicitRootRevocation(result: RootCommandResult): Boolean {
             if (result.timedOut) return false
@@ -424,6 +424,20 @@ class RootPrivilegeManager internal constructor(
             if (stderrLower.isEmpty()) return false
             return REVOCATION_STDERR_MARKERS.any { stderrLower.contains(it) } ||
                 DENIED_WORD_REGEX.containsMatchIn(stderrLower)
+        }
+
+        /**
+         * Returns `true` when `su` could not be spawned (e.g. early boot before SukiSU-Ultra mounts
+         * `su`, or SukiSU-Ultra hiding `su`). Distinct from explicit denial so boot-time probes never
+         * clear [KEY_ROOT_EVER_AUTHORIZED].
+         */
+        internal fun isSuUnavailable(result: RootCommandResult): Boolean =
+            !result.timedOut && !result.ok && result.stderr.trim().lowercase().contains("su unavailable")
+
+        internal fun clearAuthorizationOnRevocation(context: Context) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit { putBoolean(KEY_ROOT_EVER_AUTHORIZED, false) }
         }
 
         private val sharedOperationMutex = Mutex()

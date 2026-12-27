@@ -79,10 +79,17 @@ interface CaptureRuntimeHost {
 
     fun settingsSnapshot(): CaptureSettingsSnapshot
 
+    /** Preferences snapshot readable while DB is still opening; returns disabled when DB startup is blocked. */
+    fun bootPreferencesSnapshot(): CaptureSettingsSnapshot = settingsSnapshot()
+
     fun setBootAutoRestoreEnabled(enabled: Boolean) {}
 
     val isDatabaseAvailable: Boolean
         get() = true
+
+    /** True ONLY when [PreUpgradeDbGuard] permanently refused DB startup (`DowngradeBlocked` / `BackupFailed`). */
+    val isDatabaseStartupBlocked: Boolean
+        get() = false
 
     suspend fun awaitDatabaseReady(): Boolean = isDatabaseAvailable
 
