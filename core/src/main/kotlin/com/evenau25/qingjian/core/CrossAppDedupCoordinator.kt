@@ -346,7 +346,7 @@ object CrossAppDedupCoordinator {
         val trimmed = origin.trim()
         val pkg = trimmed.substringAfter(':', missingDelimiterValue = trimmed).trim()
         val carrier = BankNotificationApp.byPackage(pkg)
-        if (carrier != null && !carrier.isSmsCarrier && !carrier.isWalletNotify) {
+        if (carrier != null && !carrier.isSmsCarrier && !carrier.isWalletNotify && !carrier.isEcommerceNotify) {
             return carrier.id
         }
         val channel = classifySourceChannel(origin, isBankNotificationHint = null)
@@ -376,6 +376,6 @@ object CrossAppDedupCoordinator {
         return normalize(raw).trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() }
     }
 
-    internal fun normalizeMerchantKey(value: String): String =
+    fun normalizeMerchantKey(value: String): String =
         normalize(value).lowercase(Locale.ROOT).replace(merchantSeparators, "").trim()
 }

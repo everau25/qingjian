@@ -12,6 +12,7 @@ import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
 import com.evenau25.qingjian.core.CapturePrivacy
 import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.bank.BankNotificationApp
 import com.evenau25.qingjian.core.bank.BankNotificationParseResult
 import com.evenau25.qingjian.core.bank.BankNotificationParser
 import com.evenau25.qingjian.core.bank.ParsedBankNotification
@@ -100,7 +101,8 @@ internal class RootBankNotificationWatcher(
         if (!isPackageAllowed(event.packageName)) return
 
         val isWechat = event.packageName == PaymentApps.WECHAT
-        if (!isWechat) {
+        val isEcommerce = BankNotificationApp.byPackage(event.packageName)?.isEcommerceNotify == true
+        if (!isWechat && !isEcommerce) {
             manualDebugRecorderProvider()?.record(
                 kind = "bank_notify_event",
                 pkg = event.packageName,
@@ -223,12 +225,14 @@ internal class RootBankNotificationWatcher(
 
     private suspend fun inspectPackageNotificationsLocked(packageName: String) {
         val isWechat = packageName == PaymentApps.WECHAT
+        val isEcommerce = BankNotificationApp.byPackage(packageName)?.isEcommerceNotify == true
         val startMs = nowWallMs()
         lastInspectWallByPkg[packageName] = startMs
 
         val cmd = RootEventCommandBuilder.buildScopedNotificationDumpCommand(
             targetPackage = packageName,
             wechatPaymentKeywordFilter = isWechat,
+            ecommerceRefundKeywordFilter = isEcommerce,
         )
         val dumpRes = shell.run(command = cmd, timeoutMs = DUMP_TIMEOUT_MS)
         currentCoroutineContext().ensureActive()
@@ -278,7 +282,7 @@ internal class RootBankNotificationWatcher(
                 )
                 val parsed = result.parsed
                 if (parsed == null) {
-                    if (!isWechat) {
+                    if (!isWechat && !isEcommerce) {
                         recordDebugNotificationParse(
                             recorder = manualDebugRecorderProvider(),
                             packageName = record.packageName,
@@ -339,11 +343,19 @@ internal class RootBankNotificationWatcher(
         shouldStayActive() && packageName in settingsProvider().enabledBankNotifyPackages()
 
     private fun computeDelayMs(packageName: String, isWechat: Boolean): Long {
-        if (!isWechat) return debounceMs.coerceAtLeast(0L)
-        val last = lastInspectWallByPkg[packageName] ?: return wechatDebounceMs.coerceAtLeast(0L)
-        val elapsed = (nowWallMs() - last).coerceAtLeast(0L)
-        val remainingCooldown = (wechatCooldownMs - elapsed).coerceAtLeast(0L)
-        return maxOf(wechatDebounceMs, remainingCooldown).coerceAtLeast(0L)
+        if (isWechat) {
+            val last = lastInspectWallByPkg[packageName] ?: return wechatDebounceMs.coerceAtLeast(0L)
+            val elapsed = (nowWallMs() - last).coerceAtLeast(0L)
+            val remainingCooldown = (wechatCooldownMs - elapsed).coerceAtLeast(0L)
+            return maxOf(wechatDebounceMs, remainingCooldown).coerceAtLeast(0L)
+        }
+        if (BankNotificationApp.byPackage(packageName)?.isEcommerceNotify == true) {
+            val last = lastInspectWallByPkg[packageName] ?: return ECOMMERCE_DEBOUNCE_MS
+            val elapsed = (nowWallMs() - last).coerceAtLeast(0L)
+            val remainingCooldown = (ECOMMERCE_COOLDOWN_MS - elapsed).coerceAtLeast(0L)
+            return maxOf(ECOMMERCE_DEBOUNCE_MS, remainingCooldown)
+        }
+        return debounceMs.coerceAtLeast(0L)
     }
 
     private fun isSeen(key: String): Boolean = synchronized(seenLock) {
@@ -360,6 +372,8 @@ internal class RootBankNotificationWatcher(
         private const val DEBOUNCE_MS = 280L
         private const val WECHAT_DEBOUNCE_MS = 1_500L
         private const val WECHAT_COOLDOWN_MS = 3_000L
+        private const val ECOMMERCE_DEBOUNCE_MS = 1_000L
+        private const val ECOMMERCE_COOLDOWN_MS = 2_000L
         private const val DUMP_TIMEOUT_MS = 3_500L
         private const val FRESH_NOTIFICATION_WINDOW_MS = 5 * 60_000L
         private const val MAX_SEEN_KEYS = 256

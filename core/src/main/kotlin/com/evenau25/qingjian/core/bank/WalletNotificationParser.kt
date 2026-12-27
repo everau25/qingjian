@@ -47,8 +47,18 @@ internal object WalletNotificationParser {
     private val walletRefundArrivalCue = Regex(
         "退款到账|退款入账|退款成功|退款通知|已退款|退回零钱|原路退回|退回账户|退回银行卡|退回花呗|退回余额",
     )
+    private val alipayRefundCue = Regex(
+        "退款提醒|退款通知|退款到账|退款入账|退款成功|已退款|原路退回|退回零钱|退回账户|退回银行卡|退回花呗|退回余额|退回余额宝|" +
+            "(?:收到|有)一笔[^\\n]{0,20}退款",
+    )
 
     private const val AMT = BankNotificationParser.AMOUNT_NUMBER_BODY
+
+    private val alipayRefundPatterns = listOf(
+        Regex("你?(?:收到|有)一笔(?:人民币|RMB|CNY)?\\s*[¥￥]?\\s*$AMT\\s*元(?:的)?(?:退款|退货|退回)"),
+        Regex("(?:已退款|退款成功|退款到账|退款入账|退款金额|原路退回|已退回|退回)(?:金额|为|：|:|\\s|人民币|RMB|CNY|¥|￥|[+＋-－]){0,7}$AMT\\s*元?"),
+        Regex("(?:人民币|RMB|CNY|¥|￥)?\\s*$AMT\\s*元(?:的)?(?:退款|退货|退回)"),
+    )
 
     private val alipayExpensePatterns = listOf(
         Regex("你有一笔(?:人民币|RMB|CNY)?\\s*(?:[-－]\\s*)?[¥￥]?\\s*(?:[-－]\\s*)?$AMT\\s*元?的?(?:支出|消费|付款|扣款)"),
@@ -92,13 +102,12 @@ internal object WalletNotificationParser {
         if (walletNoise != null) {
             return BankNotificationParseResult(null, "wallet_noise:$walletNoise")
         }
-        // Standalone wallet refund-arrival notices lack original order linkage and must NOT inflate INCOME.
-        if (walletRefundArrivalCue.containsMatchIn(combined)) {
-            return BankNotificationParseResult(null, "wallet_refund_arrival_ignored")
-        }
-
         val isWechat = packageName == PaymentApps.WECHAT
         if (isWechat) {
+            // Standalone WeChat refund-arrival notices lack original order linkage and must NOT inflate INCOME.
+            if (walletRefundArrivalCue.containsMatchIn(combined)) {
+                return BankNotificationParseResult(null, "wallet_refund_arrival_ignored")
+            }
             val isOfficialTitle = wechatOfficialPaymentTitle.matches(normTitle)
             val isFoldedOfficialBody = (normTitle.isBlank() || normTitle == "微信") &&
                 wechatFoldedOfficialBodyPrefix.containsMatchIn(normBody)
@@ -106,6 +115,9 @@ internal object WalletNotificationParser {
                 return BankNotificationParseResult(null, "wechat_not_payment_sender")
             }
         } else {
+            if (alipayRefundCue.containsMatchIn(combined)) {
+                return parseAlipayRefund(carrier, packageName, normTitle, normBody, combined, postedAtMs, zoneId)
+            }
             if (!alipayPaymentCue.containsMatchIn(combined)) {
                 return BankNotificationParseResult(null, "alipay_no_tx_cue")
             }
@@ -127,7 +139,7 @@ internal object WalletNotificationParser {
             expenseAmounts.size == 1 && incomeAmounts.isEmpty() -> Direction.EXPENSE to expenseAmounts.single()
             incomeAmounts.size == 1 && expenseAmounts.isEmpty() -> Direction.INCOME to incomeAmounts.single()
             expenseAmounts.size == 1 && incomeAmounts.size == 1 -> {
-                if (combined.contains("退款") || combined.contains("退回") || combined.contains("收款") || combined.contains("向你付款")) {
+                if (combined.contains("收款") || combined.contains("向你付款")) {
                     Direction.INCOME to incomeAmounts.single()
                 } else {
                     return BankNotificationParseResult(null, "ambiguous_direction")
@@ -182,6 +194,65 @@ internal object WalletNotificationParser {
             discountCents = discountCents,
         )
         return BankNotificationParseResult(parsed, "matched_${direction.name.lowercase()}")
+    }
+
+    private fun parseAlipayRefund(
+        carrier: BankNotificationApp,
+        packageName: String,
+        normTitle: String,
+        normBody: String,
+        combined: String,
+        postedAtMs: Long,
+        zoneId: ZoneId,
+    ): BankNotificationParseResult {
+        val stripped = NotificationDiscountExtractor.stripDiscountClauses(
+            BankNotificationParser.stripBalanceClauses(combined),
+        )
+        val refundAmounts = BankNotificationParser.extractAmounts(stripped, alipayRefundPatterns)
+        val amountCents = when (refundAmounts.size) {
+            0 -> return BankNotificationParseResult(null, "no_refund_amount")
+            1 -> refundAmounts.single()
+            else -> return BankNotificationParseResult(null, "ambiguous_amounts")
+        }
+        if (amountCents !in 1L..Money.MAX_CENTS) {
+            return BankNotificationParseResult(null, "amount_out_of_range")
+        }
+        val cardHint = BankCardHintExtractor.extract(combined, originPackage = null)
+        val parsedTime = BankNotificationParser.parseNotificationTimestamp(combined, postedAtMs, zoneId)
+        val occurredAtMs = parsedTime ?: postedAtMs
+        val merchant = extractWalletMerchant(combined, isWechat = false, direction = Direction.EXPENSE)
+            .takeUnless { it == "支付宝支出" || it.contains("退款提醒") || it.contains("退款通知") }
+            ?: "支付宝退款"
+        val identity = BankNotificationParser.buildEventIdentity(
+            packageName = packageName,
+            bankId = carrier.id,
+            cardTail = cardHint?.cardTail,
+            direction = Direction.EXPENSE,
+            amountCents = amountCents,
+            occurredAtMs = occurredAtMs,
+            timeExplicit = parsedTime != null,
+            normBody = normBody,
+            isRefund = true,
+        )
+        val parsed = ParsedBankNotification(
+            packageName = packageName,
+            bankId = carrier.id,
+            bankName = carrier.bankName,
+            channelKey = carrier.channelKey,
+            cardTail = cardHint?.cardTail,
+            cardKind = cardHint?.cardKind ?: BankCardKind.UNKNOWN,
+            direction = Direction.EXPENSE,
+            amountCents = amountCents,
+            merchant = merchant,
+            occurredAtMs = occurredAtMs,
+            timeExplicit = parsedTime != null,
+            eventIdentity = identity,
+            rawTitle = normTitle,
+            rawBody = normBody,
+            discountCents = 0L,
+            isRefund = true,
+        )
+        return BankNotificationParseResult(parsed, "matched_refund")
     }
 
     private fun extractWalletMerchant(text: String, isWechat: Boolean, direction: Direction): String {

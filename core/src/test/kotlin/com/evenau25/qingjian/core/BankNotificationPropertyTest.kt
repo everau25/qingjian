@@ -55,7 +55,7 @@ class BankNotificationPropertyTest {
         parsedReal.channelKey shouldBe "abc"
         parsedReal.timeExplicit.shouldBeTrue()
 
-        val bankArb = Arb.element(BankNotificationApp.orderedEntries.filter { !it.isSmsCarrier && !it.isWalletNotify })
+        val bankArb = Arb.element(BankNotificationApp.orderedEntries.filter { !it.isSmsCarrier && !it.isWalletNotify && !it.isEcommerceNotify })
         val verbArb = Arb.of("消费", "快捷支付", "支出", "扣款", "刷卡消费", "扫码支付")
         val tailArb = Arb.int(1000..9999)
 
@@ -95,7 +95,7 @@ class BankNotificationPropertyTest {
         bugId = "BUG-BANK-02",
         testName = "bank_notification_income_and_noise_rejection",
     ) { config ->
-        val bankArb = Arb.element(BankNotificationApp.orderedEntries.filter { !it.isSmsCarrier && !it.isWalletNotify })
+        val bankArb = Arb.element(BankNotificationApp.orderedEntries.filter { !it.isSmsCarrier && !it.isWalletNotify && !it.isEcommerceNotify })
         val incomeVerbArb = Arb.of("入账", "到账", "转入", "代发工资", "收入", "报销入账")
         val noiseArb = Arb.of(
             "【中国农业银行】您的验证码为847291，切勿告知他人，支付16.99元验证。",
@@ -406,7 +406,7 @@ class BankNotificationPropertyTest {
             bugId = "P0-3",
             testName = "bank_notification_refund_separated_from_income",
         ) { config ->
-            val bankArb = Arb.element(BankNotificationApp.orderedEntries.filter { !it.isSmsCarrier && !it.isWalletNotify })
+            val bankArb = Arb.element(BankNotificationApp.orderedEntries.filter { !it.isSmsCarrier && !it.isWalletNotify && !it.isEcommerceNotify })
             val refundPhraseArb = Arb.of(
                 "消费退款",
                 "退款到账",

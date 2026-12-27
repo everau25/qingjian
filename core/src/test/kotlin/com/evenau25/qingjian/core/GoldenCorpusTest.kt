@@ -111,6 +111,8 @@ class GoldenCorpusTest {
         val category: String? = null,
         val timeExplicit: Boolean? = null,
         val occurredAtIso: String? = null,
+        val isRefund: Boolean? = null,
+        val reliable: Boolean? = null,
     )
 
     @Serializable
@@ -293,7 +295,9 @@ class GoldenCorpusTest {
                     }
                     val bill = parsed.toParsedBill()
                     exp.category?.let { bill.category shouldBe it }
-                    bill.reliable.shouldBeTrue()
+                    exp.isRefund?.let { parsed.isRefund shouldBe it }
+                    val expectedReliable = exp.reliable ?: !parsed.isRefund
+                    bill.reliable shouldBe expectedReliable
                 }
             }
         }

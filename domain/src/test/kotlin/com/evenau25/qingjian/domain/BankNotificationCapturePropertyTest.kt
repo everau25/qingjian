@@ -517,4 +517,254 @@ class BankNotificationCapturePropertyTest {
                 }
             }
         }
+
+    @Test
+    fun `U-3 Alipay JD PDD refund notifications link 30-day expenses and silently deduplicate dual-path bank refunds`() =
+        runBugProperty(
+            bugId = "U-3",
+            testName = "multichannel_refund_linkage_and_dual_path_silent_dedup",
+            iterations = 24,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.int(1000..9999),
+                SyntheticArbs.realisticBillCents(),
+                Arb.long(3_000L..600_000L),
+                Arb.boolean(),
+            ) { tailNum, cents, dualDelayMs, bankArrivesFirst ->
+                val tail = tailNum.toString()
+                val amt = Money.format(cents)
+                val baseMs = Instant.parse("2026-12-20T04:00:00Z").toEpochMilli()
+
+                // 1. JD expense paid by ABC credit card -> JD refund & ABC bank refund in either order (3s..10min)
+                //    MUST record exactly 1 REFUND and silently suppress the second path without error!
+                run {
+                    val clock = TestClockPort(baseMs, zone)
+                    val db = FakeDomainDatabase()
+                    val fixture = db.useCases(clock)
+                    val basics = db.seedBasicLedgerAndCategories()
+                    val abcCc = db.seedAccount("a_abc_cc", "农业银行信用卡 $tail", AccountType.LIABILITY, 0L)
+
+                    val jdOrigCapture = Capture(
+                        source = Source.OCR,
+                        origin = "payment_auto:${PaymentApps.JD}",
+                        text = "支付成功\n京东支付¥$amt\n农业银行信用卡($tail)",
+                        receivedAt = baseMs,
+                    )
+                    val jdOrigBill = ParsedBill(cents, Direction.EXPENSE, "示例药品名称", "日用购物", baseMs, null, true, "ok", false)
+                    val jdOrigPrep = fixture.capture.prepareCandidate(jdOrigCapture, jdOrigBill, "jd-orig:$baseMs:$cents", false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val jdOrigSaved = fixture.capture.commitCandidate(jdOrigPrep.candidate, null)
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    db.accountRepo.getById(abcCc.id)!!.balanceCents shouldBe cents
+
+                    val refundStartMs = baseMs + 2 * 3_600_000L
+                    clock.advanceMillis(2 * 3_600_000L)
+                    val jdRefund = BankNotificationParser.parse(
+                        packageName = PaymentApps.JD,
+                        title = "退款成功提醒",
+                        body = "您的订单【退款-示例药品名称...】已退款${amt}元至农业银行信用卡*${tail}",
+                        postedAtMs = refundStartMs,
+                        zoneId = zone,
+                    ).parsed!!
+                    val bankRefund = BankNotificationParser.parse(
+                        packageName = "com.android.bankabc",
+                        title = "中国农业银行",
+                        body = "您尾号为${tail}的农行信用卡消费退款${amt}元",
+                        postedAtMs = refundStartMs + dualDelayMs,
+                        zoneId = zone,
+                    ).parsed!!
+
+                    val (first, firstMs, second, secondMs) = if (bankArrivesFirst) {
+                        listOf(bankRefund, refundStartMs, jdRefund, refundStartMs + dualDelayMs)
+                    } else {
+                        listOf(jdRefund, refundStartMs, bankRefund, refundStartMs + dualDelayMs)
+                    }
+                    val firstParsed = first as com.evenau25.qingjian.core.bank.ParsedBankNotification
+                    val secondParsed = second as com.evenau25.qingjian.core.bank.ParsedBankNotification
+
+                    val firstPrep = fixture.capture.prepareCandidate(
+                        firstParsed.toCapture(firstMs as Long), firstParsed.toParsedBill(), firstParsed.eventIdentity, false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    firstPrep.candidate.type shouldBe com.evenau25.qingjian.core.bookkeeping.TransactionKind.REFUND
+                    firstPrep.candidate.refundOfId shouldBe jdOrigSaved.summary.transactionId
+                    firstPrep.candidate.reviewState shouldBe com.evenau25.qingjian.domain.model.TransactionReviewState.REVIEW
+                    fixture.capture.commitCandidate(
+                        firstPrep.candidate,
+                        com.evenau25.qingjian.domain.port.CaptureUserOverrides(confirmPosted = true),
+                    ).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+                    clock.advanceMillis(dualDelayMs)
+                    val secondPrep = fixture.capture.prepareCandidate(
+                        secondParsed.toCapture(secondMs as Long), secondParsed.toParsedBill(), secondParsed.eventIdentity, false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                    secondPrep.silentMerge.shouldBeTrue()
+
+                    // Exactly 1 root expense + 1 linked refund; card balance back to 0; income == 0!
+                    db.txRepo.getAll().size shouldBe 2
+                    db.accountRepo.getById(abcCc.id)!!.balanceCents shouldBe 0L
+                    val stats = fixture.stats.loadForPeriod(
+                        basics.ledgerId,
+                        com.evenau25.qingjian.domain.model.StatsPeriodType.MONTH,
+                        Instant.ofEpochMilli(secondMs).atZone(zone).toLocalDate(),
+                    )
+                    stats.totalIncomeCents shouldBe 0L
+                    stats.netExpenseCents shouldBe 0L
+                }
+
+                // 2. Two identical-amount JD orders on the same card: refund #1 + bank dual-path 2min later
+                //    MUST silently suppress without touching order #2; second JD refund then links order #2!
+                run {
+                    val clock = TestClockPort(baseMs, zone)
+                    val db = FakeDomainDatabase()
+                    val fixture = db.useCases(clock)
+                    db.seedBasicLedgerAndCategories()
+                    db.seedAccount("a_abc_cc", "农业银行信用卡 $tail", AccountType.LIABILITY, 0L)
+
+                    val orig1 = fixture.capture.prepareCandidate(
+                        Capture(Source.OCR, "payment_auto:${PaymentApps.JD}", "支付成功\n京东支付¥$amt\n农业银行信用卡($tail)", baseMs),
+                        ParsedBill(cents, Direction.EXPENSE, "京东商品一", "日用购物", baseMs, null, true, "ok", false),
+                        "jd-pair-1:$baseMs",
+                        false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val saved1 = fixture.capture.commitCandidate(orig1.candidate, null).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+                    val secondOrderMs = baseMs + 300_000L
+                    clock.advanceMillis(300_000L)
+                    val orig2 = fixture.capture.prepareCandidate(
+                        Capture(Source.OCR, "payment_auto:${PaymentApps.JD}", "支付成功\n京东支付¥$amt\n农业银行信用卡($tail)", secondOrderMs),
+                        ParsedBill(cents, Direction.EXPENSE, "京东商品二", "日用购物", secondOrderMs, null, true, "ok", false),
+                        "jd-pair-2:$secondOrderMs",
+                        false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val saved2 = fixture.capture.commitCandidate(orig2.candidate, null).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+                    val r1Ms = secondOrderMs + 3_600_000L
+                    clock.advanceMillis(3_600_000L)
+                    val jdR1 = BankNotificationParser.parse(
+                        PaymentApps.JD, "退款成功提醒", "您的订单【退款-京东商品二...】已退款${amt}元至农业银行信用卡*${tail}", r1Ms, zone,
+                    ).parsed!!
+                    val r1Prep = fixture.capture.prepareCandidate(jdR1.toCapture(r1Ms), jdR1.toParsedBill(), jdR1.eventIdentity, false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    r1Prep.candidate.refundOfId shouldBe saved2.summary.transactionId
+                    fixture.capture.commitCandidate(r1Prep.candidate, com.evenau25.qingjian.domain.port.CaptureUserOverrides(confirmPosted = true))
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+                    // Bank dual-path arrives 2 minutes later -> MUST silently suppress, NOT link to saved1!
+                    val bankR1Ms = r1Ms + 120_000L
+                    clock.advanceMillis(120_000L)
+                    val bankR1 = BankNotificationParser.parse(
+                        "com.android.bankabc", "中国农业银行", "您尾号为${tail}的农行信用卡消费退款${amt}元", bankR1Ms, zone,
+                    ).parsed!!
+                    val bankR1Prep = fixture.capture.prepareCandidate(bankR1.toCapture(bankR1Ms), bankR1.toParsedBill(), bankR1.eventIdentity, false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                    bankR1Prep.silentMerge.shouldBeTrue()
+                    db.txRepo.getLinkedRefunds(saved1.summary.transactionId).size shouldBe 0
+
+                    // Genuine second JD refund 4 minutes later -> MUST link to saved1!
+                    val r2Ms = r1Ms + 240_000L
+                    clock.advanceMillis(120_000L)
+                    val jdR2 = BankNotificationParser.parse(
+                        PaymentApps.JD, "退款成功提醒", "您的订单【退款-京东商品一...】已退款${amt}元至农业银行信用卡*${tail}", r2Ms, zone,
+                    ).parsed!!
+                    val r2Prep = fixture.capture.prepareCandidate(jdR2.toCapture(r2Ms), jdR2.toParsedBill(), jdR2.eventIdentity, false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    r2Prep.candidate.refundOfId shouldBe saved1.summary.transactionId
+                }
+
+                // 3. Taobao purchase -> Alipay "退款提醒" links + T+1 delayed bank refund (>10min) silently deduplicates;
+                //    plus 5s overlay countdown race (both pass Phase 1, second deduplicates silently in Phase 2).
+                run {
+                    val clock = TestClockPort(baseMs, zone)
+                    val db = FakeDomainDatabase()
+                    val fixture = db.useCases(clock)
+                    db.seedBasicLedgerAndCategories()
+                    val abcCc = db.seedAccount("a_abc_cc", "农业银行信用卡 $tail", AccountType.LIABILITY, 0L)
+
+                    val tbOrig = fixture.capture.prepareCandidate(
+                        Capture(Source.OCR, "payment_auto:${PaymentApps.TAOBAO}", "已下单\n示例商品名\n农业银行信用卡($tail)\n¥$amt", baseMs),
+                        ParsedBill(cents, Direction.EXPENSE, "示例商品名", "购物消费", baseMs, null, true, "ok", false),
+                        "tb-orig:$baseMs",
+                        false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val tbSaved = fixture.capture.commitCandidate(tbOrig.candidate, null).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    tbSaved.summary.accountName shouldBe abcCc.name
+
+                    val refundMs = baseMs + 3_600_000L
+                    clock.advanceMillis(3_600_000L)
+                    val alipayRef = BankNotificationParser.parse(
+                        PaymentApps.ALIPAY, "退款提醒", "你收到一笔${amt}元退款，点此查看账单详情！", refundMs, zone,
+                    ).parsed!!
+                    val raceBankRef = BankNotificationParser.parse(
+                        "com.android.bankabc", "中国农业银行", "您尾号为${tail}的农行信用卡消费退款${amt}元", refundMs + 3_000L, zone,
+                    ).parsed!!
+
+                    // Phase-1 race: both prepare before either commits.
+                    val prepAli = fixture.capture.prepareCandidate(alipayRef.toCapture(refundMs), alipayRef.toParsedBill(), alipayRef.eventIdentity, false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val prepBankRace = fixture.capture.prepareCandidate(raceBankRef.toCapture(refundMs + 3_000L), raceBankRef.toParsedBill(), raceBankRef.eventIdentity, false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    prepAli.candidate.refundOfId shouldBe tbSaved.summary.transactionId
+                    prepBankRace.candidate.refundOfId shouldBe tbSaved.summary.transactionId
+
+                    fixture.capture.commitCandidate(prepAli.candidate, com.evenau25.qingjian.domain.port.CaptureUserOverrides(confirmPosted = true))
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    val bankRaceCommit = fixture.capture.commitCandidate(prepBankRace.candidate, null)
+                        .shouldBeInstanceOf<CaptureIngestResult.DuplicateSkipped>()
+                    bankRaceCommit.silentMerge.shouldBeTrue()
+
+                    // Next-day T+1 delayed bank refund (> 10 min) on already-full order -> silent dedup, NOT error!
+                    val nextDayMs = refundMs + 24 * 3_600_000L
+                    clock.advanceMillis(24 * 3_600_000L)
+                    val tPlusOneBank = BankNotificationParser.parse(
+                        "com.android.bankabc", "中国农业银行", "您尾号为${tail}的农行信用卡于12月21日13:00消费退款${amt}元", nextDayMs, zone,
+                    ).parsed!!
+                    val tPlusOnePrep = fixture.capture.prepareCandidate(tPlusOneBank.toCapture(nextDayMs), tPlusOneBank.toParsedBill(), tPlusOneBank.eventIdentity, false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                    tPlusOnePrep.silentMerge.shouldBeTrue()
+                }
+
+                // 4. PDD WeChat-pay purchase -> PDD "退款成功通知" links cleanly; orphan PDD/Alipay refund safely skips.
+                run {
+                    val clock = TestClockPort(baseMs, zone)
+                    val db = FakeDomainDatabase()
+                    val fixture = db.useCases(clock)
+                    db.seedBasicLedgerAndCategories()
+                    val wechatAcc = db.seedAccount("a_wx", "微信零钱", AccountType.ASSET, 100_000L)
+
+                    val pddOrig = fixture.capture.prepareCandidate(
+                        Capture(Source.OCR, "payment_auto:${PaymentApps.PINDUODUO}", "微信支付\n已扣费¥$amt\n本单已省1.00元", baseMs),
+                        ParsedBill(cents, Direction.EXPENSE, "拼多多", "购物消费", baseMs, null, true, "ok", false),
+                        "pdd-orig:$baseMs",
+                        false,
+                    ).shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val pddSaved = fixture.capture.commitCandidate(
+                        pddOrig.candidate,
+                        com.evenau25.qingjian.domain.port.CaptureUserOverrides(accountId = wechatAcc.id, confirmPosted = true),
+                    ).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+                    val pddRefMs = baseMs + 1_800_000L
+                    clock.advanceMillis(1_800_000L)
+                    val pddRef = BankNotificationParser.parse(
+                        PaymentApps.PINDUODUO,
+                        "退款成功通知",
+                        "尊敬的用户，您的${amt}元退款已退款成功。钱款已退回至您的微...",
+                        pddRefMs,
+                        zone,
+                    ).parsed!!
+                    val pddRefPrep = fixture.capture.prepareCandidate(pddRef.toCapture(pddRefMs), pddRef.toParsedBill(), pddRef.eventIdentity, false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    pddRefPrep.candidate.refundOfId shouldBe pddSaved.summary.transactionId
+                    pddRefPrep.candidate.accountId shouldBe wechatAcc.id
+
+                    // Orphan refund with an unmatched amount -> safely Skipped, ZERO INCOME created!
+                    val orphanAmt = Money.format(cents + 777L)
+                    val orphanAli = BankNotificationParser.parse(
+                        PaymentApps.ALIPAY, "退款提醒", "你收到一笔${orphanAmt}元退款，点此查看账单详情！", pddRefMs, zone,
+                    ).parsed!!
+                    fixture.capture.prepareCandidate(orphanAli.toCapture(pddRefMs), orphanAli.toParsedBill(), orphanAli.eventIdentity, false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Skipped>()
+                }
+            }
+        }
 }

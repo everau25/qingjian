@@ -22,6 +22,7 @@ enum class BankNotificationApp(
     val displayOrder: Int,
     val isSmsCarrier: Boolean = false,
     val isWalletNotify: Boolean = false,
+    val isEcommerceNotify: Boolean = false,
     val defaultEnabled: Boolean = true,
 ) {
     ALIPAY_NOTIFY(
@@ -249,6 +250,28 @@ enum class BankNotificationApp(
         displayOrder = 24,
         isSmsCarrier = true,
     ),
+    JD_NOTIFY(
+        id = "notify_jd",
+        label = "京东退款",
+        bankName = "京东",
+        channelKey = "jd",
+        packageNames = setOf(PaymentApps.JD),
+        aliases = listOf("京东", "京东商城"),
+        displayOrder = 25,
+        isEcommerceNotify = true,
+        defaultEnabled = true,
+    ),
+    PDD_NOTIFY(
+        id = "notify_pdd",
+        label = "拼多多退款",
+        bankName = "拼多多",
+        channelKey = "pinduoduo",
+        packageNames = setOf(PaymentApps.PINDUODUO),
+        aliases = listOf("拼多多"),
+        displayOrder = 26,
+        isEcommerceNotify = true,
+        defaultEnabled = true,
+    ),
     WECHAT_NOTIFY(
         id = "notify_wechat",
         label = "微信支付通知",
@@ -256,14 +279,14 @@ enum class BankNotificationApp(
         channelKey = "wechat",
         packageNames = setOf(PaymentApps.WECHAT),
         aliases = listOf("微信支付", "微信收款"),
-        displayOrder = 25,
+        displayOrder = 27,
         isWalletNotify = true,
         defaultEnabled = false,
     ),
     ;
 
     companion object {
-        const val CATALOG_VERSION: Int = 2
+        const val CATALOG_VERSION: Int = 3
 
         val orderedEntries: List<BankNotificationApp> = entries.sortedBy { it.displayOrder }
         val standardEntries: List<BankNotificationApp> = orderedEntries.filterNot { it == WECHAT_NOTIFY }
@@ -282,6 +305,12 @@ enum class BankNotificationApp(
             JSB.id,
             CZB.id,
             WEBANK.id,
+        )
+
+        /** Newly added default-ON refund-only e-commerce sources in v3 (keeps WeChat opt-in OFF). */
+        val v3AddedDefaultIds: Set<String> = setOf(
+            JD_NOTIFY.id,
+            PDD_NOTIFY.id,
         )
 
         val allChannelKeys: Set<String> = orderedEntries
@@ -315,7 +344,7 @@ enum class BankNotificationApp(
         fun matchBankInText(text: String): BankNotificationApp? {
             if (text.isBlank()) return null
             for (app in orderedEntries) {
-                if (app.isSmsCarrier || app.isWalletNotify) continue
+                if (app.isSmsCarrier || app.isWalletNotify || app.isEcommerceNotify) continue
                 if (app.aliases.any(text::contains)) return app
             }
             return null

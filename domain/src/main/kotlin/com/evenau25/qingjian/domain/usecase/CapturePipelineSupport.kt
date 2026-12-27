@@ -83,8 +83,6 @@ internal object CapturePipelineSupport {
         identities: List<TransactionIdentity>,
         identityRepo: IdentityRepositoryPort,
         txRepo: TransactionRepositoryPort,
-        channelDefaultRepo: ChannelDefaultRepositoryPort? = null,
-        accountRepo: AccountRepositoryPort? = null,
     ): Transaction? {
         findExistingByScopedIdentity(identities, identityRepo, txRepo)
             ?.takeIf { it.type == TransactionKind.EXPENSE && it.refundOfId == null }
@@ -98,17 +96,6 @@ internal object CapturePipelineSupport {
             sinceMs = (bill.occurredAt - REFUND_LOOKBACK_MS).coerceAtLeast(0L),
             limit = 300,
         )
-        if (capture.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX)) {
-            return BankRefundOriginalMatcher.findOriginalExpense(
-                capture = capture,
-                bill = bill,
-                refund = refund,
-                recent = recent,
-                txRepo = txRepo,
-                channelDefaultRepo = channelDefaultRepo,
-                accountRepo = accountRepo,
-            )
-        }
         return recent.firstOrNull { tx ->
             tx.type == TransactionKind.EXPENSE &&
                 tx.refundOfId == null &&
@@ -364,79 +351,21 @@ internal object CapturePipelineSupport {
         categoryRepo: CategoryRepositoryPort,
         accountRepo: AccountRepositoryPort,
         channelDefaultRepo: ChannelDefaultRepositoryPort? = null,
-    ): CapturePrepOutcome {
-        if (refund.originalAmountCents !in 1L..Money.MAX_CENTS ||
-            refund.refundedCents !in 1L..refund.originalAmountCents
-        ) {
-            return CapturePrepOutcome.Skipped("退款金额数据无效")
-        }
-        val orig = findOriginalExpenseForRefund(
-            capture = capture,
-            bill = bill,
-            refund = refund,
-            identities = identities,
-            identityRepo = identityRepo,
-            txRepo = txRepo,
-            channelDefaultRepo = channelDefaultRepo,
-            accountRepo = accountRepo,
-        ) ?: return CapturePrepOutcome.Skipped("未找到对应的原支出账单")
-        val existingRefunds = txRepo.getLinkedRefunds(orig.id)
-        val existingSum = existingRefunds.sumOf { it.amountCents }
-
-        val delta = when (refund.mode) {
-            "single" -> {
-                if (refund.refundId != null && existingRefunds.any { it.externalRefundId == refund.refundId }) {
-                    return CapturePrepOutcome.DuplicateSkipped(
-                        buildSummary(orig, categoryRepo, accountRepo),
-                    )
-                }
-                refund.refundedCents
-            }
-            else -> {
-                val computed = refund.refundedCents - existingSum
-                if (computed <= 0L) {
-                    return CapturePrepOutcome.DuplicateSkipped(
-                        buildSummary(orig, categoryRepo, accountRepo),
-                    )
-                }
-                computed
-            }
-        }
-        if (existingSum + delta > orig.amountCents) {
-            return CapturePrepOutcome.Skipped("累计退款超过原支出金额")
-        }
-
-        val catName = orig.categoryId?.let { categoryRepo.getById(it)?.name } ?: "其他"
-        val accName = orig.accountId?.let { accountRepo.getById(it)?.name }.orEmpty()
-        return CapturePrepOutcome.Ready(
-            PendingCaptureCandidate(
-                eventKey = eventKey,
-                capture = capture,
-                bill = bill,
-                ledgerId = orig.ledgerId,
-                type = TransactionKind.REFUND,
-                amountCents = delta,
-                categoryId = orig.categoryId,
-                categoryName = catName,
-                accountId = orig.accountId,
-                accountName = accName,
-                merchant = if (bill.merchant.isBlank() ||
-                    (capture.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX) && bill.merchant.endsWith("退款"))
-                ) orig.merchant else bill.merchant,
-                note = "自动关联退款",
-                occurredAtMs = bill.occurredAt,
-                timeExplicit = bill.timeExplicit,
-                reviewState = if (requireReview || !bill.reliable || orig.reviewState == TransactionReviewState.REVIEW) {
-                    TransactionReviewState.REVIEW
-                } else {
-                    TransactionReviewState.POSTED
-                },
-                refundOfId = orig.id,
-                externalRefundId = refund.refundId,
-                identities = identities,
-            ),
-        )
-    }
+        captureEventRepo: CaptureEventRepositoryPort? = null,
+    ): CapturePrepOutcome = BankRefundOriginalMatcher.prepareRefundCandidate(
+        capture = capture,
+        bill = bill,
+        refund = refund,
+        identities = identities,
+        eventKey = eventKey,
+        requireReview = requireReview,
+        identityRepo = identityRepo,
+        txRepo = txRepo,
+        categoryRepo = categoryRepo,
+        accountRepo = accountRepo,
+        channelDefaultRepo = channelDefaultRepo,
+        captureEventRepo = captureEventRepo,
+    )
 
     suspend fun resolveRefundCommitInTx(
         candidate: PendingCaptureCandidate,
@@ -445,42 +374,12 @@ internal object CapturePipelineSupport {
         categoryRepo: CategoryRepositoryPort,
         accountRepo: AccountRepositoryPort,
         captureEventRepo: CaptureEventRepositoryPort,
-    ): RefundCommitDecision {
-        val orig = txRepo.getById(candidate.refundOfId!!)
-            ?: return RefundCommitDecision.EarlyReturn(CaptureIngestResult.Skipped("原支出账单已不存在"))
-        val refundParentIsReview = orig.reviewState == TransactionReviewState.REVIEW
-        val refundOriginalCategoryId = orig.categoryId
-        val existingRefunds = txRepo.getLinkedRefunds(orig.id)
-        if (candidate.externalRefundId != null &&
-            existingRefunds.any { it.externalRefundId == candidate.externalRefundId }
-        ) {
-            candidate.eventKey?.let { captureEventRepo.remember(it, candidate.capture.receivedAt) }
-            return RefundCommitDecision.EarlyReturn(
-                CaptureIngestResult.DuplicateSkipped(buildSummary(orig, categoryRepo, accountRepo)),
-            )
-        }
-        val latestExistingSum = existingRefunds.sumOf { it.amountCents }
-        val refundInfo = candidate.bill.refund
-        val refundAmount = when {
-            overrides?.amountCents != null -> overrides.amountCents
-            refundInfo != null && refundInfo.mode == "cumulative" -> refundInfo.refundedCents - latestExistingSum
-            else -> candidate.amountCents
-        }
-        if (refundAmount <= 0L) {
-            candidate.eventKey?.let { captureEventRepo.remember(it, candidate.capture.receivedAt) }
-            return RefundCommitDecision.EarlyReturn(
-                CaptureIngestResult.DuplicateSkipped(buildSummary(orig, categoryRepo, accountRepo)),
-            )
-        }
-        if (latestExistingSum + refundAmount > orig.amountCents) {
-            return RefundCommitDecision.EarlyReturn(
-                CaptureIngestResult.DuplicateSkipped(buildSummary(orig, categoryRepo, accountRepo)),
-            )
-        }
-        return RefundCommitDecision.Proceed(
-            amountCents = refundAmount,
-            parentIsReview = refundParentIsReview,
-            originalCategoryId = refundOriginalCategoryId,
-        )
-    }
+    ): RefundCommitDecision = BankRefundOriginalMatcher.resolveRefundCommitInTx(
+        candidate = candidate,
+        overrides = overrides,
+        txRepo = txRepo,
+        categoryRepo = categoryRepo,
+        accountRepo = accountRepo,
+        captureEventRepo = captureEventRepo,
+    )
 }

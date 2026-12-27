@@ -412,4 +412,142 @@ class CaptureProcessorOverlayModePropertyTest {
         both.startsWith("已记账").shouldBeFalse()
         (both.length <= 20).shouldBeTrue()
     }
+
+    @Test
+    fun `U-3 processBankNotification pops floating overlay for matched refund and stays completely silent on dual-path dedup`() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val feedback = RecordingOverlayFeedback()
+        val tasks = RecordingTaskPort()
+        val settings = CaptureSettingsSnapshot(
+            autoBookkeepingEnabled = true,
+            bankNotifyEnabled = true,
+            overlayEnabled = true,
+            overlayCountdownSec = 5,
+        )
+        var callIndex = 0
+        val dualPathLedger = object : CaptureLedgerPort {
+            override suspend fun hasCaptureEvent(eventKey: String): Boolean = false
+            override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long) = Unit
+            override suspend fun findSummary(transactionId: Long): CapturedTxSummary? = null
+            override suspend fun prepareCandidate(
+                capture: Capture,
+                bill: ParsedBill,
+                eventKey: String?,
+                requireReview: Boolean,
+            ): CapturePrepOutcome {
+                callIndex += 1
+                val amt = bill.amountCents ?: 1967L
+                val existingSummary = CapturedTxSummary(
+                    transactionId = 88L,
+                    uid = "refund-88",
+                    type = TransactionKind.REFUND,
+                    amountCents = amt,
+                    merchant = "示例药品名称",
+                    categoryName = "日用购物",
+                    accountName = "农业银行信用卡 8888",
+                    occurredAtMs = bill.occurredAt,
+                    reviewState = TransactionReviewState.POSTED,
+                    createdAtMs = bill.occurredAt,
+                    origin = "bank_notify:${PaymentApps.JD}",
+                )
+                return if (callIndex == 1) {
+                    CapturePrepOutcome.Ready(
+                        PendingCaptureCandidate(
+                            eventKey = eventKey,
+                            capture = capture,
+                            bill = bill,
+                            ledgerId = 1L,
+                            type = TransactionKind.REFUND,
+                            amountCents = amt,
+                            categoryId = 2L,
+                            categoryName = "日用购物",
+                            accountId = 3L,
+                            accountName = "农业银行信用卡 8888",
+                            merchant = "示例药品名称",
+                            note = "自动关联退款",
+                            occurredAtMs = bill.occurredAt,
+                            timeExplicit = false,
+                            reviewState = TransactionReviewState.REVIEW,
+                            refundOfId = 10L,
+                            externalRefundId = bill.refund?.refundId,
+                        ),
+                    )
+                } else {
+                    CapturePrepOutcome.DuplicateSkipped(existing = existingSummary, silentMerge = true)
+                }
+            }
+
+            override suspend fun commitCandidate(
+                candidate: PendingCaptureCandidate,
+                overrides: CaptureUserOverrides?,
+            ): CaptureIngestResult = CaptureIngestResult.Skipped("unused")
+
+            override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long) = Unit
+            override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean = false
+        }
+
+        val processor = CaptureProcessor(
+            ledger = dualPathLedger,
+            tasks = tasks,
+            feedback = feedback,
+            client = stubOcrClient(),
+            settingsProvider = { settings },
+            runtimeScope = scope,
+            nowMs = { 1_760_000_000_000L },
+        )
+        try {
+            val jdRefund = ParsedBankNotification(
+                packageName = PaymentApps.JD,
+                bankId = "notify_jd",
+                bankName = "京东",
+                channelKey = "jd",
+                cardTail = "8888",
+                cardKind = BankCardKind.CREDIT,
+                direction = Direction.EXPENSE,
+                amountCents = 1967L,
+                merchant = "示例药品名称",
+                occurredAtMs = 1_760_000_000_000L,
+                timeExplicit = false,
+                eventIdentity = "jd-ref-1",
+                rawTitle = "退款成功提醒",
+                rawBody = "您的订单【退款-示例药品名称...】已退款19.67元至农业银行信用卡*8888",
+                isRefund = true,
+            )
+            val abcRefund = ParsedBankNotification(
+                packageName = "com.android.bankabc",
+                bankId = "bank_abc",
+                bankName = "中国农业银行",
+                channelKey = "abc",
+                cardTail = "8888",
+                cardKind = BankCardKind.CREDIT,
+                direction = Direction.EXPENSE,
+                amountCents = 1967L,
+                merchant = "农业银行信用卡退款",
+                occurredAtMs = 1_760_000_120_000L,
+                timeExplicit = false,
+                eventIdentity = "abc-ref-2",
+                rawTitle = "中国农业银行",
+                rawBody = "您尾号为8888的农行信用卡消费退款19.67元",
+                isRefund = true,
+            )
+
+            // 1. First refund notification matching original expense -> pops floating confirmation overlay!
+            val firstOutcome = kotlinx.coroutines.runBlocking { processor.processBankNotification(jdRefund) }
+            firstOutcome.shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+            feedback.overlayCalls.size shouldBe 1
+            feedback.overlayCalls.single().candidate.type shouldBe TransactionKind.REFUND
+            feedback.overlayCalls.single().candidate.refundOfId shouldBe 10L
+            feedback.terminalNotices.isEmpty().shouldBeTrue()
+
+            // 2. Second dual-path bank refund -> silent dedup: ZERO extra overlay, ZERO terminal notice!
+            val secondOutcome = kotlinx.coroutines.runBlocking { processor.processBankNotification(abcRefund) }
+            val dupResult = secondOutcome.shouldBeInstanceOf<CaptureProcessOutcome.Finalized>().result
+                .shouldBeInstanceOf<CaptureIngestResult.DuplicateSkipped>()
+            dupResult.silentMerge.shouldBeTrue()
+            feedback.overlayCalls.size shouldBe 1
+            feedback.terminalNotices.isEmpty().shouldBeTrue()
+        } finally {
+            scope.cancel()
+        }
+    }
 }

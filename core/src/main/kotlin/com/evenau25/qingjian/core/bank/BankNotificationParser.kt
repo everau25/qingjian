@@ -133,7 +133,7 @@ object BankCardHintExtractor {
         val normalized = normalize(rawText)
         val lines = normalized.lines().map(String::trim).filter(String::isNotEmpty)
         val originCarrier = originPackage?.let(BankNotificationApp::byPackage)
-        val relevantText = if (originCarrier != null && !originCarrier.isWalletNotify) {
+        val relevantText = if (originCarrier != null && !originCarrier.isWalletNotify && !originCarrier.isEcommerceNotify) {
             normalized
         } else {
             // For screen OCR and wallet notifications, only scan explicit payment-method / card context
@@ -146,7 +146,7 @@ object BankCardHintExtractor {
             relevant.joinToString("\n")
         }
 
-        val originApp = originCarrier?.takeUnless { it.isSmsCarrier || it.isWalletNotify }
+        val originApp = originCarrier?.takeUnless { it.isSmsCarrier || it.isWalletNotify || it.isEcommerceNotify }
         val bankFromText = BankNotificationApp.matchBankInText(relevantText)
         val bank = when {
             originApp != null && originApp != BankNotificationApp.UNIONPAY -> originApp
@@ -216,6 +216,12 @@ object BankNotificationParser {
                 combined = combined,
                 postedAtMs = postedAtMs,
                 zoneId = zoneId,
+            )
+        }
+        if (carrier.isEcommerceNotify) {
+            return EcommerceRefundNotificationParser.parse(
+                carrier = carrier, packageName = packageName, normTitle = normTitle,
+                normBody = normBody, combined = combined, postedAtMs = postedAtMs, zoneId = zoneId,
             )
         }
 

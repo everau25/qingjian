@@ -237,10 +237,13 @@ class AppPreferencesRepository(
         val stored = prefs[KEY_ENABLED_BANK_NOTIFY_IDS] ?: return AppPreferences.DEFAULT_ENABLED_BANK_NOTIFY_IDS
         val valid = stored.filterTo(LinkedHashSet()) { BankNotificationApp.byId(it) != null }
         val catalogVersion = prefs[KEY_NOTIFY_CATALOG_VERSION] ?: 1
-        // Smoothly enable newly added default-ON banks & Alipay for v1.0.3 upgraders while
-        // preserving prior disables and keeping opt-in WeChat notifications strictly OFF.
-        if (catalogVersion < BankNotificationApp.CATALOG_VERSION) {
+        // Smoothly enable newly added default-ON sources per catalog version while
+        // preserving prior user disables and keeping opt-in WeChat notifications strictly OFF.
+        if (catalogVersion < 2) {
             valid.addAll(BankNotificationApp.v2AddedDefaultIds)
+        }
+        if (catalogVersion < BankNotificationApp.CATALOG_VERSION) {
+            valid.addAll(BankNotificationApp.v3AddedDefaultIds)
         }
         return valid
     }

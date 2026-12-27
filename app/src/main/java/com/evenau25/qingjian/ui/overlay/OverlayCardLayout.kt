@@ -25,6 +25,7 @@ import android.widget.TextView
 import com.evenau25.qingjian.R
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.bank.BankNotificationApp
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
@@ -103,7 +104,9 @@ internal fun buildOverlayCardViews(
     )
 
     val pkg = candidate.capture.origin.substringAfter(':', candidate.capture.origin)
-    val appLabel = PaymentApps.byPackage(pkg)?.label ?: "自动记账"
+    val appLabel = PaymentApps.byPackage(pkg)?.label
+        ?: BankNotificationApp.byPackage(pkg)?.label
+        ?: "自动记账"
     val statusPill = TextView(context).apply {
         text = if (countdownSec > 0) {
             context.getString(R.string.overlay_countdown_format, countdownSec)

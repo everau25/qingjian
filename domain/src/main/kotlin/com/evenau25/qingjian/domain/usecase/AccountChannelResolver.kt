@@ -100,7 +100,8 @@ object AccountChannelResolver {
         // Priority 2: Bank / wallet notification origin -> configured channel or bank-name account lookup.
         if (isBankNotify) {
             val originCarrier = BankNotificationApp.byPackage(originPkg)
-            val isRealBankOrigin = originCarrier != null && !originCarrier.isSmsCarrier && !originCarrier.isWalletNotify
+            val isRealBankOrigin = originCarrier != null && !originCarrier.isSmsCarrier &&
+                !originCarrier.isWalletNotify && !originCarrier.isEcommerceNotify
             val bankKey = cardHint?.channelKey ?: originCarrier?.channelKey
             val mappedBankAccount = bankKey?.let(channelMap::get)
                 ?.let { accountRepo.getById(it) }
@@ -115,7 +116,7 @@ object AccountChannelResolver {
                 )
             }
             val bankApp = cardHint?.bankId?.let(BankNotificationApp::byId)
-                ?: originCarrier?.takeUnless { it.isSmsCarrier || it.isWalletNotify }
+                ?: originCarrier?.takeUnless { it.isSmsCarrier || it.isWalletNotify || it.isEcommerceNotify }
             if (bankApp != null) {
                 val activeAccounts = accountRepo.getAll(includeArchived = false)
                 val byName = matchAccountByBankName(activeAccounts, bankApp, cardHint?.cardKind ?: BankCardKind.UNKNOWN)

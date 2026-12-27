@@ -11,6 +11,7 @@
 package com.evenau25.qingjian.root
 
 import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.bank.BankNotificationApp
 import com.evenau25.qingjian.core.platforms.PaymentPlatformRegistry
 
 /**
@@ -132,19 +133,22 @@ object RootEventCommandBuilder {
         }
         val pauseStopClause = if (pkgCase.isNotEmpty()) stopKeepAlive else ""
         val notifBranch = if (validatedBankPkgs.isNotEmpty()) {
-            val nonWechatPkgs = validatedBankPkgs.filterNot { it == PaymentApps.WECHAT }
-            val hasWechatNotif = PaymentApps.WECHAT in validatedBankPkgs
+            val passivePkgs = validatedBankPkgs.filter { target ->
+                target == PaymentApps.WECHAT || BankNotificationApp.byPackage(target)?.isEcommerceNotify == true
+            }
+            val activeWakePkgs = validatedBankPkgs.filterNot { it in passivePkgs }
             val cases = buildString {
-                if (nonWechatPkgs.isNotEmpty()) {
-                    val bankCase = nonWechatPkgs.joinToString("|") { "*$it*" }
+                if (activeWakePkgs.isNotEmpty()) {
+                    val bankCase = activeWakePkgs.joinToString("|") { "*$it*" }
                     append("$bankCase) ")
                     append("echo \"\$l\" || break; ")
                     append("now=\$SECONDS; ")
                     append("if [ \$((now - lw)) -ge 1 ]; then lw=\$now; ( $wakeCmd >/dev/null 2>&1 ) & fi ;; ")
                 }
-                if (hasWechatNotif) {
-                    // Emit WeChat notification events passively without triggering FGS wake on every chat message.
-                    append("*${PaymentApps.WECHAT}*) echo \"\$l\" || break ;; ")
+                if (passivePkgs.isNotEmpty()) {
+                    // Emit WeChat & e-commerce notification events passively without triggering FGS wake on chats/ads.
+                    val passiveCase = passivePkgs.joinToString("|") { "*$it*" }
+                    append("$passiveCase) echo \"\$l\" || break ;; ")
                 }
             }
             "*notification_enqueue*|*notification_posted*) case \"\$l\" in $cases esac ;; "
@@ -178,20 +182,31 @@ object RootEventCommandBuilder {
     /** UID-0 command to read unredacted active notifications without BIND_NOTIFICATION_LISTENER_SERVICE. */
     fun buildNotificationDumpCommand(): String = "dumpsys notification --noredact"
 
+    private const val WECHAT_DUMP_KW_PATTERN =
+        "*微信支付*|*微信收款*|*收款到账*|*二维码收款*|*付款成功*|*支付成功*|*扣款成功*|*零钱*"
+    private const val ECOMMERCE_REFUND_DUMP_KW_PATTERN =
+        "*退款成功*|*已退款*|*退款到账*|*退款入账*|*原路退回*"
+
     /**
      * Pure-POSIX UID-0 shell-pruned notification dump for [targetPackage]:
      * - Stops immediately before `mArchive:` / `Notification History:` (eliminating 2MB+ truncation).
      * - Emits ONLY `NotificationRecord` blocks belonging to [targetPackage] (~2KB instead of 2–5MB).
-     * - When [wechatPaymentKeywordFilter] is true (`com.tencent.mm`), buffers each block inside UID-0
-     *   shell and drops ordinary friend/group chat records before they ever cross into app JVM memory.
+     * - When [wechatPaymentKeywordFilter] is true (`com.tencent.mm`) or [ecommerceRefundKeywordFilter]
+     *   is true (`com.jingdong.app.mall`, `com.xunmeng.pinduoduo`), buffers each block inside UID-0
+     *   shell and drops ordinary chats/ads/logistics before they ever cross into app JVM memory.
      */
     fun buildScopedNotificationDumpCommand(
         targetPackage: String,
         wechatPaymentKeywordFilter: Boolean = false,
+        ecommerceRefundKeywordFilter: Boolean = BankNotificationApp.byPackage(targetPackage)?.isEcommerceNotify == true,
     ): String {
         val pkg = RootPrivilegeCommands.validatePackageName(targetPackage)
-        val kwPattern = "*微信支付*|*微信收款*|*收款到账*|*二维码收款*|*付款成功*|*支付成功*|*扣款成功*|*零钱*"
-        return if (!wechatPaymentKeywordFilter) {
+        val kwPattern = when {
+            wechatPaymentKeywordFilter -> WECHAT_DUMP_KW_PATTERN
+            ecommerceRefundKeywordFilter -> ECOMMERCE_REFUND_DUMP_KW_PATTERN
+            else -> null
+        }
+        return if (kwPattern == null) {
             "dumpsys notification --noredact | { keep=0; while IFS= read -r l; do " +
                 "case \"\$l\" in " +
                 "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) break ;; " +

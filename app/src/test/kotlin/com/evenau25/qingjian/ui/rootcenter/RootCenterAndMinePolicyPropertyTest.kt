@@ -140,6 +140,43 @@ class RootCenterAndMinePolicyPropertyTest {
             afterDefaultOnly shouldContainExactlyInAnyOrder BankNotificationApp.defaultEnabledIds
         }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `U-3 AppPreferencesRepository smoothly upgrades catalog v2 to v3 enabling JD and PDD without enabling WeChat or reverting user disables`() =
+        runTest {
+            val v2IdsKey = androidx.datastore.preferences.core.stringSetPreferencesKey("enabled_bank_notify_ids")
+            val catalogVerKey = androidx.datastore.preferences.core.intPreferencesKey("notify_catalog_version")
+            // Simulate a v1.2.1 user (catalogVersion = 2) who manually disabled ABC and kept WeChat OFF.
+            val v2SavedPrefs = androidx.datastore.preferences.core.preferencesOf(
+                v2IdsKey to setOf(BankNotificationApp.ALIPAY_NOTIFY.id, BankNotificationApp.ICBC.id),
+                catalogVerKey to 2,
+            )
+            val backingStore = object : DataStore<Preferences> {
+                private val mutex = Mutex()
+                private val state = MutableStateFlow(v2SavedPrefs)
+                override val data: Flow<Preferences> = state
+                override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences =
+                    mutex.withLock {
+                        val updated = transform(state.value)
+                        state.value = updated
+                        updated
+                    }
+            }
+            val repo = AppPreferencesRepository(dataStore = backingStore, scope = backgroundScope)
+            runCurrent()
+            repo.isLoaded.value.shouldBeTrue()
+
+            val upgraded = repo.current.enabledBankNotifyIds
+            upgraded shouldContain "notify_jd"
+            upgraded shouldContain "notify_pdd"
+            upgraded shouldContain BankNotificationApp.ALIPAY_NOTIFY.id
+            upgraded shouldContain BankNotificationApp.ICBC.id
+            // Must preserve prior user disables (ABC, CGB) and NEVER turn on opt-in WeChat!
+            upgraded shouldNotContain BankNotificationApp.ABC.id
+            upgraded shouldNotContain BankNotificationApp.CGB.id
+            upgraded shouldNotContain BankNotificationApp.WECHAT_NOTIFY.id
+        }
+
     @Test
     fun `BUG-030c resolveAutoCaptureTargetLedger matches backend default ordering and ignores activeLedger`() =
         runBugProperty(

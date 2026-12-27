@@ -438,15 +438,120 @@
     }
   },
   {
-    "id": "neg_alipay_standalone_refund",
-    "description": "Alipay standalone refund arrival must be ignored so it never inflates INCOME",
+    "id": "alipay_notify_refund_arrival",
+    "description": "Alipay refund arrival notification parses as REFUND (never INCOME) for 30-day expense linkage",
     "packageName": "com.eg.android.AlipayGphone",
     "title": "退款通知",
     "body": "退款到账28.50元，已原路退回",
     "postedAtIso": "2026-06-15T12:05:00+08:00",
     "expected": {
+      "matched": true,
+      "reason": "matched_refund",
+      "bankId": "notify_alipay",
+      "bankName": "支付宝",
+      "channelKey": "alipay",
+      "cardKind": "UNKNOWN",
+      "direction": "EXPENSE",
+      "amountCents": 2850,
+      "merchant": "支付宝退款",
+      "timeExplicit": false,
+      "occurredAtIso": "2026-06-15T12:05:00+08:00",
+      "isRefund": true,
+      "reliable": false
+    }
+  },
+  {
+    "id": "u3_alipay_refund_reminder",
+    "description": "U-3 real-device Alipay refund reminder parses exact amount as REFUND",
+    "packageName": "com.eg.android.AlipayGphone",
+    "title": "退款提醒",
+    "body": "你收到一笔18.90元退款，点此查看账单详情！",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_refund",
+      "bankId": "notify_alipay",
+      "bankName": "支付宝",
+      "channelKey": "alipay",
+      "cardKind": "UNKNOWN",
+      "direction": "EXPENSE",
+      "amountCents": 1890,
+      "merchant": "支付宝退款",
+      "timeExplicit": false,
+      "occurredAtIso": "2026-06-15T12:05:00+08:00",
+      "isRefund": true,
+      "reliable": false
+    }
+  },
+  {
+    "id": "u3_jd_refund_success_abc_card",
+    "description": "U-3 real-device JD refund success extracts product merchant, amount, and ABC credit card tail",
+    "packageName": "com.jingdong.app.mall",
+    "title": "退款成功提醒",
+    "body": "您的订单【退款-示例药品名称...】已退款19.67元至农业银行信用卡*8888",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_refund",
+      "bankId": "notify_jd",
+      "bankName": "京东",
+      "channelKey": "jd",
+      "cardTail": "8888",
+      "cardKind": "CREDIT",
+      "direction": "EXPENSE",
+      "amountCents": 1967,
+      "merchant": "示例药品名称",
+      "timeExplicit": false,
+      "occurredAtIso": "2026-06-15T12:05:00+08:00",
+      "isRefund": true,
+      "reliable": false
+    }
+  },
+  {
+    "id": "u3_pdd_refund_success_wechat_hint",
+    "description": "U-3 real-device PDD refund success parses amount as REFUND",
+    "packageName": "com.xunmeng.pinduoduo",
+    "title": "退款成功通知",
+    "body": "尊敬的用户，您的11.60元退款已退款成功。钱款已退回至您的微...",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": true,
+      "reason": "matched_refund",
+      "bankId": "notify_pdd",
+      "bankName": "拼多多",
+      "channelKey": "pinduoduo",
+      "cardKind": "UNKNOWN",
+      "direction": "EXPENSE",
+      "amountCents": 1160,
+      "merchant": "拼多多退款",
+      "timeExplicit": false,
+      "occurredAtIso": "2026-06-15T12:05:00+08:00",
+      "isRefund": true,
+      "reliable": false
+    }
+  },
+  {
+    "id": "u3_neg_pdd_refund_no_amount",
+    "description": "U-3 real-device PDD store refund summary without monetary amount is cleanly skipped",
+    "packageName": "com.xunmeng.pinduoduo",
+    "title": "示例店铺",
+    "body": "退款成功通知",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
       "matched": false,
-      "reason": "wallet_refund_arrival_ignored"
+      "reason": "ecommerce_no_refund_amount"
+    }
+  },
+  {
+    "id": "u3_neg_jd_promo_ad",
+    "description": "U-3 JD promotional marketing push is strictly rejected",
+    "packageName": "com.jingdong.app.mall",
+    "title": "京东超级品类日",
+    "body": "限时立减50元，百亿补贴好物满199减100立即抢购",
+    "postedAtIso": "2026-06-15T12:05:00+08:00",
+    "expected": {
+      "matched": false,
+      "reason": "ecommerce_not_refund"
     }
   },
   {

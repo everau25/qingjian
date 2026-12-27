@@ -90,7 +90,7 @@ object CapturePrivacy {
     fun isBankOrSmsPackage(pkg: String?): Boolean {
         if (pkg.isNullOrBlank()) return false
         val known = BankNotificationApp.byPackage(pkg)
-        if (known != null) return !known.isWalletNotify
+        if (known != null) return !known.isWalletNotify && !known.isEcommerceNotify
         return debugBankOrSmsPackage.containsMatchIn(pkg)
     }
 

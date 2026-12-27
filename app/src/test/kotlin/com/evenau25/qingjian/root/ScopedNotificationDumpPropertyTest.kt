@@ -148,4 +148,30 @@ class ScopedNotificationDumpPropertyTest {
         lines[0] shouldBe "商户: 瑞幸咖啡(中关村店), 消费28.50元, 余额100.00元"
         lines[1] shouldBe "You paid 8.00, thank you"
     }
+
+    @Test
+    fun `U-3 ecommerce scoped dump enforces Shell refund keyword pruning and passive stream zero-wake`() {
+        for (ecomPkg in listOf(PaymentApps.JD, PaymentApps.PINDUODUO)) {
+            val cmd = RootEventCommandBuilder.buildScopedNotificationDumpCommand(ecomPkg)
+            cmd shouldContain "dumpsys notification --noredact"
+            cmd shouldContain "mArchive:"
+            cmd shouldContain "break"
+            cmd shouldContain "pkg=$ecomPkg"
+            cmd shouldContain "退款成功"
+            cmd shouldContain "已退款"
+            cmd shouldContain "退款到账"
+            cmd shouldNotContain "grep"
+
+            val streamCmd = RootEventCommandBuilder.buildEventStreamCommand(
+                ownPackage = "com.evenau25.qingjian",
+                targetPackages = emptyList(),
+                bankNotificationPackages = listOf(ecomPkg),
+            )
+            streamCmd shouldContain "notification_enqueue"
+            streamCmd shouldContain "*$ecomPkg*"
+            // Passive zero-wake: ecommerce promo pushes must NOT fire ROOT_WAKE FGS wakeups.
+            streamCmd shouldNotContain "ROOT_WAKE"
+            streamCmd shouldNotContain "start-foreground-service"
+        }
+    }
 }

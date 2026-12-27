@@ -295,7 +295,7 @@ class CapturePrivacyPropertyTest {
         )
         val bankOrSmsPkgs = Arb.element(
             BankNotificationApp.orderedEntries
-                .filterNot { it.isWalletNotify }
+                .filterNot { it.isWalletNotify || it.isEcommerceNotify }
                 .flatMap { it.packageNames } +
                 listOf("com.samsung.android.messaging", "com.miui.mms", "com.njcb.mbank", "com.example.bank"),
         )

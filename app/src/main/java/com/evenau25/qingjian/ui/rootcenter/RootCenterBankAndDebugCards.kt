@@ -103,7 +103,7 @@ internal fun BankNotifyMatrixCard(
                 Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "已启用 $enabledCount/${standardSources.size} 个银行、支付宝与短信源",
+                        "已启用 $enabledCount/${standardSources.size} 个银行、钱包、电商与短信源",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
@@ -124,7 +124,7 @@ internal fun BankNotifyMatrixCard(
                         } else {
                             resolveAccountBrandSpec(
                                 iconKey = null,
-                                kind = if (bank.isWalletNotify) "wallet" else "bank",
+                                kind = if (bank.isWalletNotify || bank.isEcommerceNotify) "wallet" else "bank",
                                 accountName = bank.bankName,
                             ).takeIf { it.category != AccountIconCategory.GENERAL }
                         }
