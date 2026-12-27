@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -338,6 +339,7 @@ internal fun AddMetadataStrip(
     onPickDate: () -> Unit,
     onPickLedger: () -> Unit,
     onPickDiscount: () -> Unit,
+    trailingChips: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val jade = LocalJadeColors.current
     Column(
@@ -377,6 +379,7 @@ internal fun AddMetadataStrip(
                     borderColor = if (active) jade.discount.copy(alpha = 0.35f) else jade.hairline,
                 )
             }
+            trailingChips?.invoke(this)
         }
         Row(
             modifier = Modifier.fillMaxWidth(),

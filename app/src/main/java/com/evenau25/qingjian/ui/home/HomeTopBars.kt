@@ -148,6 +148,8 @@ internal fun MultiSelectTopBar(
     onClose: () -> Unit,
     onToggleSelectAll: () -> Unit,
     onDeleteSelected: () -> Unit,
+    pendingReviewSelectedCount: Int = 0,
+    onConfirmSelectedPosted: () -> Unit = {},
 ) {
     Row(
         modifier = Modifier
@@ -162,6 +164,11 @@ internal fun MultiSelectTopBar(
             Icon(Icons.Rounded.Close, contentDescription = "退出多选")
         }
         Text("已选 $selectedCount 项", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+        if (pendingReviewSelectedCount > 0) {
+            TextButton(onClick = onConfirmSelectedPosted) {
+                Text("确认入账($pendingReviewSelectedCount)", color = MaterialTheme.colorScheme.primary)
+            }
+        }
         TextButton(onClick = onToggleSelectAll) { Text(if (allSelected) "取消全选" else "全选") }
         IconButton(onClick = onDeleteSelected, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除选中", tint = LocalJadeColors.current.expense)

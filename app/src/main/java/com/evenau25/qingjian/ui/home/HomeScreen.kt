@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.ui.components.DayGroupSkeletonCard
 import com.evenau25.qingjian.ui.components.ErrorRetryCard
 import com.evenau25.qingjian.ui.components.PaperCard
@@ -87,6 +88,15 @@ fun HomeScreen(
     val allVisibleIds = remember(state.filteredMonthTransactions) {
         state.filteredMonthTransactions.mapTo(HashSet()) { it.id }
     }
+    val selectedPendingReviewCount = remember(activeSelectedIds, state.allLedgerTransactions) {
+        if (activeSelectedIds.isEmpty()) {
+            0
+        } else {
+            state.allLedgerTransactions.count {
+                it.id in activeSelectedIds && it.reviewState == TransactionReviewState.REVIEW
+            }
+        }
+    }
 
     LaunchedEffect(selectionScope) {
         if (lastSelectionScope != selectionScope) {
@@ -132,6 +142,21 @@ fun HomeScreen(
                         selectedIds = if (activeSelectedIds.containsAll(allVisibleIds)) emptySet() else allVisibleIds
                     },
                     onDeleteSelected = { showBatchDeleteConfirm = true },
+                    pendingReviewSelectedCount = selectedPendingReviewCount,
+                    onConfirmSelectedPosted = {
+                        val targets = activeSelectedIds
+                        viewModel.confirmTransactionsPostedBatch(targets) { res ->
+                            res.onSuccess { count ->
+                                selectedIds = emptySet()
+                                if (count > 0) {
+                                    scope.launch {
+                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                        snackbarHostState.showSnackbar("已确认 $count 笔待核对账单入账")
+                                    }
+                                }
+                            }
+                        }
+                    },
                 )
             } else {
                 HomeTopBar(
@@ -191,6 +216,7 @@ fun HomeScreen(
                             onCategoryChange = viewModel::setFilterCategoryId,
                             onAmountRangeChange = viewModel::setFilterAmountRange,
                             onClearAll = viewModel::clearFilters,
+                            onReviewStateChange = viewModel::setFilterReviewState,
                             modifier = Modifier.padding(bottom = JadeSpacing.md),
                         )
                     }
@@ -208,6 +234,21 @@ fun HomeScreen(
                         onOpenBudgets = onOpenBudgets,
                         modifier = Modifier.padding(bottom = JadeSpacing.md),
                     )
+                }
+                if (!inSelectionMode &&
+                    state.pendingReviewCount > 0 &&
+                    state.filterReviewState != TransactionReviewState.REVIEW
+                ) {
+                    item(key = "home_pending_review") {
+                        PendingReviewBanner(
+                            count = state.pendingReviewCount,
+                            onClick = {
+                                viewModel.focusPendingReview()
+                                searchExpanded = true
+                            },
+                            modifier = Modifier.padding(bottom = JadeSpacing.md),
+                        )
+                    }
                 }
                 if (state.homeDayGroups.isEmpty()) {
                     item(key = "home_empty") {
@@ -290,6 +331,18 @@ fun HomeScreen(
             onEdit = { val id = detailTx.id; detailTxId = null; onEditTx(id) },
             onRefund = { val id = detailTx.id; detailTxId = null; onRefundTx(id) },
             onDelete = { val id = detailTx.id; detailTxId = null; deleteWithUndo(id) },
+            onConfirmPosted = {
+                val id = detailTx.id
+                viewModel.updateTransactionReviewState(id, TransactionReviewState.POSTED) { res ->
+                    res.onSuccess {
+                        detailTxId = null
+                        scope.launch {
+                            snackbarHostState.currentSnackbarData?.dismiss()
+                            snackbarHostState.showSnackbar("已核对入账")
+                        }
+                    }
+                }
+            },
         )
     }
     if (shouldShowInAppModal(appLocked = appLocked, requested = showLedgerPicker)) {

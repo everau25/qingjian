@@ -712,4 +712,157 @@ class LedgerManagementPropertyTest {
                 getAllCalls.get() shouldBe 0
             }
         }
+
+    @Test
+    fun `U-5 updateTransactionReviewState and confirmTransactionsPostedBatch enforce balance conservation and refund invariants`() =
+        runBugProperty(
+            bugId = "U-5",
+            testName = "reviewStateConfirmationAndBatchPostingInvariants",
+            iterations = 50,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<AccountType>(),
+                Arb.long(5_000L..100_000L),
+                Arb.long(100L..4_999L),
+                Arb.long(100L..20_000L),
+            ) { accType, expenseCents, refundCents, incomeCents ->
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val salaryCatId = fixture.manage.saveCategory(
+                    Category(uid = "", name = "转账收款", direction = Direction.INCOME),
+                )
+                val initialBalance = 500_000L
+                val acc = db.seedAccount("acc_1", "主力账户", accType, initialBalance)
+                val otherAcc = db.seedAccount("acc_2", "备用卡", AccountType.ASSET, 300_000L)
+
+                // Missing transaction id throws validation error.
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.updateTransactionReviewState(999_999L, TransactionReviewState.POSTED)
+                }.message shouldBe "账单不存在或已被删除"
+                fixture.manage.confirmTransactionsPostedBatch(emptySet()) shouldBe 0
+
+                // Create REVIEW income + REVIEW expense (with discount) + REVIEW linked refund + REVIEW transfer.
+                val reviewIncome = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.INCOME,
+                        amountCents = incomeCents,
+                        categoryId = salaryCatId,
+                        accountId = acc.id,
+                        merchant = "微信转账收款",
+                        note = "疑似账户互转",
+                        occurredAtMs = baseMs,
+                        source = TransactionSource.OCR,
+                        origin = "wechat",
+                        externalTxId = "ext-inc-1",
+                        reviewState = TransactionReviewState.REVIEW,
+                    ),
+                )
+                val reviewExpense = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = expenseCents,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc.id,
+                        merchant = "美团外卖",
+                        note = "午餐",
+                        occurredAtMs = baseMs + 10_000L,
+                        source = TransactionSource.OCR,
+                        reviewState = TransactionReviewState.REVIEW,
+                        discountCents = 300L,
+                    ),
+                )
+                val reviewRefund = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.REFUND,
+                        amountCents = refundCents,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc.id,
+                        refundOfId = reviewExpense.id,
+                        merchant = "美团外卖",
+                        occurredAtMs = baseMs + 20_000L,
+                        reviewState = TransactionReviewState.REVIEW,
+                    ),
+                )
+                val reviewTransfer = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.TRANSFER,
+                        amountCents = 2_500L,
+                        accountId = acc.id,
+                        toAccountId = otherAcc.id,
+                        occurredAtMs = baseMs + 30_000L,
+                        reviewState = TransactionReviewState.REVIEW,
+                    ),
+                )
+
+                // While all are REVIEW, balances MUST remain completely unchanged.
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe initialBalance
+                db.accountRepo.getById(otherAcc.id).shouldNotBeNull().balanceCents shouldBe 300_000L
+
+                // Confirming REVIEW refund before its REVIEW parent expense MUST be rejected.
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.updateTransactionReviewState(reviewRefund.id, TransactionReviewState.POSTED)
+                }.message.shouldNotBeNull().shouldContain("待核对的原支出")
+
+                // Confirming REVIEW income updates balance accurately and preserves all metadata.
+                val postedIncome = fixture.manage.updateTransactionReviewState(
+                    reviewIncome.id,
+                    TransactionReviewState.POSTED,
+                )
+                postedIncome.reviewState shouldBe TransactionReviewState.POSTED
+                postedIncome.uid shouldBe reviewIncome.uid
+                postedIncome.source shouldBe TransactionSource.OCR
+                postedIncome.origin shouldBe "wechat"
+                postedIncome.externalTxId shouldBe "ext-inc-1"
+                postedIncome.note shouldBe "疑似账户互转"
+
+                val incomeDelta = if (accType == AccountType.ASSET) incomeCents else -incomeCents
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + incomeDelta)
+
+                // Idempotent confirm on already-POSTED transaction keeps balance intact.
+                fixture.manage.updateTransactionReviewState(reviewIncome.id, TransactionReviewState.POSTED)
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + incomeDelta)
+
+                // Downgrading POSTED income back to REVIEW reverses exact balance delta.
+                val backToReview = fixture.manage.updateTransactionReviewState(
+                    reviewIncome.id,
+                    TransactionReviewState.REVIEW,
+                )
+                backToReview.reviewState shouldBe TransactionReviewState.REVIEW
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe initialBalance
+
+                // Batch confirm with refund listed BEFORE parent expense + already-posted item succeeds atomically.
+                val confirmedCount = fixture.manage.confirmTransactionsPostedBatch(
+                    linkedSetOf(reviewRefund.id, reviewExpense.id, reviewTransfer.id, reviewIncome.id),
+                )
+                confirmedCount shouldBe 4
+                // Re-running batch on now-POSTED items confirms 0.
+                fixture.manage.confirmTransactionsPostedBatch(linkedSetOf(reviewExpense.id, reviewRefund.id)) shouldBe 0
+
+                val expAfter = db.txRepo.getById(reviewExpense.id).shouldNotBeNull()
+                expAfter.reviewState shouldBe TransactionReviewState.POSTED
+                expAfter.discountCents shouldBe 300L
+                db.txRepo.getById(reviewRefund.id).shouldNotBeNull().reviewState shouldBe TransactionReviewState.POSTED
+                db.txRepo.getById(reviewTransfer.id).shouldNotBeNull().reviewState shouldBe TransactionReviewState.POSTED
+
+                val expectedAccDelta = if (accType == AccountType.ASSET) {
+                    incomeCents - expenseCents + refundCents - 2_500L
+                } else {
+                    -incomeCents + expenseCents - refundCents + 2_500L
+                }
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + expectedAccDelta)
+                db.accountRepo.getById(otherAcc.id).shouldNotBeNull().balanceCents shouldBe 302_500L
+
+                // Downgrading POSTED expense with POSTED linked refund MUST be rejected.
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.updateTransactionReviewState(reviewExpense.id, TransactionReviewState.REVIEW)
+                }.message.shouldNotBeNull().shouldContain("关联退款")
+            }
+        }
 }

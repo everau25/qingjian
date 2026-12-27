@@ -19,6 +19,7 @@ import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
 import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
@@ -52,6 +53,14 @@ internal class LedgerMutations(
 
     suspend fun deleteTransactionsBatch(ids: Set<Long>): Int =
         data.ledgerManagementUseCase.deleteTransactionsBatch(ids)
+
+    suspend fun updateTransactionReviewState(
+        txId: Long,
+        targetState: TransactionReviewState,
+    ): Transaction = data.ledgerManagementUseCase.updateTransactionReviewState(txId, targetState)
+
+    suspend fun confirmTransactionsPostedBatch(ids: Set<Long>): Int =
+        data.ledgerManagementUseCase.confirmTransactionsPostedBatch(ids)
 
     suspend fun saveAccount(account: Account): Long =
         data.ledgerManagementUseCase.saveAccount(account)

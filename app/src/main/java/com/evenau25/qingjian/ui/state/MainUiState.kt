@@ -19,6 +19,7 @@ import com.evenau25.qingjian.domain.model.PeriodStatsSummary
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import java.time.LocalDate
 import java.time.YearMonth
 
@@ -77,6 +78,7 @@ data class TransactionFilter(
     val categoryId: Long? = null,
     val minCents: Long? = null,
     val maxCents: Long? = null,
+    val reviewState: TransactionReviewState? = null,
 ) {
     val isActive: Boolean
         get() = searchQuery.isNotBlank() ||
@@ -84,7 +86,8 @@ data class TransactionFilter(
             accountId != null ||
             categoryId != null ||
             minCents != null ||
-            maxCents != null
+            maxCents != null ||
+            reviewState != null
 }
 
 /**
@@ -112,6 +115,9 @@ data class MainUiState(
     val filterCategoryId: Long? = null,
     val filterMinCents: Long? = null,
     val filterMaxCents: Long? = null,
+    val filterReviewState: TransactionReviewState? = null,
+    val pendingReviewCount: Int = 0,
+    val latestPendingReviewMonth: YearMonth? = null,
     val allLedgerTransactions: List<Transaction> = emptyList(),
     val filteredMonthTransactions: List<Transaction> = emptyList(),
     val homeDayGroups: List<DayGroup> = emptyList(),
@@ -141,6 +147,7 @@ data class MainUiState(
             categoryId = filterCategoryId,
             minCents = filterMinCents,
             maxCents = filterMaxCents,
+            reviewState = filterReviewState,
         )
 
     val hasAnyLedgerTransactions: Boolean

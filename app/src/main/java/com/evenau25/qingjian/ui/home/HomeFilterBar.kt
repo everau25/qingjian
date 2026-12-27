@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.ui.components.AccountBadge
 import com.evenau25.qingjian.ui.components.AccountMiniIcon
 import com.evenau25.qingjian.ui.components.GlyphBadge
@@ -67,7 +68,7 @@ import com.evenau25.qingjian.ui.theme.JadeRadii
 import com.evenau25.qingjian.ui.theme.JadeSpacing
 import com.evenau25.qingjian.ui.theme.LocalJadeColors
 
-private enum class FilterDialogKind { TYPE, ACCOUNT, CATEGORY, AMOUNT }
+private enum class FilterDialogKind { TYPE, REVIEW_STATE, ACCOUNT, CATEGORY, AMOUNT }
 
 /** Expandable inline search well and multi-facet filter chips for the Home ledger feed. */
 @Composable
@@ -80,6 +81,7 @@ fun HomeFilterBar(
     onAmountRangeChange: (Long?, Long?) -> Unit,
     onClearAll: () -> Unit,
     modifier: Modifier = Modifier,
+    onReviewStateChange: (TransactionReviewState?) -> Unit = {},
 ) {
     var activeDialog by remember { mutableStateOf<FilterDialogKind?>(null) }
     val jade = LocalJadeColors.current
@@ -133,6 +135,18 @@ fun HomeFilterBar(
                 colors = chipColors,
                 border = BorderStroke(JadeRadii.hairline, jade.hairline),
             )
+            val reviewLabel = when (state.filterReviewState) {
+                TransactionReviewState.REVIEW -> "状态: 待核对"
+                TransactionReviewState.POSTED -> "状态: 已入账"
+                null -> "状态"
+            }
+            FilterChip(
+                selected = state.filterReviewState != null,
+                onClick = { activeDialog = FilterDialogKind.REVIEW_STATE },
+                label = { Text(reviewLabel, style = MaterialTheme.typography.labelMedium) },
+                colors = chipColors,
+                border = BorderStroke(JadeRadii.hairline, jade.hairline),
+            )
             val accLabel = selectedAccount?.let { "账户: ${it.name}" } ?: "账户"
             FilterChip(
                 selected = state.filterAccountId != null,
@@ -183,6 +197,17 @@ fun HomeFilterBar(
             options = listOf(null to "全部类型") + TransactionKind.entries.map { it to transactionKindLabel(it) },
             selected = state.filterKind,
             onSelect = { onKindChange(it); activeDialog = null },
+            onDismiss = { activeDialog = null },
+        )
+        FilterDialogKind.REVIEW_STATE -> SingleChoiceFilterDialog(
+            title = "筛选核对状态",
+            options = listOf(
+                null to "全部状态",
+                TransactionReviewState.REVIEW to "待核对",
+                TransactionReviewState.POSTED to "已入账",
+            ),
+            selected = state.filterReviewState,
+            onSelect = { onReviewStateChange(it); activeDialog = null },
             onDismiss = { activeDialog = null },
         )
         FilterDialogKind.ACCOUNT -> {

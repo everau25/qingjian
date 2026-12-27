@@ -17,6 +17,7 @@ import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.BudgetRepositoryPort
 import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
@@ -117,6 +118,62 @@ class LedgerManagementUseCase(
             count
         }
     }
+
+    suspend fun updateTransactionReviewState(
+        txId: Long,
+        targetState: TransactionReviewState,
+    ): Transaction = txRunner.inTransaction {
+        val existing = txRepo.getById(txId)
+            ?: throw DomainValidationException("账单不存在或已被删除")
+        if (existing.reviewState == targetState) return@inTransaction existing
+        commitTransaction.updateInTransaction(txId, existing.toReviewStateDraft(targetState))
+    }
+
+    suspend fun confirmTransactionsPostedBatch(ids: Set<Long>): Int {
+        if (ids.isEmpty()) return 0
+        return txRunner.inTransaction {
+            val pending = ids.mapNotNull { txRepo.getById(it) }
+                .filter { it.reviewState == TransactionReviewState.REVIEW }
+            // Confirm parent expenses/non-refunds BEFORE linked refunds so refund invariants pass atomically.
+            val ordered = pending.filter { it.type != TransactionKind.REFUND } +
+                pending.filter { it.type == TransactionKind.REFUND }
+            var count = 0
+            for (tx in ordered) {
+                commitTransaction.updateInTransaction(
+                    tx.id,
+                    tx.toReviewStateDraft(TransactionReviewState.POSTED),
+                )
+                count += 1
+            }
+            count
+        }
+    }
+
+    private fun Transaction.toReviewStateDraft(targetState: TransactionReviewState): TransactionDraft =
+        TransactionDraft(
+            uid = uid,
+            ledgerId = ledgerId,
+            type = type,
+            amountCents = amountCents,
+            categoryId = categoryId,
+            accountId = accountId,
+            toAccountId = toAccountId,
+            refundOfId = refundOfId,
+            merchant = merchant,
+            note = note,
+            occurredAtMs = occurredAtMs,
+            timeExplicit = timeExplicit,
+            source = source,
+            origin = origin,
+            externalTxId = externalTxId,
+            externalRefundId = externalRefundId,
+            reviewState = targetState,
+            duplicateOfId = duplicateOfId,
+            recurringRuleId = recurringRuleId,
+            recurringDueDay = recurringDueDay,
+            importBatchId = importBatchId,
+            discountCents = discountCents,
+        )
 
     suspend fun saveAccount(account: Account): Long = saveAccountValidated(
         account = account,

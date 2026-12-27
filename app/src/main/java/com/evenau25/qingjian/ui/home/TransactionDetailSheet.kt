@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Replay
@@ -69,6 +70,28 @@ internal fun canRefundTransaction(transaction: Transaction, refundedCents: Long)
         transaction.reviewState == TransactionReviewState.POSTED &&
         (transaction.amountCents - refundedCents) > 0L
 
+/** Confirmation eligibility for a `REVIEW` transaction shown in [TransactionDetailSheet]. */
+internal enum class ReviewConfirmEligibility {
+    NOT_REVIEW,
+    BLOCKED_BY_REVIEW_ORIGINAL,
+    READY,
+}
+
+/**
+ * Resolves whether [transaction] can be directly confirmed as `POSTED` from [TransactionDetailSheet]:
+ * mirrors domain refund invariant #4 (`待核对的原支出不可关联已入账退款`).
+ */
+internal fun canConfirmReviewTransaction(
+    transaction: Transaction,
+    originalTransaction: Transaction?,
+): ReviewConfirmEligibility = when {
+    transaction.reviewState != TransactionReviewState.REVIEW -> ReviewConfirmEligibility.NOT_REVIEW
+    transaction.type == TransactionKind.REFUND &&
+        originalTransaction?.reviewState == TransactionReviewState.REVIEW ->
+        ReviewConfirmEligibility.BLOCKED_BY_REVIEW_ORIGINAL
+    else -> ReviewConfirmEligibility.READY
+}
+
 private data class DetailRowItem(
     val label: String,
     val value: String,
@@ -93,11 +116,13 @@ fun TransactionDetailSheet(
     onEdit: () -> Unit,
     onRefund: () -> Unit,
     onDelete: () -> Unit,
+    onConfirmPosted: (() -> Unit)? = null,
 ) {
     if (LocalAppLocked.current) return
     val jade = LocalJadeColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val canRefund = canRefundTransaction(transaction, refundedCents)
+    val reviewEligibility = canConfirmReviewTransaction(transaction, originalTransaction)
     val hasDiscount = transaction.type == TransactionKind.EXPENSE && transaction.discountCents > 0L
 
     val badge = resolveTransactionBadgeSpec(transaction, category, jade, MaterialTheme.colorScheme.primary)
@@ -184,7 +209,15 @@ fun TransactionDetailSheet(
                 add(DetailRowItem("时间", formatFullTimestamp(transaction, zoneId)))
                 add(DetailRowItem("来源", sourceDetailLabel(transaction.source)))
                 if (transaction.reviewState == TransactionReviewState.REVIEW) {
-                    add(DetailRowItem("状态", if (transaction.type == TransactionKind.EXPENSE) "待核对（暂不可退款）" else "待核对"))
+                    val statusText = when {
+                        reviewEligibility == ReviewConfirmEligibility.BLOCKED_BY_REVIEW_ORIGINAL ->
+                            "待核对（请先核对原支出）"
+                        transaction.type == TransactionKind.EXPENSE ->
+                            "待核对（未入账 · 暂不可退款）"
+                        else ->
+                            "待核对（未计入余额与统计）"
+                    }
+                    add(DetailRowItem("状态", statusText, valueColor = jade.statusWarn, boldValue = true))
                 }
                 if (transaction.type == TransactionKind.EXPENSE && refundedCents > 0L) {
                     val remaining = (transaction.amountCents - refundedCents).coerceAtLeast(0L)
@@ -219,6 +252,28 @@ fun TransactionDetailSheet(
             }
 
             Spacer(modifier = Modifier.height(JadeSpacing.lg))
+            if (reviewEligibility != ReviewConfirmEligibility.NOT_REVIEW && onConfirmPosted != null) {
+                Button(
+                    onClick = onConfirmPosted,
+                    enabled = reviewEligibility == ReviewConfirmEligibility.READY,
+                    shape = CircleShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("确认入账")
+                }
+                if (reviewEligibility == ReviewConfirmEligibility.BLOCKED_BY_REVIEW_ORIGINAL) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "请先核对关联原支出，再确认本笔退款入账",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = jade.statusWarn,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Spacer(modifier = Modifier.height(JadeSpacing.sm))
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(JadeSpacing.sm),

@@ -369,6 +369,7 @@ fun filterTransactions(
         if (filter.categoryId != null && tx.categoryId != filter.categoryId) return@filter false
         if (filter.minCents != null && tx.amountCents < filter.minCents) return@filter false
         if (filter.maxCents != null && tx.amountCents > filter.maxCents) return@filter false
+        if (filter.reviewState != null && tx.reviewState != filter.reviewState) return@filter false
         if (needle.isEmpty()) return@filter true
         val catName = tx.categoryId?.let { categoriesById[it]?.name }.orEmpty().lowercase(Locale.ROOT)
         val accName = tx.accountId?.let { accountsById[it]?.name }.orEmpty().lowercase(Locale.ROOT)

@@ -52,6 +52,7 @@ import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.ui.lock.LocalAppLocked
 import com.evenau25.qingjian.ui.state.MainUiState
@@ -212,6 +213,13 @@ fun AddTransactionSheet(
             if (form.draftBannerVisible) {
                 DraftRestoredBanner(onClear = controller::onClearDraftBanner)
             }
+            val editEffectiveReview = form.effectiveEditReviewState
+            if (form.editingTx?.reviewState == TransactionReviewState.REVIEW && editEffectiveReview != null) {
+                EditReviewStateBanner(
+                    effectiveState = editEffectiveReview,
+                    onToggleTarget = controller::onToggleEditReviewState,
+                )
+            }
 
             Column(
                 modifier = Modifier.fillMaxWidth().clickable { focusManager.clearFocus() }.padding(horizontal = JadeSpacing.xl, vertical = JadeSpacing.sm),
@@ -328,6 +336,14 @@ fun AddTransactionSheet(
                 onPickDate = { controller.openDialog(ActiveSheetDialog.DATE) },
                 onPickLedger = { controller.openDialog(ActiveSheetDialog.LEDGER) },
                 onPickDiscount = { controller.openDialog(ActiveSheetDialog.DISCOUNT) },
+                trailingChips = editEffectiveReview?.let { currentReview ->
+                    {
+                        EditReviewStateChip(
+                            effectiveState = currentReview,
+                            onToggleTarget = controller::onToggleEditReviewState,
+                        )
+                    }
+                },
             )
 
             if (!imeVisible) {

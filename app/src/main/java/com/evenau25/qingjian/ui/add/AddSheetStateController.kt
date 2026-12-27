@@ -12,6 +12,7 @@ import com.evenau25.qingjian.core.bookkeeping.CalculatorEngine
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.ui.state.MainUiState
 import com.evenau25.qingjian.ui.state.maskMoneyInMessage
@@ -55,9 +56,12 @@ internal data class AddSheetFormState(
     val ledgerTxsReloadSeq: Long = 0L,
     val categoryEdited: Boolean = false,
     val accountEdited: Boolean = false,
+    val editReviewStateOverride: TransactionReviewState? = null,
 ) {
     val loadedEdit: LoadedEditTransaction? get() = (editLoadState as? EditLoadState.Loaded)?.data
     val editingTx: Transaction? get() = loadedEdit?.transaction
+    val effectiveEditReviewState: TransactionReviewState?
+        get() = editingTx?.let { editReviewStateOverride ?: it.reviewState }
 
     fun toSavedAddDraft(): SavedAddDraft = SavedAddDraft(
         kind = kind, amountCents = calcState.valueCents ?: 0L, categoryId = categoryId,
@@ -119,7 +123,7 @@ internal class AddSheetStateController private constructor(
             discountCents = if (tx.type == TransactionKind.EXPENSE) tx.discountCents.coerceAtLeast(0L) else 0L,
             refundAutoFill = initialRefundAutoFillState(loaded.refundOriginal, tx.merchant, tx.note),
             occurredAtMs = tx.occurredAtMs, timeEdited = false, categoryEdited = false,
-            accountEdited = false, validationError = null,
+            accountEdited = false, editReviewStateOverride = null, validationError = null,
         ) }
     }
 
@@ -184,6 +188,9 @@ internal class AddSheetStateController private constructor(
         )
     }
     fun onClearDiscount() = update { it.copy(discountCents = 0L, validationError = null) }
+    fun onToggleEditReviewState(target: TransactionReviewState) = update {
+        if (it.editingTx == null) it else it.copy(editReviewStateOverride = target, validationError = null)
+    }
     fun openDialog(dialog: ActiveSheetDialog) = update { it.copy(activeDialog = dialog) }
     fun dismissDialog() = update { it.copy(activeDialog = ActiveSheetDialog.NONE) }
     fun onDatePicked(date: LocalDate) = update { it.copy(pendingPickedDate = date, activeDialog = ActiveSheetDialog.TIME) }
@@ -239,6 +246,7 @@ internal class AddSheetStateController private constructor(
             cents, cur.ledgerId, cur.kind, cur.accountId, cur.toAccountId, selectedRefundOrig,
             effectiveLedgerTxs, cur.loadedEdit, cur.calcState.error, privacyMask,
             loadedRefundOriginal, isLoadingRefundOrig, request.prefill, cur.discountCents,
+            cur.editReviewStateOverride,
         )
         if (err != null) {
             update { it.copy(validationError = err) }
@@ -250,7 +258,8 @@ internal class AddSheetStateController private constructor(
             refundOfId = cur.refundOfId, merchantInput = cur.merchant, noteInput = cur.note,
             occurredAtMs = cur.occurredAtMs, timeWasEditedByUser = cur.timeEdited, prefill = request.prefill,
             refundOrig = selectedRefundOrig, categoriesById = categoriesById,
-            discountCents = cur.discountCents, newUidProvider = newUidProvider,
+            discountCents = cur.discountCents, editReviewStateOverride = cur.editReviewStateOverride,
+            newUidProvider = newUidProvider,
         )
         update { it.copy(saving = true, validationError = null) }
         return AddSheetSubmitDecision.ReadyToSave(draft = draft, editTxId = cur.editingTx?.id)

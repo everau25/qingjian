@@ -6,17 +6,35 @@
  */
 package com.evenau25.qingjian.ui.home
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.PendingActions
 import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.R
 import com.evenau25.qingjian.ui.components.EmptyStateCard
+import com.evenau25.qingjian.ui.components.PaperCard
 import com.evenau25.qingjian.ui.state.MainUiState
 import com.evenau25.qingjian.ui.state.TransactionFilter
 import com.evenau25.qingjian.ui.state.formatMonthLabel
+import com.evenau25.qingjian.ui.theme.JadeRadii
+import com.evenau25.qingjian.ui.theme.JadeSpacing
+import com.evenau25.qingjian.ui.theme.LocalJadeColors
 import java.time.YearMonth
 
 /** Context key defining the visible Home list scope for multi-select membership. */
@@ -113,5 +131,54 @@ internal fun HomeEmptySection(
             onPrimaryAction = onJumpCurrentMonth,
             secondaryActions = listOf("补记一笔" to onOpenAdd),
         )
+    }
+}
+
+/** Restrained single-line Home banner surfacing pending `REVIEW` bills across the active ledger. */
+@Composable
+internal fun PendingReviewBanner(
+    count: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val jade = LocalJadeColors.current
+    PaperCard(
+        modifier = modifier.fillMaxWidth(),
+        cornerRadius = JadeRadii.card,
+        onClick = onClick,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = JadeSpacing.md, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.PendingActions,
+                contentDescription = null,
+                tint = jade.statusWarn,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = "有 $count 笔账单待核对（暂未计入余额）",
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "去核对",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
     }
 }

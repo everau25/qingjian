@@ -16,6 +16,7 @@ import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.usecase.ComputeStatsUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -44,6 +45,7 @@ internal data class UiControls(
     val filterCategoryId: Long? = null,
     val filterMinCents: Long? = null,
     val filterMaxCents: Long? = null,
+    val filterReviewState: TransactionReviewState? = null,
     val statsPeriodType: StatsPeriodType = StatsPeriodType.MONTH,
     val statsIsIncome: Boolean = false,
     val statsAnchorDate: LocalDate,
@@ -69,6 +71,21 @@ internal fun resolveActiveLedger(ledgers: List<Ledger>, preferredId: Long): Ledg
     if (ledgers.isEmpty()) return null
     if (preferredId > 0L) ledgers.firstOrNull { it.id == preferredId }?.let { return it }
     return ledgers.firstOrNull { it.isDefault } ?: ledgers.first()
+}
+
+/**
+ * Resolves the target month when tapping the Home pending-review banner:
+ * stays on [selectedMonth] if it already contains at least one `REVIEW` bill, otherwise jumps to
+ * [latestPendingReviewMonth] so cross-month pending items are surfaced in a single tap.
+ */
+internal fun resolvePendingReviewJumpMonth(
+    selectedMonth: YearMonth,
+    monthTransactions: List<Transaction>,
+    latestPendingReviewMonth: YearMonth?,
+): YearMonth = if (monthTransactions.any { it.reviewState == TransactionReviewState.REVIEW }) {
+    selectedMonth
+} else {
+    latestPendingReviewMonth ?: selectedMonth
 }
 
 /**
@@ -142,6 +159,10 @@ internal fun buildMainUiState(
     val monthStartMs = ctrl.selectedMonth.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
     val monthEndMs = ctrl.selectedMonth.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
     val monthTxs = allTxs.filter { it.occurredAtMs in monthStartMs until monthEndMs }
+    val pendingReviewTxs = allTxs.filter { it.reviewState == TransactionReviewState.REVIEW }
+    val latestPendingReviewMonth = pendingReviewTxs
+        .maxByOrNull { it.occurredAtMs }
+        ?.let { YearMonth.from(Instant.ofEpochMilli(it.occurredAtMs).atZone(zone).toLocalDate()) }
     val filter = TransactionFilter(
         searchQuery = ctrl.searchQuery,
         kind = ctrl.filterKind,
@@ -149,6 +170,7 @@ internal fun buildMainUiState(
         categoryId = ctrl.filterCategoryId,
         minCents = ctrl.filterMinCents,
         maxCents = ctrl.filterMaxCents,
+        reviewState = ctrl.filterReviewState,
     )
     val filtered = filterTransactions(monthTxs, filter, categoriesById, accountsById)
     val weekStart = prefs.weekStartDay.toDayOfWeek()
@@ -199,6 +221,9 @@ internal fun buildMainUiState(
         filterCategoryId = ctrl.filterCategoryId,
         filterMinCents = ctrl.filterMinCents,
         filterMaxCents = ctrl.filterMaxCents,
+        filterReviewState = ctrl.filterReviewState,
+        pendingReviewCount = pendingReviewTxs.size,
+        latestPendingReviewMonth = latestPendingReviewMonth,
         allLedgerTransactions = allTxs,
         filteredMonthTransactions = filtered,
         homeDayGroups = groupTransactionsByDay(filtered, zone),

@@ -29,6 +29,7 @@ import com.evenau25.qingjian.domain.model.ReconcileResult
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.ui.add.AddSheetRequest
 import com.evenau25.qingjian.ui.add.LoadedEditTransaction
@@ -284,6 +285,29 @@ class LedgerViewModel(
     fun setFilterAmountRange(minCents: Long?, maxCents: Long?) =
         controls.update { it.copy(filterMinCents = minCents, filterMaxCents = maxCents) }
 
+    fun setFilterReviewState(reviewState: TransactionReviewState?) =
+        controls.update { it.copy(filterReviewState = reviewState) }
+
+    fun focusPendingReview() {
+        val snapshot = uiState.value
+        val zone = data.clock.zoneId()
+        val startMs = snapshot.selectedMonth.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val endMs = snapshot.selectedMonth.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val monthTxs = snapshot.allLedgerTransactions.filter { it.occurredAtMs in startMs until endMs }
+        val targetMonth = resolvePendingReviewJumpMonth(
+            selectedMonth = snapshot.selectedMonth,
+            monthTransactions = monthTxs,
+            latestPendingReviewMonth = snapshot.latestPendingReviewMonth,
+        )
+        controls.update { current ->
+            current.copy(
+                selectedMonth = targetMonth,
+                selectedDate = CalendarGrid.clampSelectedDateForMonth(current.selectedDate, targetMonth),
+                filterReviewState = TransactionReviewState.REVIEW,
+            )
+        }
+    }
+
     fun clearFilters() = controls.update {
         it.copy(
             searchQuery = "",
@@ -292,6 +316,7 @@ class LedgerViewModel(
             filterCategoryId = null,
             filterMinCents = null,
             filterMaxCents = null,
+            filterReviewState = null,
         )
     }
 
@@ -345,6 +370,17 @@ class LedgerViewModel(
     fun deleteTransactionsBatch(ids: Set<Long>, onResult: (Result<Int>) -> Unit = {}) {
         if (ids.isEmpty()) { onResult(Result.success(0)); return }
         runMutation(onResult) { mutations.deleteTransactionsBatch(ids) }
+    }
+
+    fun updateTransactionReviewState(
+        txId: Long,
+        targetState: TransactionReviewState,
+        onResult: (Result<Transaction>) -> Unit = {},
+    ) = runMutation(onResult) { mutations.updateTransactionReviewState(txId, targetState) }
+
+    fun confirmTransactionsPostedBatch(ids: Set<Long>, onResult: (Result<Int>) -> Unit = {}) {
+        if (ids.isEmpty()) { onResult(Result.success(0)); return }
+        runMutation(onResult) { mutations.confirmTransactionsPostedBatch(ids) }
     }
 
     fun reconcileAccount(

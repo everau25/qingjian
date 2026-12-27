@@ -190,8 +190,9 @@ internal fun resolveAddSheetReviewState(
     prefill: CaptureAddPrefill?,
     kind: TransactionKind,
     refundOrig: Transaction?,
+    editReviewStateOverride: TransactionReviewState? = null,
 ): TransactionReviewState = when {
-    editingTx != null -> editingTx.reviewState
+    editingTx != null -> editReviewStateOverride ?: editingTx.reviewState
     prefill != null &&
         prefill.reviewState == TransactionReviewState.REVIEW &&
         kind == TransactionKind.REFUND &&
@@ -216,12 +217,15 @@ internal fun validateAddSheetDraft(
     isLoadingRefundOrig: Boolean = false,
     prefill: CaptureAddPrefill? = null,
     discountCents: Long = 0L,
+    editReviewStateOverride: TransactionReviewState? = null,
 ): String? {
+    val editingTx = loadedEdit?.transaction
     val targetReviewState = resolveAddSheetReviewState(
-        editingTx = loadedEdit?.transaction,
+        editingTx = editingTx,
         prefill = prefill,
         kind = kind,
         refundOrig = refundOrig,
+        editReviewStateOverride = editReviewStateOverride,
     )
     val discountErr = if (cents in 1L..Money.MAX_CENTS) {
         runCatching { BookkeepingMath.validateDiscountCents(kind, cents, discountCents) }
@@ -229,10 +233,19 @@ internal fun validateAddSheetDraft(
     } else {
         null
     }
+    val hasPostedLinkedRefund = editingTx != null &&
+        editingTx.type == TransactionKind.EXPENSE &&
+        allTxs.any {
+            it.type == TransactionKind.REFUND &&
+                it.refundOfId == editingTx.id &&
+                it.reviewState == TransactionReviewState.POSTED
+        }
     return when {
         cents !in 1L..Money.MAX_CENTS -> calcError ?: "请输入大于 0 的金额"
         discountErr != null -> discountErr
         ledgerId <= 0L -> "账本尚未就绪，请稍候重试"
+        hasPostedLinkedRefund && targetReviewState == TransactionReviewState.REVIEW ->
+            "存在已入账关联退款的支出不可降级为待核对"
         kind == TransactionKind.TRANSFER && (accountId == null || toAccountId == null) -> "转账请选择转出与转入账户"
         kind == TransactionKind.TRANSFER && accountId == toAccountId -> "转出账户与转入账户不能相同"
         kind == TransactionKind.REFUND && isLoadingRefundOrig && refundOrig == null -> LOADING_REFUND_ORIG_ERROR
@@ -409,6 +422,7 @@ internal fun buildAddSheetTransactionDraft(
     refundOrig: Transaction? = null,
     categoriesById: Map<Long, Category> = emptyMap(),
     discountCents: Long = 0L,
+    editReviewStateOverride: TransactionReviewState? = null,
     newUidProvider: () -> String = { UUID.randomUUID().toString() },
 ): TransactionDraft {
     val trimmedMerchant = merchantInput.trim()
@@ -431,6 +445,7 @@ internal fun buildAddSheetTransactionDraft(
         prefill = prefill,
         kind = kind,
         refundOrig = effectiveRefundOrig,
+        editReviewStateOverride = editReviewStateOverride,
     )
     val resolvedCategoryId = when (kind) {
         TransactionKind.TRANSFER -> null
