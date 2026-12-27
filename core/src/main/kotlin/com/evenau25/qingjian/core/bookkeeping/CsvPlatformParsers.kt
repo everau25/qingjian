@@ -279,6 +279,10 @@ internal object CsvPlatformParsers {
             eligible.filter { cand ->
                 !cand.txId.isNullOrBlank() && (cand.txId == refundTxId || cand.txId == prefix)
             }.minWithOrNull(orderByClosest)?.let { return it }
+            eligible.filter { cand ->
+                !cand.merchantOrderId.isNullOrBlank() &&
+                    (cand.merchantOrderId == refundTxId || cand.merchantOrderId == prefix)
+            }.minWithOrNull(orderByClosest)?.let { return it }
         }
         if (!refundMoid.isNullOrBlank()) {
             val moidPrefix = refundMoid.substringBefore('_')

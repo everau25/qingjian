@@ -248,7 +248,7 @@ fun DataBackupImportScreen(
                             }
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                text = "自动识别青笺记、微信官方、支付宝官方、钱迹 V10 CSV 及青笺记 JSON；导入前预览条数与重复项，支持按批次一键原子撤销。",
+                                text = "自动识别青笺记、微信官方（XLSX / CSV）、支付宝官方、钱迹 V10 CSV 及青笺记 JSON；导入前预览条数与重复项，支持按批次一键原子撤销。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -257,7 +257,14 @@ fun DataBackupImportScreen(
                                 Button(
                                     onClick = {
                                         launchSafPickerSafely(::showMessage) {
-                                            csvImportLauncher.launch(arrayOf("text/*", "application/json", "*/*"))
+                                            csvImportLauncher.launch(
+                                                arrayOf(
+                                                    "text/*",
+                                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                                    "application/json",
+                                                    "*/*",
+                                                ),
+                                            )
                                         }
                                     },
                                     enabled = !busy,

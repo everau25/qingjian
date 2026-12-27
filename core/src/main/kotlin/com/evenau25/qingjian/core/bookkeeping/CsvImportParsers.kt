@@ -23,9 +23,9 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Header-driven, column-order-independent CSV importers for all 4 supported formats:
+ * Header-driven, column-order-independent bill importers for all 4 supported formats:
  * 1. QingJian CSV ([CsvImportFormat.QINGJIAN])
- * 2. WeChat Official CSV ([CsvImportFormat.WECHAT_OFFICIAL], UTF-8 / GB18030)
+ * 2. WeChat Official CSV / XLSX ([CsvImportFormat.WECHAT_OFFICIAL], UTF-8 / GB18030 / `.xlsx`)
  * 3. Alipay Official CSV ([CsvImportFormat.ALIPAY_OFFICIAL], GB18030 / UTF-8)
  * 4. Qianji V10 CSV ([CsvImportFormat.QIANJI_V10])
  *
@@ -58,6 +58,13 @@ object CsvImportParsers {
 
     fun parseBytes(bytes: ByteArray, zoneId: ZoneId = ZoneId.systemDefault()): CsvImportResult {
         require(bytes.size <= MAX_BYTES) { "CSV 超过 16 MB，请分批导入" }
+        if (XlsxTableReader.isZipArchive(bytes)) {
+            val rows = XlsxTableReader.readFirstSheetRows(bytes)
+            return parseRows(rows, zoneId, isSpreadsheet = true)
+        }
+        if (XlsxTableReader.isLegacyOle2(bytes)) {
+            throw IllegalArgumentException("暂不支持加密或旧版 XLS 文件，请先另存为未加密 XLSX 或 CSV 后再导入")
+        }
         val text = decodeUtf8OrGb18030(bytes)
         return parseText(text, zoneId)
     }
@@ -65,7 +72,15 @@ object CsvImportParsers {
     fun parseText(rawText: String, zoneId: ZoneId = ZoneId.systemDefault()): CsvImportResult {
         val text = rawText.removePrefix(CsvCodecSupport.UTF8_BOM)
         val rows = CsvCodecSupport.parseRfc4180Rows(text)
-        require(rows.isNotEmpty()) { "CSV 没有表头" }
+        return parseRows(rows, zoneId, isSpreadsheet = false)
+    }
+
+    private fun parseRows(
+        rows: List<List<String>>,
+        zoneId: ZoneId,
+        isSpreadsheet: Boolean,
+    ): CsvImportResult {
+        require(rows.isNotEmpty()) { if (isSpreadsheet) "XLSX 工作表为空" else "CSV 没有表头" }
         val firstHeader = rows.first().map { it.trim() }
 
         if (isQingJianHeader(firstHeader)) {
@@ -80,7 +95,13 @@ object CsvImportParsers {
         CsvPlatformParsers.findAlipayHeaderIndex(rows)?.let { idx ->
             return CsvPlatformParsers.parseAlipay(rows, idx, zoneId)
         }
-        throw IllegalArgumentException("无法识别的 CSV 表头，请选择青笺记、微信、支付宝或钱迹 V10 CSV")
+        throw IllegalArgumentException(
+            if (isSpreadsheet) {
+                "无法识别的表格表头，请选择微信官方 XLSX 或青笺记/微信/支付宝/钱迹 CSV"
+            } else {
+                "无法识别的 CSV 表头，请选择青笺记、微信、支付宝或钱迹 V10 CSV"
+            },
+        )
     }
 
     private fun decodeUtf8OrGb18030(bytes: ByteArray): String {
