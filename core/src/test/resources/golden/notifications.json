@@ -374,7 +374,7 @@
     "postedAtIso": "2026-06-15T12:05:00+08:00",
     "expected": {
       "matched": false,
-      "reason": "noise_keyword:福利"
+      "reason": "noise_keyword:福利活动"
     }
   },
   {

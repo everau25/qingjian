@@ -741,4 +741,100 @@ class DiscountExtractionPropertyTest {
                 cumulativeOnlyParsed.discountCents shouldBe 0L
             }
         }
+
+    @Test
+    fun `P1-7 notification discount extractor narrows promo activity welfare and recipient top-up guards without allowing real promo ads`() =
+        runBugProperty(
+            bugId = "P1-7",
+            testName = "notification_discount_narrowed_promo_and_non_discount_guards",
+        ) { config ->
+            val actualArb = SyntheticArbs.realisticBillCents().withEdgecases(1_290L, 4_800L, 9_900L)
+            val discountArb = Arb.long(1L..1_500L).withEdgecases(100L, 200L, 500L)
+            val consumerTopupArb = Arb.of("话费充值", "流量充值", "电费充值", "油卡充值", "会员充值")
+            val walletTopupArb = Arb.of("零钱充值", "余额充值", "钱包充值", "账户充值", "卡内充值")
+            val recipientLabelArb = Arb.of("收款方", "收款商户", "收款人", "收款账户")
+            val realPromoArb = Arb.of(
+                "农行信用卡福利活动：消费满100元免费领5元立减金，回T退订。",
+                "限时领福利：参与活动领8元微信立减金，先到先得。",
+                "活动奖励通知：您有10元优惠券福利待领取，点击查看。",
+                "周末特惠活动：刷卡消费可享立减金抽奖福利。",
+            )
+
+            checkAll(
+                config,
+                actualArb,
+                discountArb,
+                consumerTopupArb,
+                walletTopupArb,
+                recipientLabelArb,
+                realPromoArb,
+            ) { actualCents, discountCents, consumerTopup, walletTopup, recipientLabel, realPromo ->
+                val grossCents = actualCents + discountCents
+                val actualStr = Money.format(actualCents)
+                val discountStr = Money.format(discountCents)
+                val grossStr = Money.format(grossCents)
+
+                // 1. Legitimate expense mentioning 活动 / 福利 in merchant or applied discount MUST NOT be dropped or zeroed.
+                val activityRes = BankNotificationParser.parse(
+                    packageName = "com.android.bankabc",
+                    title = "中国农业银行",
+                    body = "您尾号为1375的农行信用卡于12月26日12:26在社区活动中心消费${grossStr}元，参与活动立减金抵扣${discountStr}元，实付${actualStr}元。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                activityRes.amountCents shouldBe actualCents
+                activityRes.discountCents shouldBe discountCents
+
+                val welfareRes = BankNotificationParser.parse(
+                    packageName = "com.icbc",
+                    title = "中国工商银行",
+                    body = "您尾号为8812的工行信用卡于12月26日12:26在员工福利超市消费${actualStr}元（已使用优惠券抵扣${discountStr}元），当前余额5000.00元。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                welfareRes.amountCents shouldBe actualCents
+                welfareRes.discountCents shouldBe discountCents
+
+                // 2. Expense notification naming 收款方/收款商户/收款人 MUST keep applied discount.
+                val recipientRes = BankNotificationParser.parse(
+                    packageName = "com.icbc",
+                    title = "中国工商银行",
+                    body = "您尾号为8812的工行信用卡消费${actualStr}元（立减${discountStr}元），${recipientLabel}：星河咖啡。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                recipientRes.amountCents shouldBe actualCents
+                recipientRes.discountCents shouldBe discountCents
+
+                // 3. Consumer bill top-ups (话费/电费/油卡/会员充值) with real discount MUST keep discountCents.
+                val consumerTopupRes = BankNotificationParser.parse(
+                    packageName = "com.android.bankabc",
+                    title = "中国农业银行",
+                    body = "您尾号为1375的农行信用卡${consumerTopup}消费${grossStr}元，立减${discountStr}元，实付${actualStr}元。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                consumerTopupRes.amountCents shouldBe actualCents
+                consumerTopupRes.discountCents shouldBe discountCents
+
+                // 4. Account / wallet balance top-ups MUST still yield 0L discount.
+                val walletTopupRes = BankNotificationParser.parse(
+                    packageName = "com.icbc",
+                    title = "中国工商银行",
+                    body = "您尾号为8812的储蓄卡支出${actualStr}元（${walletTopup}），优惠${discountStr}元。",
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldNotBeNull()
+                walletTopupRes.discountCents shouldBe 0L
+
+                // 5. Real promo ads with 活动/福利 + 立减金/优惠券 MUST still be blocked completely.
+                BankNotificationParser.parse(
+                    packageName = "com.android.bankabc",
+                    title = "中国农业银行",
+                    body = realPromo,
+                    postedAtMs = nowMs,
+                    zoneId = zone,
+                ).parsed.shouldBeNull()
+            }
+        }
 }

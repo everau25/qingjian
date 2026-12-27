@@ -201,7 +201,11 @@ object WechatPlatformRule : PaymentPlatformRule {
         if (texts.any { OcrTextLexicon.OUTGOING_AWAITING_RECIPIENT_INLINE.containsMatchIn(it) } ||
             joined.contains("退还给你")
         ) return false
-        if (texts.any { it in PlatformDetectionSupport.successStatuses || PlatformDetectionSupport.successWithMessage.matches(it) }) {
+        if (texts.any {
+                val status = PlatformDetectionSupport.cleanStatusLine(it)
+                status in PlatformDetectionSupport.successStatuses || PlatformDetectionSupport.successWithMessage.matches(status)
+            }
+        ) {
             return false
         }
         return OcrTextLexicon.WECHAT_PENDING_RECEIPT_MARKERS.any(joined::contains)
@@ -240,7 +244,7 @@ object WechatPlatformRule : PaymentPlatformRule {
         val dedicated = page.activity in DEDICATED_WECHAT_RESULTS
         val awaitingOutgoing = isOutgoingTransferAwaitingRecipient(page.activity, prepared.texts, prepared.joined)
         val success = prepared.texts.any { value ->
-            val status = value.removePrefix("当前状态").removePrefix("交易状态").trimStart(':', '：')
+            val status = PlatformDetectionSupport.cleanStatusLine(value)
             status in PlatformDetectionSupport.successStatuses ||
                 (dedicated && receivedStatus.matches(status)) ||
                 PlatformDetectionSupport.successWithMessage.matches(status)
@@ -307,7 +311,7 @@ object WechatPlatformRule : PaymentPlatformRule {
         }
 
     private fun hasWechatIncomeStatus(texts: List<String>): Boolean = texts.any { value ->
-        val status = value.removePrefix("当前状态").removePrefix("交易状态").trimStart(':', '：')
+        val status = PlatformDetectionSupport.cleanStatusLine(value)
         status in OcrTextLexicon.WECHAT_INCOME_STATUSES || OcrTextLexicon.WECHAT_INCOME_WITH_MESSAGE.matches(status)
     }
 
@@ -315,7 +319,7 @@ object WechatPlatformRule : PaymentPlatformRule {
         if (!isOutgoingTransferHost(activity)) return false
         if (outgoingTransferExclusions.any(joined::contains)) return false
         val hasAwaitingStatus = texts.any { value ->
-            val status = value.removePrefix("当前状态").removePrefix("交易状态").trimStart(':', '：')
+            val status = PlatformDetectionSupport.cleanStatusLine(value)
             OcrTextLexicon.OUTGOING_AWAITING_RECIPIENT_STATUS.matches(status)
         }
         if (!hasAwaitingStatus) return false

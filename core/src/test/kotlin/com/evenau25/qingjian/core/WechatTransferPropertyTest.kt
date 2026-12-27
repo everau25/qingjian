@@ -570,4 +570,155 @@ class WechatTransferPropertyTest {
             }
         }
     }
+
+    @Test
+    fun `P1-7 WeChat Alipay and ABC normalize decorated status lines and bare LQT copy never blocks occluded WeChat expenses`() =
+        runBugProperty(
+            bugId = "P1-7",
+            testName = "decorated_status_lines_and_lqt_deposit_guard",
+        ) { config ->
+            val leadingDecoArb = Arb.of("✓", "✅", "✔", "·", " ")
+            val trailingDecoArb = Arb.of("!", "！", "。", ">", "》")
+            val lqtExpenseLineArb = Arb.of("支付方式：零钱通", "零钱通", "零钱通年化收益1.85%", "零钱通转入享好礼")
+            val realLqtDepositArb = Arb.of("已存入零钱通", "存入零钱通", "进入零钱通", "已存入零钱")
+            val nowMs = Instant.parse("2026-06-15T12:00:00Z").toEpochMilli()
+
+            checkAll(
+                config,
+                leadingDecoArb,
+                trailingDecoArb,
+                lqtExpenseLineArb,
+                realLqtDepositArb,
+                SyntheticArbs.realisticBillCents().withEdgecases(100L, 1890L, 5410L),
+            ) { lead, trail, lqtExpenseLine, realDepositLine, cents ->
+                val amtStr = Money.format(cents)
+
+                // 1. Decorated status lines in WeChat (expense, transfer income, outgoing transfer).
+                val wxExpense = PaymentPageDetector.diagnose(
+                    PaymentPage(
+                        packageName = PaymentApps.WECHAT,
+                        windowId = 301,
+                        activity = PaymentActivityRegistry.WECHAT_FRAMEWORK_RESULT,
+                        texts = listOf("${lead}支付成功${trail}", "星河咖啡", "¥$amtStr", "完成"),
+                    ),
+                    nowMs = nowMs,
+                )
+                wxExpense.reason shouldBe "matched_expense"
+                wxExpense.match.shouldNotBeNull().amountCents shouldBe cents
+
+                val wxIncome = PaymentPageDetector.diagnose(
+                    PaymentPage(
+                        packageName = PaymentApps.WECHAT,
+                        windowId = 302,
+                        activity = PaymentActivityRegistry.WECHAT_REMITTANCE_DETAIL,
+                        texts = listOf("${lead}你已收钱${trail}", "¥$amtStr", realDepositLine),
+                    ),
+                    nowMs = nowMs,
+                )
+                wxIncome.reason shouldBe "matched_income"
+                wxIncome.match.shouldNotBeNull().direction shouldBe Direction.INCOME
+
+                val wxOutgoing = PaymentPageDetector.diagnose(
+                    PaymentPage(
+                        packageName = PaymentApps.WECHAT,
+                        windowId = 303,
+                        activity = PaymentActivityRegistry.WECHAT_FRAMEWORK_RESULT,
+                        texts = listOf("${lead}待小王确认收款${trail}", "¥$amtStr", "完成"),
+                    ),
+                    nowMs = nowMs,
+                )
+                wxOutgoing.reason shouldBe "matched_expense"
+                wxOutgoing.match.shouldNotBeNull().direction shouldBe Direction.EXPENSE
+
+                // 2. Decorated status lines in Alipay (expense + income).
+                val aliExpense = PaymentPageDetector.diagnose(
+                    PaymentPage(
+                        packageName = PaymentApps.ALIPAY,
+                        windowId = 304,
+                        activity = "com.alipay.android.msp.ui.views.MspContainerActivity",
+                        texts = listOf("${lead}付款成功${trail}", "星河咖啡", "¥$amtStr", "完成"),
+                    ),
+                    nowMs = nowMs,
+                )
+                aliExpense.reason shouldBe "matched_expense"
+                aliExpense.match.shouldNotBeNull().amountCents shouldBe cents
+
+                val aliIncome = PaymentPageDetector.diagnose(
+                    PaymentPage(
+                        packageName = PaymentApps.ALIPAY,
+                        windowId = 305,
+                        activity = "com.alipay.android.msp.ui.views.MspContainerActivity",
+                        texts = listOf("${lead}收款成功${trail}", "已存入余额", "¥$amtStr"),
+                    ),
+                    nowMs = nowMs,
+                )
+                aliIncome.reason shouldBe "matched_income"
+                aliIncome.match.shouldNotBeNull().direction shouldBe Direction.INCOME
+
+                // 3. Decorated status lines in ABC Bank (expense + income).
+                val abcExpense = PaymentPageDetector.diagnose(
+                    PaymentPage(
+                        packageName = PaymentApps.ABC_BANK,
+                        windowId = 306,
+                        activity = "com.abchina.mbank.activity.WebActivity",
+                        texts = listOf("${lead}转账成功${trail}", "交易金额", "¥$amtStr"),
+                    ),
+                    nowMs = nowMs,
+                )
+                abcExpense.reason shouldBe "matched_expense"
+                abcExpense.match.shouldNotBeNull().amountCents shouldBe cents
+
+                val abcIncome = PaymentPageDetector.diagnose(
+                    PaymentPage(
+                        packageName = PaymentApps.ABC_BANK,
+                        windowId = 307,
+                        activity = "com.abchina.mbank.activity.WebActivity",
+                        texts = listOf("${lead}收款到账${trail}", "到账金额", "¥$amtStr"),
+                    ),
+                    nowMs = nowMs,
+                )
+                abcIncome.reason shouldBe "matched_income"
+                abcIncome.match.shouldNotBeNull().direction shouldBe Direction.INCOME
+
+                // 4. Bare 零钱通 (payment method or promo footer) MUST NOT block banner-occluded WeChat expense.
+                val occludedLqtPage = PaymentPage(
+                    packageName = PaymentApps.WECHAT,
+                    windowId = 308,
+                    activity = PaymentActivityRegistry.WECHAT_FRAMEWORK_RESULT,
+                    texts = listOf(
+                        "微信支付：已支付¥$amtStr",
+                        "星河咖啡",
+                        "¥$amtStr",
+                        lqtExpenseLine,
+                        "完成",
+                    ),
+                )
+                val occludedDiag = PaymentPageDetector.diagnose(occludedLqtPage, nowMs = nowMs)
+                occludedDiag.reason shouldBe "matched_expense"
+                occludedDiag.match.shouldNotBeNull().amountCents shouldBe cents
+
+                // 5. Bare 零钱通 promo line alone without real deposit phrase must NOT fake deposit marker for income.
+                val fakeIncomeDiag = PaymentPageDetector.diagnose(
+                    PaymentPage(
+                        packageName = PaymentApps.WECHAT,
+                        windowId = 309,
+                        activity = PaymentActivityRegistry.WECHAT_REMITTANCE_DETAIL,
+                        texts = listOf("你已收钱", "¥$amtStr", "零钱通年化收益1.85%"),
+                    ),
+                    nowMs = nowMs,
+                )
+                fakeIncomeDiag.reason shouldBe "no_deposit_marker"
+                fakeIncomeDiag.match.shouldBeNull()
+
+                // 6. Explicit deposit into 零钱通 STILL blocks occluded expense misclassification.
+                val realDepositOccluded = PaymentPage(
+                    packageName = PaymentApps.WECHAT,
+                    windowId = 310,
+                    activity = PaymentActivityRegistry.WECHAT_FRAMEWORK_RESULT,
+                    texts = listOf("好友消息", "星河咖啡", "¥$amtStr", realDepositLine, "完成"),
+                )
+                PaymentPageDetector.detect(realDepositOccluded, nowMs = nowMs, recentCashierTransition = true)
+                    .shouldBeNull()
+            }
+        }
 }

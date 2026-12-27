@@ -33,7 +33,8 @@ object OcrTextLexicon {
 
     val WECHAT_DEPOSIT_MARKERS = listOf(
         "已存入零钱", "存入零钱", "存入你的零钱", "进入零钱",
-        "查看零钱", "零钱明细", "零钱余额", "零钱通", "可直接消费",
+        "已存入零钱通", "存入零钱通", "进入零钱通", "已转入零钱通",
+        "查看零钱", "零钱明细", "零钱余额", "可直接消费",
     )
 
     val WECHAT_PENDING_RECEIPT_MARKERS = listOf(

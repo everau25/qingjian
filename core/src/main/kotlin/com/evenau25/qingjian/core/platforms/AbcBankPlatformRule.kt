@@ -161,7 +161,7 @@ object AbcBankPlatformRule : PaymentPlatformRule {
         if (prohibitedIndex >= 0) return DetectionDiagnostic(null, "bank_prohibited:$prohibitedIndex")
 
         val expenseSuccess = prepared.texts.any { value ->
-            val status = value.removePrefix("当前状态").removePrefix("交易状态").trimStart(':', '：')
+            val status = PlatformDetectionSupport.cleanStatusLine(value)
             status in abcExpenseStatuses || abcExpenseWithMessage.matches(status) ||
                 (abcAcceptedStatus.matches(status) && abcAcceptedContext.any(prepared.joined::contains))
         }
@@ -178,7 +178,7 @@ object AbcBankPlatformRule : PaymentPlatformRule {
         }
 
         val incomeSuccess = prepared.texts.any { value ->
-            val status = value.removePrefix("当前状态").removePrefix("交易状态").trimStart(':', '：')
+            val status = PlatformDetectionSupport.cleanStatusLine(value)
             status in abcIncomeStatuses || abcIncomeWithMessage.matches(status)
         }
         if (!incomeSuccess) return DetectionDiagnostic(null, "no_expense_status")

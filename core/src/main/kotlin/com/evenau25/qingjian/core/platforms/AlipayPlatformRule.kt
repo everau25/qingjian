@@ -234,7 +234,7 @@ object AlipayPlatformRule : PaymentPlatformRule {
         }
 
         val success = prepared.texts.any { value ->
-            val status = value.removePrefix("当前状态").removePrefix("交易状态").trimStart(':', '：')
+            val status = PlatformDetectionSupport.cleanStatusLine(value)
             status in PlatformDetectionSupport.successStatuses ||
                 PlatformDetectionSupport.successWithMessage.matches(status)
         }
@@ -286,7 +286,7 @@ object AlipayPlatformRule : PaymentPlatformRule {
         if (direction == Direction.INCOME) "支付宝收入" else "支付宝支出"
 
     private fun hasAlipayIncomeStatus(texts: List<String>): Boolean = texts.any { value ->
-        val status = value.removePrefix("当前状态").removePrefix("交易状态").trimStart(':', '：')
+        val status = PlatformDetectionSupport.cleanStatusLine(value)
         status in incomeStatuses || incomeWithMessage.matches(status)
     }
 
