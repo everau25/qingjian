@@ -6,11 +6,19 @@
  */
 package com.evenau25.qingjian.ui.state
 
+import android.content.Intent
 import android.view.WindowManager
+import com.evenau25.qingjian.CaptureAddPrefill
+import com.evenau25.qingjian.RawDeepLinkExtras
 import com.evenau25.qingjian.applySecureWindowFlag
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.pbt.SyntheticArbs
 import com.evenau25.qingjian.pbt.runBugProperty
+import com.evenau25.qingjian.resolveDeepLinkFromExtras
 import com.evenau25.qingjian.shouldApplyFlagSecure
+import com.evenau25.qingjian.shouldDispatchLaunchIntent
+import com.evenau25.qingjian.ui.nav.AppDeepLink
+import com.evenau25.qingjian.ui.nav.resolveOpenAddPrefill
 import io.kotest.common.ExperimentalKotest
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -341,6 +349,95 @@ class MainActivityAndUiFlowPolicyTest {
         val stateInIdx = source.indexOf(".stateIn(")
         (flowOnIdx > 0 && stateInIdx > flowOnIdx).shouldBeTrue()
     }
+
+    @Test
+    fun `P1-5 MainActivity consumes launch Intent only when savedInstanceState is null, strips extras, and defers prefill token until unlock`() =
+        runBugProperty(
+            bugId = "P1-5",
+            testName = "launch_intent_recreation_guard_and_deferred_prefill_token",
+        ) { config ->
+            // 1. Property test: shouldDispatchLaunchIntent is true iff savedInstanceState == null AND not from history.
+            checkAll(
+                config,
+                Arb.boolean(),
+                Arb.int(),
+            ) { hasSavedState, flags ->
+                val fromHistory = (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+                shouldDispatchLaunchIntent(hasSavedState, flags) shouldBe (!hasSavedState && !fromHistory)
+            }
+
+            // 2. resolveDeepLinkFromExtras defers prefillToken without eager consumption; resolveOpenAddPrefill consumes once on unlock.
+            var seq = 0L
+            val openAddLink = resolveDeepLinkFromExtras(
+                RawDeepLinkExtras(openAdd = true, prefillToken = 77L),
+            ) { ++seq }
+            openAddLink shouldBe AppDeepLink.OpenAdd(id = 1L, prefill = null, prefillToken = 77L)
+
+            val storedPrefill = CaptureAddPrefill(
+                type = TransactionKind.EXPENSE,
+                amountCents = 2_500L,
+                ledgerId = 1L,
+                categoryId = 2L,
+                accountId = 3L,
+                refundOfId = null,
+                merchant = "测试商户",
+                note = "",
+                occurredAtMs = 1_760_000_000_000L,
+            )
+            val consumedTokens = mutableListOf<Long>()
+            val resolved = resolveOpenAddPrefill(openAddLink as AppDeepLink.OpenAdd) { token ->
+                consumedTokens += token
+                if (token == 77L) storedPrefill else null
+            }
+            resolved shouldBe storedPrefill
+            consumedTokens shouldContainExactly listOf(77L)
+
+            // Direct prefill bypasses token lookup.
+            val directLink = AppDeepLink.OpenAdd(id = 2L, prefill = storedPrefill, prefillToken = 88L)
+            val consumedOnDirect = mutableListOf<Long>()
+            resolveOpenAddPrefill(directLink) { token -> consumedOnDirect += token; null } shouldBe storedPrefill
+            consumedOnDirect.shouldBeEmpty()
+
+            // Priority order: editTxId > openRootCenter > openAdd/prefillToken > null.
+            resolveDeepLinkFromExtras(RawDeepLinkExtras(editTxId = 9L, openRootCenter = true, openAdd = true)) { ++seq } shouldBe
+                AppDeepLink.EditTransaction(id = 2L, transactionId = 9L)
+            resolveDeepLinkFromExtras(RawDeepLinkExtras(openRootCenter = true, openAdd = true)) { ++seq } shouldBe
+                AppDeepLink.OpenRootCenter(id = 3L)
+            resolveDeepLinkFromExtras(RawDeepLinkExtras()) { ++seq } shouldBe null
+
+            val repoRoot = locateRepoRoot()
+            val mainActivitySrc = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/MainActivity.kt",
+            ).readText(Charsets.UTF_8)
+            val appRootSrc = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/nav/AppRoot.kt",
+            ).readText(Charsets.UTF_8)
+
+            // MainActivity.onCreate MUST only dispatch launch intent when savedInstanceState == null.
+            val onCreateStart = mainActivitySrc.indexOf("override fun onCreate(")
+            val onCreateEnd = mainActivitySrc.indexOf("setContent {", startIndex = onCreateStart)
+            val onCreatePrefix = mainActivitySrc.substring(onCreateStart, onCreateEnd)
+            onCreatePrefix shouldContain "savedInstanceState == null"
+            onCreatePrefix shouldContain "shouldDispatchLaunchIntent("
+
+            // MainActivity MUST clear one-shot extras after reading and MUST NOT consume prefill token early.
+            mainActivitySrc shouldContain "removeExtra(CaptureRuntimeHost.EXTRA_EDIT_TX_ID)"
+            mainActivitySrc shouldContain "removeExtra(CaptureRuntimeHost.EXTRA_OPEN_ROOT_CENTER)"
+            mainActivitySrc shouldContain "removeExtra(CaptureRuntimeHost.EXTRA_OPEN_ADD)"
+            mainActivitySrc shouldContain "removeExtra(QingJianApp.EXTRA_PREFILL_TOKEN)"
+            mainActivitySrc shouldNotContain "consumeCapturePrefill("
+            mainActivitySrc shouldContain "override fun onSaveInstanceState("
+
+            // AppRoot MUST consume prefillToken strictly after lockGate == AppLockUiGate.UNLOCKED.
+            val deepLinkEffectStart = appRootSrc.indexOf("LaunchedEffect(pendingDeepLink?.id, lockGate)")
+            val deepLinkEffectEnd = appRootSrc.indexOf("onConsumeDeepLink(link.id)", startIndex = deepLinkEffectStart)
+            val deepLinkEffectBody = appRootSrc.substring(deepLinkEffectStart, deepLinkEffectEnd)
+            val unlockGuardIdx = deepLinkEffectBody.indexOf("if (lockGate != AppLockUiGate.UNLOCKED) return@LaunchedEffect")
+            val consumeIdx = deepLinkEffectBody.indexOf("consumeCapturePrefill")
+            (unlockGuardIdx >= 0 && consumeIdx > unlockGuardIdx).shouldBeTrue()
+        }
 
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile

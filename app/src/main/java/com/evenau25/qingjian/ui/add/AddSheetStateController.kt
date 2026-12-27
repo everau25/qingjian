@@ -6,6 +6,7 @@
  */
 package com.evenau25.qingjian.ui.add
 
+import com.evenau25.qingjian.CaptureAddPrefill
 import com.evenau25.qingjian.core.bookkeeping.CalcKey
 import com.evenau25.qingjian.core.bookkeeping.CalcState
 import com.evenau25.qingjian.core.bookkeeping.CalculatorEngine
@@ -57,6 +58,7 @@ internal data class AddSheetFormState(
     val categoryEdited: Boolean = false,
     val accountEdited: Boolean = false,
     val editReviewStateOverride: TransactionReviewState? = null,
+    val activePrefill: CaptureAddPrefill? = null,
 ) {
     val loadedEdit: LoadedEditTransaction? get() = (editLoadState as? EditLoadState.Loaded)?.data
     val editingTx: Transaction? get() = loadedEdit?.transaction
@@ -136,7 +138,7 @@ internal class AddSheetStateController private constructor(
     fun onRefundOriginalResolved(loaded: LoadedRefundOriginal, categoriesById: Map<Long, Category>) {
         val cur = state
         val m = mergeAsyncLoadedRefundOriginal(
-            loaded, isEditRequest, request.prefill != null, cur.categoryId, cur.accountId,
+            loaded, isEditRequest, cur.activePrefill != null, cur.categoryId, cur.accountId,
             cur.merchant, cur.note, cur.refundAutoFill, cur.calcState.valueCents,
             cur.categoryEdited, cur.accountEdited, categoriesById,
         )
@@ -245,7 +247,7 @@ internal class AddSheetStateController private constructor(
         val err = validateAddSheetDraft(
             cents, cur.ledgerId, cur.kind, cur.accountId, cur.toAccountId, selectedRefundOrig,
             effectiveLedgerTxs, cur.loadedEdit, cur.calcState.error, privacyMask,
-            loadedRefundOriginal, isLoadingRefundOrig, request.prefill, cur.discountCents,
+            loadedRefundOriginal, isLoadingRefundOrig, cur.activePrefill, cur.discountCents,
             cur.editReviewStateOverride,
         )
         if (err != null) {
@@ -256,7 +258,7 @@ internal class AddSheetStateController private constructor(
             editingTx = cur.editingTx, ledgerId = cur.ledgerId, kind = cur.kind, amountCents = cents,
             categoryId = cur.categoryId, accountId = cur.accountId, toAccountId = cur.toAccountId,
             refundOfId = cur.refundOfId, merchantInput = cur.merchant, noteInput = cur.note,
-            occurredAtMs = cur.occurredAtMs, timeWasEditedByUser = cur.timeEdited, prefill = request.prefill,
+            occurredAtMs = cur.occurredAtMs, timeWasEditedByUser = cur.timeEdited, prefill = cur.activePrefill,
             refundOrig = selectedRefundOrig, categoriesById = categoriesById,
             discountCents = cur.discountCents, editReviewStateOverride = cur.editReviewStateOverride,
             newUidProvider = newUidProvider,
@@ -280,6 +282,7 @@ internal class AddSheetStateController private constructor(
                     saving = false, calcState = nextCalc, merchant = "", note = "", discountCents = 0L, refundOfId = r.refundOfId,
                     refundSelectionEpoch = r.refundSelectionEpoch, ledgerTxsReloadSeq = r.ledgerTxsReloadSeq,
                     refundAutoFill = r.refundAutoFill, draftBannerVisible = false, categoryEdited = false, accountEdited = false,
+                    activePrefill = null,
                 ) }
                 false
             },
@@ -334,6 +337,7 @@ internal class AddSheetStateController private constructor(
                 ledgerId = init.ledgerId, refundOfId = init.refundOfId, merchant = init.merchant, note = init.note,
                 discountCents = init.discountCents, refundAutoFill = init.refundAutoFill, occurredAtMs = init.occurredAtMs,
                 draftBannerVisible = restoredDraft != null, categoryEdited = restoredDraft != null, accountEdited = restoredDraft != null,
+                activePrefill = request.prefill,
             )
             return AddSheetStateController(request, engine, initialState, draftStorage, onStateChanged)
         }

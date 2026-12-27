@@ -81,6 +81,36 @@ internal fun resolveAllowedBiometricAuthenticators(
     return null
 }
 
+/** Raw deep-link extras snapshot extracted from a launch/new [Intent] or saved instance state. */
+internal data class RawDeepLinkExtras(
+    val editTxId: Long = -1L,
+    val openRootCenter: Boolean = false,
+    val openAdd: Boolean = false,
+    val prefillToken: Long = -1L,
+)
+
+/** Returns `true` only for a genuine fresh launch intent (never on config recreation or Recents replay). */
+internal fun shouldDispatchLaunchIntent(
+    hasSavedInstanceState: Boolean,
+    intentFlags: Int,
+): Boolean = !hasSavedInstanceState &&
+    (intentFlags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+
+/** Maps extracted deep-link extras into a one-shot [AppDeepLink] without consuming any prefill token yet. */
+internal fun resolveDeepLinkFromExtras(
+    extras: RawDeepLinkExtras,
+    nextId: () -> Long,
+): AppDeepLink? = when {
+    extras.editTxId > 0L -> AppDeepLink.EditTransaction(nextId(), extras.editTxId)
+    extras.openRootCenter -> AppDeepLink.OpenRootCenter(nextId())
+    extras.openAdd || extras.prefillToken > 0L -> AppDeepLink.OpenAdd(
+        id = nextId(),
+        prefill = null,
+        prefillToken = extras.prefillToken.takeIf { it > 0L },
+    )
+    else -> null
+}
+
 /**
  * Single [ComponentActivity] host (no `FragmentActivity` or `androidx.biometric`).
  * Drives edge-to-edge system bar luminance strictly from [resolveIsAppDark], routes deep-link
@@ -100,7 +130,15 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         syncSecureWindowFlag(qingJianApp.preferencesRepository.current.biometricLockEnabled)
-        dispatchIntent(intent)
+        if (savedInstanceState == null) {
+            if (shouldDispatchLaunchIntent(hasSavedInstanceState = false, intentFlags = intent?.flags ?: 0)) {
+                dispatchIntent(intent)
+            } else {
+                clearDeepLinkExtras(intent)
+            }
+        } else {
+            restorePendingDeepLink(savedInstanceState)?.let { pendingDeepLink.value = it }
+        }
 
         setContent {
             val app = qingJianApp
@@ -171,6 +209,24 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         dispatchIntent(intent)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        when (val link = pendingDeepLink.value) {
+            is AppDeepLink.EditTransaction -> {
+                outState.putString(STATE_PENDING_DEEP_LINK_KIND, DEEP_LINK_KIND_EDIT)
+                outState.putLong(STATE_PENDING_DEEP_LINK_TX_ID, link.transactionId)
+            }
+            is AppDeepLink.OpenRootCenter -> {
+                outState.putString(STATE_PENDING_DEEP_LINK_KIND, DEEP_LINK_KIND_ROOT_CENTER)
+            }
+            is AppDeepLink.OpenAdd -> {
+                outState.putString(STATE_PENDING_DEEP_LINK_KIND, DEEP_LINK_KIND_OPEN_ADD)
+                link.prefillToken?.let { outState.putLong(STATE_PENDING_DEEP_LINK_PREFILL_TOKEN, it) }
+            }
+            null -> Unit
+        }
     }
 
     override fun onStart() {
@@ -273,21 +329,39 @@ class MainActivity : ComponentActivity() {
 
     private fun dispatchIntent(intent: Intent?) {
         if (intent == null) return
-        val editTxId = intent.getLongExtra(CaptureRuntimeHost.EXTRA_EDIT_TX_ID, -1L)
-        val openRootCenter = intent.getBooleanExtra(CaptureRuntimeHost.EXTRA_OPEN_ROOT_CENTER, false)
-        val openAdd = intent.getBooleanExtra(CaptureRuntimeHost.EXTRA_OPEN_ADD, false)
-        val prefillToken = intent.getLongExtra(QingJianApp.EXTRA_PREFILL_TOKEN, -1L)
-        val prefill = if (prefillToken > 0L) qingJianApp.consumeCapturePrefill(prefillToken) else null
-
-        val link = when {
-            editTxId > 0L -> AppDeepLink.EditTransaction(deepLinkSeq.incrementAndGet(), editTxId)
-            openRootCenter -> AppDeepLink.OpenRootCenter(deepLinkSeq.incrementAndGet())
-            openAdd || prefill != null -> AppDeepLink.OpenAdd(deepLinkSeq.incrementAndGet(), prefill)
-            else -> null
-        }
-        if (link != null) {
+        val extras = RawDeepLinkExtras(
+            editTxId = intent.getLongExtra(CaptureRuntimeHost.EXTRA_EDIT_TX_ID, -1L),
+            openRootCenter = intent.getBooleanExtra(CaptureRuntimeHost.EXTRA_OPEN_ROOT_CENTER, false),
+            openAdd = intent.getBooleanExtra(CaptureRuntimeHost.EXTRA_OPEN_ADD, false),
+            prefillToken = intent.getLongExtra(QingJianApp.EXTRA_PREFILL_TOKEN, -1L),
+        )
+        clearDeepLinkExtras(intent)
+        resolveDeepLinkFromExtras(extras) { deepLinkSeq.incrementAndGet() }?.let { link ->
             pendingDeepLink.value = link
         }
+    }
+
+    private fun clearDeepLinkExtras(intent: Intent?) {
+        if (intent == null) return
+        intent.removeExtra(CaptureRuntimeHost.EXTRA_EDIT_TX_ID)
+        intent.removeExtra(CaptureRuntimeHost.EXTRA_OPEN_ROOT_CENTER)
+        intent.removeExtra(CaptureRuntimeHost.EXTRA_OPEN_ADD)
+        intent.removeExtra(QingJianApp.EXTRA_PREFILL_TOKEN)
+    }
+
+    private fun restorePendingDeepLink(savedInstanceState: Bundle): AppDeepLink? {
+        val extras = when (savedInstanceState.getString(STATE_PENDING_DEEP_LINK_KIND)) {
+            DEEP_LINK_KIND_EDIT -> RawDeepLinkExtras(
+                editTxId = savedInstanceState.getLong(STATE_PENDING_DEEP_LINK_TX_ID, -1L),
+            )
+            DEEP_LINK_KIND_ROOT_CENTER -> RawDeepLinkExtras(openRootCenter = true)
+            DEEP_LINK_KIND_OPEN_ADD -> RawDeepLinkExtras(
+                openAdd = true,
+                prefillToken = savedInstanceState.getLong(STATE_PENDING_DEEP_LINK_PREFILL_TOKEN, -1L),
+            )
+            else -> return null
+        }
+        return resolveDeepLinkFromExtras(extras) { deepLinkSeq.incrementAndGet() }
     }
 
     private fun resolvePlatformAuthenticators(): Int? {
@@ -346,5 +420,11 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private val nextActivityInstanceId = AtomicLong(0L)
+        private const val STATE_PENDING_DEEP_LINK_KIND = "pending_deep_link_kind"
+        private const val STATE_PENDING_DEEP_LINK_TX_ID = "pending_deep_link_tx_id"
+        private const val STATE_PENDING_DEEP_LINK_PREFILL_TOKEN = "pending_deep_link_prefill_token"
+        private const val DEEP_LINK_KIND_EDIT = "edit"
+        private const val DEEP_LINK_KIND_ROOT_CENTER = "root_center"
+        private const val DEEP_LINK_KIND_OPEN_ADD = "open_add"
     }
 }

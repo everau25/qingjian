@@ -8,6 +8,7 @@ package com.evenau25.qingjian.ui.add
 
 import com.evenau25.qingjian.CaptureAddPrefill
 import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.CalcKey
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
@@ -428,6 +429,120 @@ class AddSheetStateControllerTest {
         ctrlKeepExp.onSaveResult(Result.success(savedTx), keepOpen = true, privacyMask = false).shouldBeFalse()
         ctrlKeepExp.state.refundSelectionEpoch shouldBe 1L
         ctrlKeepExp.state.ledgerTxsReloadSeq shouldBe 0L
+    }
+
+    @Test
+    fun `P1-5 keepOpen clears OCR prefill provenance so subsequent manual entry never inherits previous source, identities, or reviewState`() {
+        val ocrPrefill = CaptureAddPrefill(
+            type = TransactionKind.EXPENSE,
+            amountCents = 3_800L,
+            ledgerId = ledgerA.id,
+            categoryId = catFood.id,
+            accountId = accCash.id,
+            refundOfId = null,
+            merchant = "星巴克",
+            note = "自动识别",
+            occurredAtMs = nowMs,
+            reviewState = TransactionReviewState.POSTED,
+            source = TransactionSource.OCR,
+            origin = "payment_auto:com.tencent.mm",
+            externalTxId = "wx-420000123456",
+            externalRefundId = null,
+            timeExplicit = false,
+            identities = listOf(TransactionIdentity("wechat", "wx-420000123456")),
+            discountCents = 500L,
+        )
+        val ctrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 25L, prefill = ocrPrefill),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+
+        // First submission retains OCR prefill provenance faithfully.
+        val firstReady = ctrl.prepareSubmit(categoriesById = catsById, newUidProvider = { "uid-ocr-1" })
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        firstReady.draft.source shouldBe TransactionSource.OCR
+        firstReady.draft.origin shouldBe "payment_auto:com.tencent.mm"
+        firstReady.draft.externalTxId shouldBe "wx-420000123456"
+        firstReady.draft.identities shouldBe listOf(TransactionIdentity("wechat", "wx-420000123456"))
+        firstReady.draft.timeExplicit.shouldBeFalse()
+        firstReady.draft.discountCents shouldBe 500L
+
+        // User taps "保存并再记一笔" (keepOpen = true) -> MUST clear previous OCR prefill completely.
+        val savedFirst = sampleTx(id = 201L, amountCents = 3_800L)
+        ctrl.onSaveResult(Result.success(savedFirst), keepOpen = true, privacyMask = false).shouldBeFalse()
+        ctrl.state.calcState.valueCents shouldBe 0L
+        ctrl.state.merchant shouldBe ""
+        ctrl.state.note shouldBe ""
+        ctrl.state.discountCents shouldBe 0L
+
+        // Second entry is a fresh manual expense -> MUST NOT inherit OCR source/origin/txId/identities/timeExplicit=false.
+        listOf(CalcKey.D1, CalcKey.D2).forEach(ctrl::onCalcKey)
+        ctrl.onMerchantChange("楼下包子铺")
+        val secondReady = ctrl.prepareSubmit(categoriesById = catsById, newUidProvider = { "uid-manual-2" })
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        secondReady.draft.source shouldBe TransactionSource.MANUAL
+        secondReady.draft.origin shouldBe ""
+        secondReady.draft.externalTxId.shouldBeNull()
+        secondReady.draft.externalRefundId.shouldBeNull()
+        secondReady.draft.identities shouldBe emptyList()
+        secondReady.draft.timeExplicit.shouldBeTrue()
+        secondReady.draft.reviewState shouldBe TransactionReviewState.POSTED
+        secondReady.draft.discountCents shouldBe 0L
+
+        // Also verify REFUND OCR prefill (REVIEW + externalRefundId) clears on keepOpen = true.
+        val reviewOrig = sampleTx(id = 310L, amountCents = 5_000L, reviewState = TransactionReviewState.REVIEW)
+        val postedOrig = sampleTx(id = 311L, amountCents = 5_000L, reviewState = TransactionReviewState.POSTED)
+        val refundPrefill = CaptureAddPrefill(
+            type = TransactionKind.REFUND,
+            amountCents = 2_000L,
+            ledgerId = ledgerA.id,
+            categoryId = catFood.id,
+            accountId = accCash.id,
+            refundOfId = reviewOrig.id,
+            merchant = "星巴克",
+            note = "退款",
+            occurredAtMs = nowMs,
+            reviewState = TransactionReviewState.REVIEW,
+            source = TransactionSource.NOTIFICATION,
+            origin = "bank_notify:cmb.pb",
+            externalTxId = "bank-tx-1",
+            externalRefundId = "bank-ref-1",
+            timeExplicit = false,
+        )
+        val refundCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 26L, prefill = refundPrefill),
+            mainState = sampleState(listOf(reviewOrig, postedOrig)),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        val ref1 = refundCtrl.prepareSubmit(
+            selectedRefundOrig = reviewOrig,
+            effectiveLedgerTxs = listOf(reviewOrig, postedOrig),
+            categoriesById = catsById,
+            newUidProvider = { "uid-ref-1" },
+        ).shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        ref1.draft.reviewState shouldBe TransactionReviewState.REVIEW
+        ref1.draft.externalRefundId shouldBe "bank-ref-1"
+
+        refundCtrl.onSaveResult(Result.success(sampleTx(id = 202L, type = TransactionKind.REFUND)), keepOpen = true, privacyMask = false)
+            .shouldBeFalse()
+        refundCtrl.onSelectRefundOriginal(postedOrig, remainingCents = 1_500L)
+        val ref2 = refundCtrl.prepareSubmit(
+            selectedRefundOrig = postedOrig,
+            effectiveLedgerTxs = listOf(reviewOrig, postedOrig),
+            categoriesById = catsById,
+            newUidProvider = { "uid-ref-2" },
+        ).shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        ref2.draft.source shouldBe TransactionSource.MANUAL
+        ref2.draft.origin shouldBe ""
+        ref2.draft.externalTxId.shouldBeNull()
+        ref2.draft.externalRefundId.shouldBeNull()
+        ref2.draft.reviewState shouldBe TransactionReviewState.POSTED
+        ref2.draft.timeExplicit.shouldBeTrue()
     }
 
     @Test

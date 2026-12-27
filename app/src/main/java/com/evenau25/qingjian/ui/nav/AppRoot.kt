@@ -91,10 +91,19 @@ import kotlinx.coroutines.withContext
 /** Deep-link intents delivered from notifications or floating overlay. */
 sealed interface AppDeepLink {
     val id: Long
-    data class OpenAdd(override val id: Long, val prefill: CaptureAddPrefill? = null) : AppDeepLink
+    data class OpenAdd(
+        override val id: Long,
+        val prefill: CaptureAddPrefill? = null,
+        val prefillToken: Long? = null,
+    ) : AppDeepLink
     data class EditTransaction(override val id: Long, val transactionId: Long) : AppDeepLink
     data class OpenRootCenter(override val id: Long) : AppDeepLink
 }
+
+internal fun resolveOpenAddPrefill(
+    link: AppDeepLink.OpenAdd,
+    consumeToken: (Long) -> CaptureAddPrefill?,
+): CaptureAddPrefill? = link.prefill ?: link.prefillToken?.let(consumeToken)
 
 private const val TAB_ANIM_MS = 220
 private const val SUBPAGE_ANIM_MS = 260
@@ -190,7 +199,9 @@ fun AppRoot(
         if (lockGate != AppLockUiGate.UNLOCKED) return@LaunchedEffect
         val link = pendingDeepLink ?: return@LaunchedEffect
         when (link) {
-            is AppDeepLink.OpenAdd -> viewModel.openAddSheet(prefill = link.prefill)
+            is AppDeepLink.OpenAdd -> viewModel.openAddSheet(
+                prefill = resolveOpenAddPrefill(link, app::consumeCapturePrefill),
+            )
             is AppDeepLink.EditTransaction -> viewModel.openAddSheet(editTxId = link.transactionId)
             is AppDeepLink.OpenRootCenter -> navController.navigate(RootCenterRoute) { launchSingleTop = true }
         }
