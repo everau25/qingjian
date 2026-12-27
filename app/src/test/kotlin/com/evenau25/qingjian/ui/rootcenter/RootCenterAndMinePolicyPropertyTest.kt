@@ -142,6 +142,72 @@ class RootCenterAndMinePolicyPropertyTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
+    fun `P1-2 AppPreferencesRepository setters publish current snapshot synchronously before collector drains and resist stale emissions`() =
+        runTest {
+            val backingStore = object : DataStore<Preferences> {
+                private val mutex = Mutex()
+                private val state = MutableStateFlow(emptyPreferences())
+                override val data: Flow<Preferences> = state
+                override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences =
+                    mutex.withLock {
+                        val updated = transform(state.value)
+                        state.value = updated
+                        updated
+                    }
+            }
+            // Do NOT advance backgroundScope collector (`runCurrent()` intentionally omitted):
+            // callers reading `repo.current` right after `set*` (e.g. `syncRootService` / `stopOrSyncRootService`)
+            // MUST observe the freshly persisted value immediately without waiting for async flow collection.
+            val repo = AppPreferencesRepository(dataStore = backingStore, scope = backgroundScope)
+
+            repo.setAutoBookkeepingEnabled(true)
+            repo.current.autoBookkeepingEnabled.shouldBeTrue()
+            repo.isLoaded.value.shouldBeTrue()
+
+            repo.setBankNotifyEnabled(false)
+            repo.current.bankNotifyEnabled.shouldBeFalse()
+
+            val alipayPkg = com.evenau25.qingjian.core.PaymentApps.allPackageNames.first()
+            repo.setPaymentAppEnabled(alipayPkg, false)
+            repo.current.enabledPaymentApps shouldNotContain alipayPkg
+
+            repo.setEnabledPaymentApps(setOf(alipayPkg))
+            repo.current.enabledPaymentApps shouldBe setOf(alipayPkg)
+
+            repo.setBankNotifyAppEnabled(BankNotificationApp.ABC.id, false)
+            repo.current.enabledBankNotifyIds shouldNotContain BankNotificationApp.ABC.id
+
+            repo.updateEnabledBankNotifyIds { current ->
+                computeBankNotifyToggleAllIds(current, enableAllDefaults = false)
+            }
+            repo.current.enabledBankNotifyIds shouldBe emptySet()
+
+            repo.setOverlayCountdownSec(8)
+            repo.current.overlayCountdownSec shouldBe 8
+
+            repo.setFeedbackStyle(FeedbackStyle.LIVE_ONLY)
+            repo.current.feedbackStyle shouldBe FeedbackStyle.LIVE_ONLY
+
+            // After background collector finally drains, state MUST remain at the latest committed values.
+            runCurrent()
+            repo.current.autoBookkeepingEnabled.shouldBeTrue()
+            repo.current.bankNotifyEnabled.shouldBeFalse()
+            repo.current.enabledPaymentApps shouldBe setOf(alipayPkg)
+            repo.current.enabledBankNotifyIds shouldBe emptySet()
+            repo.current.overlayCountdownSec shouldBe 8
+            repo.current.feedbackStyle shouldBe FeedbackStyle.LIVE_ONLY
+
+            // External writer (e.g. DataStoreAppLockRepository setting biometric_lock_enabled) still propagates via collector.
+            val lockKey = androidx.datastore.preferences.core.booleanPreferencesKey("biometric_lock_enabled")
+            backingStore.updateData { prefs ->
+                prefs.toMutablePreferences().apply { this[lockKey] = true }.toPreferences()
+            }
+            runCurrent()
+            repo.current.biometricLockEnabled.shouldBeTrue()
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
     fun `U-3 AppPreferencesRepository smoothly upgrades catalog v2 to v3 enabling JD and PDD without enabling WeChat or reverting user disables`() =
         runTest {
             val v2IdsKey = androidx.datastore.preferences.core.stringSetPreferencesKey("enabled_bank_notify_ids")

@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -33,7 +34,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 
 val Context.qingJianPreferencesDataStore: DataStore<Preferences> by preferencesDataStore(
     name = AppPreferencesRepository.STORE_NAME,
@@ -55,17 +59,32 @@ class AppPreferencesRepository(
     private val _isLoaded = MutableStateFlow(false)
     val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
 
+    private val editMutex = Mutex()
+    private val publishLock = Any()
+    private val editEpoch = AtomicLong(0L)
+
     init {
         scope.launch {
+            var seenEpoch = editEpoch.get()
             dataStore.data
                 .catch { error ->
                     if (error is IOException) emit(emptyPreferences()) else throw error
                 }
-                .map(::toSnapshot)
-                .collect { snapshot ->
-                    _state.value = snapshot
-                    _isLoaded.value = true
-                    writeSyncMirror(snapshot)
+                .collect { prefs ->
+                    editMutex.withLock {
+                        val currentEpoch = editEpoch.get()
+                        val effectivePrefs = if (currentEpoch != seenEpoch) {
+                            seenEpoch = currentEpoch
+                            dataStore.data
+                                .catch { error ->
+                                    if (error is IOException) emit(emptyPreferences()) else throw error
+                                }
+                                .first()
+                        } else {
+                            prefs
+                        }
+                        publishSnapshot(toSnapshot(effectivePrefs))
+                    }
                 }
         }
     }
@@ -77,16 +96,35 @@ class AppPreferencesRepository(
     /** Suspends until the first persisted DataStore snapshot has been read from disk. */
     suspend fun awaitLoaded(): AppPreferences {
         if (_isLoaded.value) return _state.value
-        val snapshot = dataStore.data
-            .catch { error ->
-                if (error is IOException) emit(emptyPreferences()) else throw error
-            }
-            .map(::toSnapshot)
-            .first()
-        _state.value = snapshot
-        _isLoaded.value = true
-        writeSyncMirror(snapshot)
-        return snapshot
+        return editMutex.withLock {
+            if (_isLoaded.value) return@withLock _state.value
+            val snapshot = dataStore.data
+                .catch { error ->
+                    if (error is IOException) emit(emptyPreferences()) else throw error
+                }
+                .map(::toSnapshot)
+                .first()
+            publishSnapshot(snapshot)
+            snapshot
+        }
+    }
+
+    private fun publishSnapshot(snapshot: AppPreferences) {
+        synchronized(publishLock) {
+            _state.value = snapshot
+            _isLoaded.value = true
+            writeSyncMirror(snapshot)
+        }
+    }
+
+    private suspend inline fun editAndPublish(
+        crossinline transform: (MutablePreferences) -> Unit,
+    ): AppPreferences = editMutex.withLock {
+        editEpoch.incrementAndGet()
+        val updated = dataStore.edit { prefs -> transform(prefs) }
+        val snapshot = toSnapshot(updated)
+        publishSnapshot(snapshot)
+        snapshot
     }
 
     private fun writeSyncMirror(snapshot: AppPreferences) {
@@ -98,38 +136,38 @@ class AppPreferencesRepository(
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
-        dataStore.edit { it[KEY_THEME_MODE] = mode.name }
+        editAndPublish { it[KEY_THEME_MODE] = mode.name }
     }
 
     suspend fun setPrivacyMaskEnabled(enabled: Boolean) {
-        dataStore.edit { it[KEY_PRIVACY_MASK] = enabled }
+        editAndPublish { it[KEY_PRIVACY_MASK] = enabled }
     }
 
     suspend fun setWeekStartDay(day: WeekStartDay) {
-        dataStore.edit { it[KEY_WEEK_START_DAY] = day.name }
+        editAndPublish { it[KEY_WEEK_START_DAY] = day.name }
     }
 
     suspend fun setMonthBudgetStartDay(day: Int) {
         val safe = AppPreferences.normalizeMonthBudgetStartDay(day)
-        dataStore.edit { it[KEY_MONTH_BUDGET_START_DAY] = safe }
+        editAndPublish { it[KEY_MONTH_BUDGET_START_DAY] = safe }
     }
 
     suspend fun setActiveLedgerId(ledgerId: Long) {
-        dataStore.edit { it[KEY_ACTIVE_LEDGER_ID] = ledgerId.coerceAtLeast(0L) }
+        editAndPublish { it[KEY_ACTIVE_LEDGER_ID] = ledgerId.coerceAtLeast(0L) }
     }
 
     suspend fun setAutoBookkeepingEnabled(enabled: Boolean) {
-        dataStore.edit { it[KEY_AUTO_BOOKKEEPING] = enabled }
+        editAndPublish { it[KEY_AUTO_BOOKKEEPING] = enabled }
     }
 
     suspend fun setEnabledPaymentApps(packageNames: Set<String>) {
         val allowed = packageNames.filterTo(LinkedHashSet()) { it in PaymentApps.allPackageNames }
-        dataStore.edit { it[KEY_ENABLED_PAYMENT_APPS] = allowed }
+        editAndPublish { it[KEY_ENABLED_PAYMENT_APPS] = allowed }
     }
 
     suspend fun setPaymentAppEnabled(packageName: String, enabled: Boolean) {
         if (packageName !in PaymentApps.allPackageNames) return
-        dataStore.edit { prefs ->
+        editAndPublish { prefs ->
             val currentSet = readEnabledPaymentApps(prefs).toMutableSet()
             if (enabled) currentSet += packageName else currentSet -= packageName
             prefs[KEY_ENABLED_PAYMENT_APPS] = currentSet
@@ -137,46 +175,46 @@ class AppPreferencesRepository(
     }
 
     suspend fun setBootAutoRestoreEnabled(enabled: Boolean) {
-        _state.update { it.copy(bootAutoRestoreEnabled = enabled) }
-        writeSyncMirror(_state.value)
-        dataStore.edit { it[KEY_BOOT_AUTO_RESTORE] = enabled }
+        editAndPublish { it[KEY_BOOT_AUTO_RESTORE] = enabled }
     }
 
     fun setBootAutoRestoreEnabledAsync(enabled: Boolean) {
-        _state.update { it.copy(bootAutoRestoreEnabled = enabled) }
-        writeSyncMirror(_state.value)
+        synchronized(publishLock) {
+            _state.update { it.copy(bootAutoRestoreEnabled = enabled) }
+            writeSyncMirror(_state.value)
+        }
         scope.launch {
-            runCatching { dataStore.edit { it[KEY_BOOT_AUTO_RESTORE] = enabled } }
+            runCatching { setBootAutoRestoreEnabled(enabled) }
         }
     }
 
     suspend fun setOverlayCountdownSec(seconds: Int) {
         val safe = AppPreferences.normalizeCountdownSec(seconds)
-        dataStore.edit { it[KEY_OVERLAY_COUNTDOWN_SEC] = safe }
+        editAndPublish { it[KEY_OVERLAY_COUNTDOWN_SEC] = safe }
     }
 
     suspend fun setFeedbackStyle(style: FeedbackStyle) {
-        dataStore.edit { it[KEY_FEEDBACK_STYLE] = style.name }
+        editAndPublish { it[KEY_FEEDBACK_STYLE] = style.name }
     }
 
     suspend fun setAutoCaptureLedgerId(ledgerId: Long) {
-        dataStore.edit { it[KEY_AUTO_CAPTURE_LEDGER_ID] = ledgerId.coerceAtLeast(0L) }
+        editAndPublish { it[KEY_AUTO_CAPTURE_LEDGER_ID] = ledgerId.coerceAtLeast(0L) }
     }
 
     suspend fun setBankNotifyEnabled(enabled: Boolean) {
-        dataStore.edit { it[KEY_BANK_NOTIFY_ENABLED] = enabled }
+        editAndPublish { it[KEY_BANK_NOTIFY_ENABLED] = enabled }
     }
 
     suspend fun setEnabledBankNotifyIds(ids: Set<String>) {
         val valid = ids.filterTo(LinkedHashSet()) { BankNotificationApp.byId(it) != null }
-        dataStore.edit {
+        editAndPublish {
             it[KEY_ENABLED_BANK_NOTIFY_IDS] = valid
             it[KEY_NOTIFY_CATALOG_VERSION] = BankNotificationApp.CATALOG_VERSION
         }
     }
 
     suspend fun updateEnabledBankNotifyIds(transform: (Set<String>) -> Set<String>) {
-        dataStore.edit { prefs ->
+        editAndPublish { prefs ->
             val currentSet = readEnabledBankNotifyIds(prefs)
             val updated = transform(currentSet).filterTo(LinkedHashSet()) { BankNotificationApp.byId(it) != null }
             prefs[KEY_ENABLED_BANK_NOTIFY_IDS] = updated
@@ -186,7 +224,7 @@ class AppPreferencesRepository(
 
     suspend fun setBankNotifyAppEnabled(bankId: String, enabled: Boolean) {
         if (BankNotificationApp.byId(bankId) == null) return
-        dataStore.edit { prefs ->
+        editAndPublish { prefs ->
             val currentSet = readEnabledBankNotifyIds(prefs).toMutableSet()
             if (enabled) currentSet += bankId else currentSet -= bankId
             prefs[KEY_ENABLED_BANK_NOTIFY_IDS] = currentSet
@@ -195,11 +233,11 @@ class AppPreferencesRepository(
     }
 
     suspend fun setDebugIncludeSanitizedText(enabled: Boolean) {
-        dataStore.edit { it[KEY_DEBUG_INCLUDE_TEXT] = enabled }
+        editAndPublish { it[KEY_DEBUG_INCLUDE_TEXT] = enabled }
     }
 
     suspend fun setDebugShowFloatingPill(enabled: Boolean) {
-        dataStore.edit { it[KEY_DEBUG_SHOW_PILL] = enabled }
+        editAndPublish { it[KEY_DEBUG_SHOW_PILL] = enabled }
     }
 
     private fun toSnapshot(prefs: Preferences): AppPreferences = AppPreferences(

@@ -70,6 +70,8 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
     override val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     override val clock: ClockPort = AndroidClockPort
     internal val relockTracker: BackgroundRelockTracker = BackgroundRelockTracker()
+    internal val coldStartAutoHeal: ColdStartAutoHealCoordinator = ColdStartAutoHealCoordinator()
+    private val rootServiceSyncLock = Any()
 
     lateinit var crashLogStore: CrashLogStore
         private set
@@ -285,7 +287,11 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
                 } catch (_: Throwable) {
                     Unit
                 }
-                refreshRootHealth()
+                if (coldStartAutoHeal.onDatabaseReady()) {
+                    runResumeAutoHeal()
+                } else {
+                    refreshRootHealth()
+                }
             } finally {
                 pendingSignal?.complete(Unit)
             }
@@ -397,6 +403,19 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         }
     }
 
+    internal fun onMainActivityResumed(instanceId: Long): Boolean =
+        coldStartAutoHeal.onActivityResumed(instanceId)
+
+    internal fun onMainActivityPaused(instanceId: Long) =
+        coldStartAutoHeal.onActivityPaused(instanceId)
+
+    internal suspend fun runResumeAutoHeal() {
+        if (!isDatabaseAvailable) return
+        runCatching { preferencesRepository.awaitLoaded() }.onFailure { if (it is CancellationException) throw it }
+        runCatching { RootPrivilegeManager(this).tryAutoHealOnResume() }
+        refreshRootHealth()
+    }
+
     fun setAutoBookkeepingEnabled(enabled: Boolean) {
         applicationScope.launch(Dispatchers.IO) {
             if (!enabled) {
@@ -404,32 +423,25 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
                 captureQueue.cancelAutomatic()
             }
             preferencesRepository.setAutoBookkeepingEnabled(enabled)
-            if (enabled) syncRootService() else stopOrSyncRootService()
+            stopOrSyncRootService()
         }
     }
 
-    fun syncRootService(): Boolean {
+    fun syncRootService(): Boolean = stopOrSyncRootService()
+
+    fun stopOrSyncRootService(): Boolean = synchronized(rootServiceSyncLock) {
         if (!isDatabaseAvailable) return false
-        val started = RootCaptureService.sync(this)
-        if (settingsSnapshot().anyCaptureEnabled) {
-            alarmScheduler.scheduleRootGuardPiggybackCheck()
-        } else {
-            alarmScheduler.cancelRootGuardPiggybackCheck()
-        }
-        refreshRootHealth()
-        return started
-    }
-
-    fun stopOrSyncRootService() {
-        if (!isDatabaseAvailable) return
-        if (settingsSnapshot().anyCaptureEnabled) {
-            RootCaptureService.sync(this)
-            alarmScheduler.scheduleRootGuardPiggybackCheck()
+        val started = if (settingsSnapshot().anyCaptureEnabled) {
+            RootCaptureService.sync(this).also {
+                alarmScheduler.scheduleRootGuardPiggybackCheck()
+            }
         } else {
             RootCaptureService.stop(this)
             alarmScheduler.cancelRootGuardPiggybackCheck()
+            false
         }
         refreshRootHealth()
+        started
     }
 
     fun refreshRootHealth() {

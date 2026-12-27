@@ -230,7 +230,7 @@ fun RootCenterScreen(
                                 app.captureQueue.cancelAutomatic(pkg)
                             }
                             prefsRepo.setPaymentAppEnabled(pkg, enabled)
-                            app.syncRootService()
+                            app.stopOrSyncRootService()
                         }
                     },
                     onToggleAll = { enableAll ->
@@ -240,7 +240,7 @@ fun RootCenterScreen(
                                 app.captureQueue.cancelAutomatic()
                             }
                             prefsRepo.setEnabledPaymentApps(if (enableAll) PaymentApps.allPackageNames else emptySet())
-                            app.syncRootService()
+                            app.stopOrSyncRootService()
                         }
                     },
                 )

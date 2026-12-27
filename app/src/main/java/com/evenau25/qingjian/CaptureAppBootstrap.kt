@@ -86,6 +86,47 @@ internal fun buildCaptureAddPrefill(
 }
 
 /**
+ * Thread-safe state machine reconciling foreground Activity resume with asynchronous Room DB open
+ * so cold-start `tryAutoHealOnResume()` is never dropped when `MainActivity.onResume()` runs
+ * before `QingJianDataLayer.openGuarded` finishes, while preventing background-only cold starts
+ * (Boot/Watchdog/Recurring receivers) from issuing foreground-only FGS starts.
+ */
+internal class ColdStartAutoHealCoordinator {
+    private val lock = Any()
+    private var databaseReady: Boolean = false
+    private var pendingOnReady: Boolean = false
+    private val resumedInstances = LinkedHashSet<Long>()
+
+    fun onActivityResumed(instanceId: Long): Boolean = synchronized(lock) {
+        resumedInstances.add(instanceId)
+        if (databaseReady) {
+            pendingOnReady = false
+            true
+        } else {
+            pendingOnReady = true
+            false
+        }
+    }
+
+    fun onActivityPaused(instanceId: Long) = synchronized(lock) {
+        resumedInstances.remove(instanceId)
+        if (resumedInstances.isEmpty()) {
+            pendingOnReady = false
+        }
+    }
+
+    fun onDatabaseReady(): Boolean = synchronized(lock) {
+        databaseReady = true
+        if (resumedInstances.isNotEmpty() && pendingOnReady) {
+            pendingOnReady = false
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/**
  * Pure coroutine coordinator serializing asynchronous database open & retry attempts.
  * Keeps `_state` at [DataOpenResult.Opening] while an open attempt is in flight, exposes
  * [awaitSettled] for cold-started receivers/services, and prevents overlapping retries via [Mutex].

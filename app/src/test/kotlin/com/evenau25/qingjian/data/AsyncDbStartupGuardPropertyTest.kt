@@ -7,6 +7,7 @@
 package com.evenau25.qingjian.data
 
 import com.evenau25.qingjian.AsyncDatabaseOpenCoordinator
+import com.evenau25.qingjian.ColdStartAutoHealCoordinator
 import com.evenau25.qingjian.DisabledCaptureLedgerPort
 import com.evenau25.qingjian.LiveCaptureLedgerPort
 import com.evenau25.qingjian.data.db.DbOpenDecision
@@ -36,6 +37,7 @@ import io.kotest.property.Arb
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.element
 import io.kotest.property.arbitrary.int
+import io.kotest.property.arbitrary.list
 import io.kotest.property.checkAll
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -362,6 +364,98 @@ class AsyncDbStartupGuardPropertyTest {
             src shouldContain "awaitDatabaseReady()"
         }
     }
+
+    @Test
+    fun `P1-2 cold-start async DB ready invokes deferred resume auto-heal and RootCenterScreen uses stopOrSyncRootService`() =
+        runBugProperty(
+            bugId = "P1-2",
+            testName = "cold_start_auto_heal_coordinator_and_wiring",
+        ) { config ->
+            // 1. Cold start: MainActivity resumes BEFORE DB is ready -> deferred until onDatabaseReady() fires once.
+            run {
+                val coord = ColdStartAutoHealCoordinator()
+                coord.onActivityResumed(1L).shouldBeFalse()
+                coord.onDatabaseReady().shouldBeTrue()
+                // Repeated onDatabaseReady does not re-trigger.
+                coord.onDatabaseReady().shouldBeFalse()
+                // Subsequent warm resume triggers immediately.
+                coord.onActivityResumed(1L).shouldBeTrue()
+            }
+
+            // 2. Background cold start (no Activity ever resumed) -> onDatabaseReady() MUST NOT trigger foreground FGS heal.
+            run {
+                val coord = ColdStartAutoHealCoordinator()
+                coord.onDatabaseReady().shouldBeFalse()
+                // Later foreground open triggers immediately.
+                coord.onActivityResumed(2L).shouldBeTrue()
+            }
+
+            // 3. Cold start where user leaves foreground before DB finishes -> onDatabaseReady() MUST NOT trigger in background.
+            run {
+                val coord = ColdStartAutoHealCoordinator()
+                coord.onActivityResumed(3L).shouldBeFalse()
+                coord.onActivityPaused(3L)
+                coord.onDatabaseReady().shouldBeFalse()
+                // Returning to foreground later triggers immediately.
+                coord.onActivityResumed(3L).shouldBeTrue()
+            }
+
+            // 4. Property invariant across random resume/pause/db-ready sequences.
+            val opArb = Arb.element("resume1", "pause1", "resume2", "pause2", "dbReady")
+            checkAll(config, Arb.list(opArb, 1..25)) { ops ->
+                val coord = ColdStartAutoHealCoordinator()
+                var dbReady = false
+                var pending = false
+                val resumed = linkedSetOf<Long>()
+                for (op in ops) {
+                    when (op) {
+                        "resume1" -> {
+                            resumed.add(1L)
+                            val expected = dbReady
+                            pending = !dbReady
+                            coord.onActivityResumed(1L) shouldBe expected
+                        }
+                        "pause1" -> {
+                            resumed.remove(1L)
+                            if (resumed.isEmpty()) pending = false
+                            coord.onActivityPaused(1L)
+                        }
+                        "resume2" -> {
+                            resumed.add(2L)
+                            val expected = dbReady
+                            pending = !dbReady
+                            coord.onActivityResumed(2L) shouldBe expected
+                        }
+                        "pause2" -> {
+                            resumed.remove(2L)
+                            if (resumed.isEmpty()) pending = false
+                            coord.onActivityPaused(2L)
+                        }
+                        "dbReady" -> {
+                            dbReady = true
+                            val expected = resumed.isNotEmpty() && pending
+                            pending = false
+                            coord.onDatabaseReady() shouldBe expected
+                        }
+                    }
+                }
+            }
+
+            val repoRoot = locateRepoRoot()
+            val appSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/QingJianApp.kt").readText()
+            val bindStart = appSrc.indexOf("private fun bindReadyDataLayer(")
+            val bindEnd = appSrc.indexOf("override fun onTrimMemory(", startIndex = bindStart)
+            val bindBody = appSrc.substring(bindStart, bindEnd)
+            bindBody shouldContain "onDatabaseReady()"
+            bindBody shouldContain "runResumeAutoHeal()"
+
+            val mainActivitySrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/MainActivity.kt").readText()
+            mainActivitySrc shouldContain "onMainActivityResumed("
+            mainActivitySrc shouldContain "onMainActivityPaused("
+
+            val rootCenterSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/rootcenter/RootCenterScreen.kt").readText()
+            rootCenterSrc shouldNotContain "app.syncRootService()"
+        }
 
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile

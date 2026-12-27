@@ -27,7 +27,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.data.DataOpenResult
-import com.evenau25.qingjian.root.RootPrivilegeManager
 import com.evenau25.qingjian.ui.lock.BackupFailedScreen
 import com.evenau25.qingjian.ui.lock.DowngradeBlockedScreen
 import com.evenau25.qingjian.ui.lock.StartupOpeningScreen
@@ -187,13 +186,17 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val app = qingJianApp
-        if (app.isDatabaseAvailable) {
+        if (app.onMainActivityResumed(activityInstanceId)) {
             app.refreshRootHealth()
             lifecycleScope.launch(Dispatchers.IO) {
-                runCatching { RootPrivilegeManager(this@MainActivity).tryAutoHealOnResume() }
-                app.refreshRootHealth()
+                app.runResumeAutoHeal()
             }
         }
+    }
+
+    override fun onPause() {
+        qingJianApp.onMainActivityPaused(activityInstanceId)
+        super.onPause()
     }
 
     override fun finish() {
@@ -229,6 +232,7 @@ class MainActivity : ComponentActivity() {
         activePromptSignal?.cancel()
         activePromptSignal = null
         val app = qingJianApp
+        app.onMainActivityPaused(activityInstanceId)
         app.relockTracker.onActivityDestroy(
             isFinishing = isFinishing,
             isChangingConfigurations = isChangingConfigurations,
