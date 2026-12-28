@@ -63,6 +63,7 @@ fun AccountEditScreen(
     state: MainUiState,
     viewModel: LedgerViewModel,
     onBack: () -> Unit,
+    onAccountDeletedOrArchived: (AccountDeleteOutcomeUi) -> Unit = { onBack() },
 ) {
     val existing = remember(accountId, state.allAccounts) {
         accountId?.let { id -> state.allAccounts.firstOrNull { it.id == id } }
@@ -337,6 +338,7 @@ fun AccountEditScreen(
                     ) { Text("取消归档（恢复启用）", color = MaterialTheme.colorScheme.primary) }
                 }
                 OutlinedButton(
+                    enabled = !saving,
                     onClick = { showDeleteDialog = true },
                     shape = CircleShape,
                     border = BorderStroke(JadeRadii.hairline, jade.expense.copy(alpha = 0.55f)),
@@ -395,9 +397,24 @@ fun AccountEditScreen(
             dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text("取消") } },
             confirmButton = {
                 TextButton(
+                    enabled = !saving,
                     onClick = {
                         showDeleteDialog = false
-                        viewModel.deleteOrArchiveAccount(existing.id) { res -> if (res.isSuccess) onBack() }
+                        saving = true
+                        val targetName = existing.name
+                        val wasArchived = existing.isArchived
+                        viewModel.deleteOrArchiveAccount(existing.id) { res ->
+                            saving = false
+                            res.onSuccess { deleted ->
+                                onAccountDeletedOrArchived(
+                                    resolveAccountDeleteOutcomeUi(
+                                        accountName = targetName,
+                                        wasArchived = wasArchived,
+                                        deleted = deleted,
+                                    ),
+                                )
+                            }
+                        }
                     },
                 ) { Text("确定", color = jade.expense) }
             },

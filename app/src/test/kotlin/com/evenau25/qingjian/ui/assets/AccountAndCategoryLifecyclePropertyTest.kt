@@ -612,6 +612,62 @@ class AccountAndCategoryLifecyclePropertyTest {
         rootCenterText shouldContain "自动记账默认账本"
     }
 
+    @Test
+    fun `P1-8 account edit delete routes hard-delete back to AssetsRoute and surfaces archive-fallback feedback`() =
+        runBugProperty(
+            bugId = "P1-8",
+            testName = "accountDeleteNavTargetAndArchiveFallbackFeedback",
+            iterations = 40,
+        ) { config ->
+            val names = listOf("招行储蓄卡", "旧信用卡", "备用零钱", "现金钱包")
+            checkAll(
+                config,
+                Arb.element(names),
+                Arb.boolean(),
+                Arb.boolean(),
+            ) { name, wasArchived, deleted ->
+                val outcome = resolveAccountDeleteOutcomeUi(
+                    accountName = name,
+                    wasArchived = wasArchived,
+                    deleted = deleted,
+                )
+                outcome.snackbarMessage shouldContain name
+                when {
+                    deleted -> {
+                        outcome.navTarget shouldBe AccountDeleteNavTarget.POP_TO_ASSETS
+                        outcome.snackbarMessage shouldContain "已删除账户"
+                    }
+                    wasArchived -> {
+                        outcome.navTarget shouldBe AccountDeleteNavTarget.POP_BACK_ONE
+                        outcome.snackbarMessage shouldContain "历史流水"
+                        outcome.snackbarMessage shouldContain "保留为归档状态"
+                        outcome.snackbarMessage shouldContain "不可永久删除"
+                    }
+                    else -> {
+                        outcome.navTarget shouldBe AccountDeleteNavTarget.POP_BACK_ONE
+                        outcome.snackbarMessage shouldContain "历史流水"
+                        outcome.snackbarMessage shouldContain "已自动归档"
+                    }
+                }
+            }
+
+            val repoRoot = locateRepoRoot()
+            val editScreenText = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/assets/AccountEditScreen.kt",
+            ).readText(Charsets.UTF_8)
+            val appRootText = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/nav/AppRoot.kt",
+            ).readText(Charsets.UTF_8)
+
+            editScreenText shouldContain "onAccountDeletedOrArchived"
+            editScreenText shouldContain "resolveAccountDeleteOutcomeUi("
+            appRootText shouldContain "onAccountDeletedOrArchived"
+            appRootText shouldContain "popBackStack(AssetsRoute, inclusive = false)"
+            appRootText shouldContain "outcome.snackbarMessage"
+        }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {

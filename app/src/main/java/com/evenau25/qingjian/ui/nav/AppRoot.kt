@@ -59,6 +59,7 @@ import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.TransactionSource
 import com.evenau25.qingjian.domain.usecase.PinVerifyResult
 import com.evenau25.qingjian.ui.add.AddTransactionSheet
+import com.evenau25.qingjian.ui.assets.AccountDeleteNavTarget
 import com.evenau25.qingjian.ui.assets.AccountDetailScreen
 import com.evenau25.qingjian.ui.assets.AccountEditScreen
 import com.evenau25.qingjian.ui.assets.AssetsScreen
@@ -298,7 +299,32 @@ fun AppRoot(
                 AccountDetailScreen(r.accountId, state, viewModel, onBack = { navController.popBackStack() }, onEditAccount = { navController.navigate(AccountEditRoute(it)) }, onEditTx = { viewModel.openAddSheet(editTxId = it) })
             }
             composable<AccountEditRoute>(enterTransition = { subIn }, exitTransition = { subOut }, popEnterTransition = { popIn }, popExitTransition = { popOut }) { entry ->
-                AccountEditScreen(entry.toRoute<AccountEditRoute>().accountId, state, viewModel, onBack = { navController.popBackStack() })
+                AccountEditScreen(
+                    accountId = entry.toRoute<AccountEditRoute>().accountId,
+                    state = state,
+                    viewModel = viewModel,
+                    onBack = { navController.popBackStack() },
+                    onAccountDeletedOrArchived = { outcome ->
+                        when (outcome.navTarget) {
+                            AccountDeleteNavTarget.POP_TO_ASSETS -> {
+                                if (!navController.popBackStack(AssetsRoute, inclusive = false)) {
+                                    navController.popBackStack()
+                                }
+                            }
+                            AccountDeleteNavTarget.POP_BACK_ONE -> navController.popBackStack()
+                        }
+                        scope.launch {
+                            snackbar.showSnackbar(
+                                message = outcome.snackbarMessage,
+                                duration = if (outcome.navTarget == AccountDeleteNavTarget.POP_BACK_ONE) {
+                                    SnackbarDuration.Long
+                                } else {
+                                    SnackbarDuration.Short
+                                },
+                            )
+                        }
+                    },
+                )
             }
             composable<CategoryStatsDetailRoute>(enterTransition = { subIn }, exitTransition = { subOut }, popEnterTransition = { popIn }, popExitTransition = { popOut }) { entry ->
                 val r = entry.toRoute<CategoryStatsDetailRoute>()

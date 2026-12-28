@@ -180,3 +180,34 @@ internal fun hasEffectiveAccountEditChanges(
         includeInNetWorth != origInclude ||
         note != origNote
 }
+
+/** Post-delete navigation target after [AccountEditScreen] completes a delete/archive mutation. */
+enum class AccountDeleteNavTarget {
+    POP_TO_ASSETS,
+    POP_BACK_ONE,
+}
+
+/** User-visible navigation and Snackbar outcome for deleting or archiving an account. */
+data class AccountDeleteOutcomeUi(
+    val navTarget: AccountDeleteNavTarget,
+    val snackbarMessage: String,
+)
+
+internal fun resolveAccountDeleteOutcomeUi(
+    accountName: String,
+    wasArchived: Boolean,
+    deleted: Boolean,
+): AccountDeleteOutcomeUi = when {
+    deleted -> AccountDeleteOutcomeUi(
+        navTarget = AccountDeleteNavTarget.POP_TO_ASSETS,
+        snackbarMessage = "已删除账户「$accountName」",
+    )
+    wasArchived -> AccountDeleteOutcomeUi(
+        navTarget = AccountDeleteNavTarget.POP_BACK_ONE,
+        snackbarMessage = "「$accountName」存在历史流水，已保留为归档状态，不可永久删除",
+    )
+    else -> AccountDeleteOutcomeUi(
+        navTarget = AccountDeleteNavTarget.POP_BACK_ONE,
+        snackbarMessage = "「$accountName」存在历史流水，已自动归档",
+    )
+}
