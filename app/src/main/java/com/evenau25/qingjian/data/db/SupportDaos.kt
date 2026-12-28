@@ -72,6 +72,24 @@ interface RecognitionTaskDao {
         updatedAtMs: Long,
     )
 
+    @Query(
+        "DELETE FROM recognition_tasks " +
+            "WHERE status NOT IN ('CAPTURING', 'QUEUED', 'RECOGNIZING', 'PENDING_OVERLAY') " +
+            "AND updated_at_ms < :cutoffMs",
+    )
+    suspend fun purgeTerminalOlderThan(cutoffMs: Long): Int
+
+    @Query(
+        "DELETE FROM recognition_tasks " +
+            "WHERE status NOT IN ('CAPTURING', 'QUEUED', 'RECOGNIZING', 'PENDING_OVERLAY') " +
+            "AND id NOT IN (" +
+            "SELECT id FROM recognition_tasks " +
+            "WHERE status NOT IN ('CAPTURING', 'QUEUED', 'RECOGNIZING', 'PENDING_OVERLAY') " +
+            "ORDER BY updated_at_ms DESC, id DESC LIMIT :maxRows" +
+            ")",
+    )
+    suspend fun trimTerminalToLatest(maxRows: Int): Int
+
     @Query("DELETE FROM recognition_tasks")
     suspend fun clearAll()
 }

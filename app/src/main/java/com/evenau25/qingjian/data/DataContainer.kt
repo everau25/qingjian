@@ -214,6 +214,10 @@ class QingJianDataLayer(
             dbGuard?.recordOpened(QingJianDatabase.SCHEMA_VERSION, appVersionCode)
         }
         recognitionTaskPort.recoverInterrupted(sessionMinTaskId = null)
+        recognitionTaskPort.pruneTerminalTasks(
+            cutoffMs = clock.nowMillis() - RECOGNITION_TASK_RETENTION_MS,
+            maxRows = RECOGNITION_TASK_MAX_TERMINAL_ROWS,
+        )
         captureEventRepository.purgeOlderThan(clock.nowMillis() - CAPTURE_EVENT_RETENTION_MS)
         ledgerManagementUseCase.purgeExpiredTrash()
         val recurringSummary = runRecurringUseCase.runDue()
@@ -253,6 +257,8 @@ class QingJianDataLayer(
 
     companion object {
         const val CAPTURE_EVENT_RETENTION_MS: Long = 7L * 24L * 60L * 60L * 1_000L
+        const val RECOGNITION_TASK_RETENTION_MS: Long = 30L * 24L * 60L * 60L * 1_000L
+        const val RECOGNITION_TASK_MAX_TERMINAL_ROWS: Int = 200
 
         /** Evaluates [PreUpgradeDbGuard] and opens [QingJianDatabase] strictly when safe. */
         fun openGuarded(

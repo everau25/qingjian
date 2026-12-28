@@ -242,6 +242,16 @@ class RoomRecognitionTaskPort(
         withContext(ioDispatcher) { imageStorage.purgeExcept(keepIds) }
     }
 
+    /** Prunes terminal recognition tasks older than [cutoffMs] and trims remaining terminal rows to [maxRows]. */
+    suspend fun pruneTerminalTasks(cutoffMs: Long, maxRows: Int): Int {
+        val safeMax = maxRows.coerceAtLeast(0)
+        return database.withTransaction {
+            val expired = dao.purgeTerminalOlderThan(cutoffMs)
+            val trimmed = dao.trimTerminalToLatest(safeMax)
+            expired + trimmed
+        }
+    }
+
     /** Deletes all recognition task rows and purges every cached ephemeral task image. */
     suspend fun clearAll() {
         dao.clearAll()
