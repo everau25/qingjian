@@ -1394,4 +1394,124 @@ class CapturePipelineAndCrossAppPropertyTest {
                 savedEditedAmount.summary.amountCents shouldBe editedAmount
             }
         }
+
+    @Test
+    fun `P1-18 cross-app dedup suppresses duplicates against REVIEW transactions in both directions while preserving REVIEW state and guards`() =
+        runBugProperty(
+            bugId = "P1-18",
+            testName = "cross_app_dedup_matches_review_transactions_without_double_booking",
+            iterations = 40,
+        ) { config ->
+            val walletArb = Arb.element(PaymentApps.WECHAT, PaymentApps.ALIPAY)
+            val merchantAppArb = Arb.element(
+                PaymentApps.MEITUAN,
+                PaymentApps.MEITUAN_WAIMAI,
+                PaymentApps.DIANPING,
+                PaymentApps.TAOBAO,
+            )
+            checkAll(
+                config,
+                SyntheticArbs.wholeSecondEpochMs(),
+                SyntheticArbs.realisticBillCents(),
+                walletArb,
+                merchantAppArb,
+                SyntheticArbs.syntheticBranchStore(),
+                Arb.long(-120_000L..120_000L),
+                Arb.boolean(),
+            ) { baseTs, amount, walletPkg, merchantPkg, specificStore, deltaMs, walletBookedFirst ->
+                val clock = TestClockPort(baseTs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                db.seedBasicLedgerAndCategories()
+                val initBalance = 500_000L
+                val walletAcc = db.seedAccount("a_wallet", "微信零钱", AccountType.ASSET, initBalance)
+                db.channelDefaultRepo.setChannelDefault("wechat", walletAcc.id)
+                db.channelDefaultRepo.setChannelDefault("alipay", walletAcc.id)
+
+                val amtStr = com.evenau25.qingjian.core.Money.format(amount)
+                val genericName = if (merchantPkg == PaymentApps.TAOBAO) "淘宝平台商户" else "美团平台商户"
+
+                val walletCap = Capture(
+                    source = Source.OCR,
+                    origin = "payment_auto:$walletPkg",
+                    text = "支付成功\n$genericName\n¥$amtStr",
+                    receivedAt = baseTs,
+                )
+                val walletBill = ParsedBill(
+                    amountCents = amount,
+                    direction = Direction.EXPENSE,
+                    merchant = genericName,
+                    category = "餐饮美食",
+                    occurredAt = baseTs,
+                    transactionId = "W_REV_${baseTs}_$amount",
+                    reliable = true,
+                    reason = "ok",
+                    timeExplicit = true,
+                )
+
+                val returnTs = (baseTs + deltaMs).coerceAtLeast(1L)
+                val merchantCap = Capture(
+                    source = Source.OCR,
+                    origin = "payment_auto:$merchantPkg",
+                    text = "等待商家接单\n$specificStore\n实付 ¥$amtStr",
+                    receivedAt = maxOf(baseTs, returnTs),
+                )
+                val merchantBill = ParsedBill(
+                    amountCents = amount,
+                    direction = Direction.EXPENSE,
+                    merchant = specificStore,
+                    category = "餐饮美食",
+                    occurredAt = returnTs,
+                    transactionId = null,
+                    reliable = true,
+                    reason = "ok",
+                    timeExplicit = true,
+                )
+
+                // 1. First leg lands in REVIEW state (e.g. requireReview = true), so balance is untouched.
+                val firstCap = if (walletBookedFirst) walletCap else merchantCap
+                val firstBill = if (walletBookedFirst) walletBill else merchantBill
+                val secondCap = if (walletBookedFirst) merchantCap else walletCap
+                val secondBill = if (walletBookedFirst) merchantBill else walletBill
+
+                val ready1 = fixture.capture.prepareCandidate(firstCap, firstBill, "p18-first-$baseTs", requireReview = true)
+                    .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                ready1.candidate.reviewState shouldBe TransactionReviewState.REVIEW
+                val saved1 = fixture.capture.commitCandidate(ready1.candidate)
+                    .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                saved1.summary.reviewState shouldBe TransactionReviewState.REVIEW
+                db.accountRepo.getById(walletAcc.id)!!.balanceCents shouldBe initBalance
+
+                // 2. Second leg within ±120s MUST suppress duplicate against the REVIEW transaction.
+                val prep2 = fixture.capture.prepareCandidate(secondCap, secondBill, "p18-second-$baseTs", requireReview = false)
+                val dup = prep2.shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                dup.existing.transactionId shouldBe saved1.summary.transactionId
+                dup.existing.reviewState shouldBe TransactionReviewState.REVIEW
+
+                // Strictly 1 transaction, still REVIEW, balance still untouched, generic merchant enriched when wallet came first.
+                db.txRepo.getAll().size shouldBe 1
+                val stored = db.txRepo.getById(saved1.summary.transactionId)!!
+                stored.reviewState shouldBe TransactionReviewState.REVIEW
+                db.accountRepo.getById(walletAcc.id)!!.balanceCents shouldBe initBalance
+                if (walletBookedFirst) {
+                    val normalizedStore = java.text.Normalizer.normalize(specificStore, java.text.Normalizer.Form.NFKC).trim()
+                    dup.enrichedMerchant shouldBe normalizedStore
+                    stored.merchant shouldBe normalizedStore
+                } else {
+                    stored.merchant shouldBe specificStore
+                }
+
+                // 3. Outside 120s window is still allowed as a new transaction even when the prior leg is REVIEW.
+                val outsideTs = maxOf(baseTs, returnTs) + 300_000L
+                val outsideCap = Capture(
+                    source = Source.OCR,
+                    origin = "payment_auto:$merchantPkg",
+                    text = "等待商家接单\n$specificStore\n实付 ¥$amtStr",
+                    receivedAt = outsideTs,
+                )
+                val outsideBill = merchantBill.copy(occurredAt = outsideTs)
+                fixture.capture.prepareCandidate(outsideCap, outsideBill, "p18-outside-$baseTs", requireReview = false)
+                    .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+            }
+        }
 }

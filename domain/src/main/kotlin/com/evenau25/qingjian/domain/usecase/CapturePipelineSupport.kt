@@ -32,7 +32,6 @@ import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.core.platforms.MeituanFamilySupport
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Transaction
-import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.toCoreSource
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CaptureEventRepositoryPort
@@ -130,8 +129,7 @@ internal object CapturePipelineSupport {
             CrossAppDedupCoordinator.POST_CASHIER_MERCHANT_PROVIDERS
         val externalPayments = recentTxs
             .filter { tx ->
-                tx.reviewState == TransactionReviewState.POSTED &&
-                    tx.type == TransactionKind.EXPENSE &&
+                tx.type == TransactionKind.EXPENSE &&
                     !tx.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX) &&
                     Money.resolveProvider(tx.origin) in comparableProviders
             }
