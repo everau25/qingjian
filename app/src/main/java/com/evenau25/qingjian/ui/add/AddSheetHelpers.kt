@@ -158,7 +158,10 @@ internal fun initialEditLoadState(
 }
 
 internal fun shouldRestoreSavedDraft(request: AddSheetRequest): Boolean =
-    request.editTxId == null && request.refundOfTxId == null && request.prefill == null
+    request.editTxId == null &&
+        request.refundOfTxId == null &&
+        request.prefill == null &&
+        request.presetEpochDay == null
 
 internal fun shouldPersistDraftOnDispose(
     isEditRequest: Boolean,
@@ -345,11 +348,11 @@ internal fun resolveInitialAddSheetForm(
         } else {
             restoredDraft?.amountCents ?: 0L
         }
-    val occurredAtMs = editingTx?.occurredAtMs ?: request.prefill?.occurredAtMs ?: restoredDraft?.occurredAtMs
+    val occurredAtMs = editingTx?.occurredAtMs ?: request.prefill?.occurredAtMs
         ?: request.presetEpochDay?.let { day ->
             val nowTime = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalTime()
             combineDateAndTime(LocalDate.ofEpochDay(day), nowTime.hour, nowTime.minute, zoneId)
-        } ?: nowMs
+        } ?: restoredDraft?.occurredAtMs ?: nowMs
     val rawCategoryId = editingTx?.categoryId ?: request.prefill?.categoryId ?: effectiveInitialRefundOrig?.categoryId
         ?: restoredDraft?.categoryId ?: defaultCategoryForKind(kind, state.categories)?.id
     val categoryMap = state.categoriesById.ifEmpty { (state.allCategories.ifEmpty { state.categories }).associateBy { it.id } }

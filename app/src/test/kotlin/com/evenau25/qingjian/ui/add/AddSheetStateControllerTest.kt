@@ -822,4 +822,59 @@ class AddSheetStateControllerTest {
             .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
         divCtrl.state.calcState.expression shouldBe "10÷0"
     }
+
+    @Test
+    fun `P1-9 calendar presetEpochDay does not restore stale draft and preserves selected date`() {
+        val staleDraftDate = LocalDate.of(2026, 12, 27)
+        val targetCalendarDate = LocalDate.of(2026, 12, 5)
+        val staleDraftMs = combineDateAndTime(staleDraftDate, 14, 30, zone)
+        val currentNowMs = combineDateAndTime(LocalDate.of(2026, 12, 28), 9, 15, zone)
+        val staleDraft = SavedAddDraft(
+            kind = TransactionKind.EXPENSE,
+            amountCents = 5_000L,
+            categoryId = catTravel.id,
+            accountId = accCard.id,
+            toAccountId = null,
+            ledgerId = ledgerB.id,
+            refundOfId = null,
+            merchant = "昨天旧草稿",
+            note = "未保存备注",
+            occurredAtMs = staleDraftMs,
+        )
+        val presetRequest = AddSheetRequest(key = 60L, presetEpochDay = targetCalendarDate.toEpochDay())
+
+        // 1. Policy guard: presetEpochDay requests must never restore saved drafts.
+        shouldRestoreSavedDraft(presetRequest).shouldBeFalse()
+        shouldRestoreSavedDraft(AddSheetRequest(key = 61L)).shouldBeTrue()
+
+        // 2. Controller created from calendar "补记当日" keeps selected date and clean fields.
+        val draftStore = FakeDraftStorage(staleDraft)
+        val ctrl = AddSheetStateController.create(
+            request = presetRequest,
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = currentNowMs,
+            draftStorage = draftStore,
+        )
+        ctrl.state.draftBannerVisible.shouldBeFalse()
+        ctrl.state.calcState.valueCents shouldBe 0L
+        ctrl.state.merchant shouldBe ""
+        ctrl.state.note shouldBe ""
+        ctrl.state.ledgerId shouldBe ledgerA.id
+        java.time.Instant.ofEpochMilli(ctrl.state.occurredAtMs).atZone(zone).toLocalDate() shouldBe targetCalendarDate
+        // Existing unrelated draft in storage remains intact until user saves or explicitly clears.
+        draftStore.peek() shouldBe staleDraft
+
+        // 3. Defense-in-depth: even direct resolveInitialAddSheetForm honors presetEpochDay over draft timestamp.
+        val resolved = resolveInitialAddSheetForm(
+            request = presetRequest,
+            state = sampleState(),
+            editingTx = null,
+            initialRefundOrig = null,
+            restoredDraft = staleDraft,
+            zoneId = zone,
+            nowMs = currentNowMs,
+        )
+        java.time.Instant.ofEpochMilli(resolved.occurredAtMs).atZone(zone).toLocalDate() shouldBe targetCalendarDate
+    }
 }
