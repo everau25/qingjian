@@ -1146,4 +1146,145 @@ class ImportAndBackupPropertyTest {
                 db.accountRepo.getById(a2.id)!!.balanceCents shouldBe (liabFinal + transferAmt)
             }
         }
+
+    @Test
+    fun `P0-1 JSON import with renamed starter account UID never overwrites or zeroes existing local account balance`() =
+        runBugProperty(
+            bugId = "P0-1",
+            testName = "json_import_renamed_starter_account_uid_preserves_local_balance",
+            iterations = 60,
+        ) { config ->
+            val starterPairs = listOf(
+                Triple("acc_wechat", "微信零钱", "微信主号"),
+                Triple("acc_alipay", "支付宝", "支付宝小号"),
+                Triple("acc_cash", "现金", "钱包现金"),
+            )
+            checkAll(
+                config,
+                SyntheticArbs.wholeSecondEpochMs(),
+                Arb.of(starterPairs),
+                SyntheticArbs.realisticBillCents().withEdgecases(500_000L, 123_456L),
+                SyntheticArbs.realisticBillCents().withEdgecases(2_850L, 10_000L),
+                SyntheticArbs.realisticBillCents().withEdgecases(1_500L, 5_000L),
+            ) { ts, (starterUid, localName, renamedName), localOpeningCents, localSpendCents, importSpendCents ->
+                val clock = TestClockPort(ts, shanghai)
+                val db = FakeDomainDatabase()
+                val basics = db.seedBasicLedgerAndCategories()
+                val localAcc = db.seedAccount(starterUid, localName, AccountType.ASSET, localOpeningCents)
+
+                // Mirror RoomAccountRepository.upsert(): id == 0L + existing uid overwrites that row in place!
+                val roomSemanticsAccountRepo = object : com.evenau25.qingjian.domain.port.AccountRepositoryPort by db.accountRepo {
+                    override suspend fun upsert(account: com.evenau25.qingjian.domain.model.Account): Long {
+                        if (account.id == 0L) {
+                            val existing = db.accountRepo.getByUid(account.uid)
+                            if (existing != null) {
+                                return db.accountRepo.upsert(account.copy(id = existing.id))
+                            }
+                        }
+                        return db.accountRepo.upsert(account)
+                    }
+                }
+                val commitUseCase = com.evenau25.qingjian.domain.usecase.CommitTransactionUseCase(
+                    txRunner = db.txRunner,
+                    ledgerRepo = db.ledgerRepo,
+                    accountRepo = roomSemanticsAccountRepo,
+                    categoryRepo = db.categoryRepo,
+                    txRepo = db.txRepo,
+                    identityRepo = db.identityRepo,
+                    clock = clock,
+                )
+                val importUseCase = com.evenau25.qingjian.domain.usecase.ImportBillsUseCase(
+                    txRunner = db.txRunner,
+                    ledgerRepo = db.ledgerRepo,
+                    accountRepo = roomSemanticsAccountRepo,
+                    categoryRepo = db.categoryRepo,
+                    txRepo = db.txRepo,
+                    identityRepo = db.identityRepo,
+                    importBatchRepo = db.importBatchRepo,
+                    commitTransaction = commitUseCase,
+                    clock = clock,
+                )
+
+                // Pre-existing local expense so local account has real history and balance != opening.
+                commitUseCase.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = localSpendCents,
+                        categoryId = basics.foodCategoryId,
+                        accountId = localAcc.id,
+                        merchant = "本机历史消费",
+                        occurredAtMs = ts - 10_000L,
+                    ),
+                )
+                val expectedLocalBalance = localOpeningCents - localSpendCents
+                db.accountRepo.getById(localAcc.id)!!.balanceCents shouldBe expectedLocalBalance
+
+                // Also seed a second archived local account with a fixed UID to ensure archived UID collisions are guarded too.
+                val archivedLocal = db.seedAccount("acc_archived_old", "旧卡已归档", AccountType.ASSET, 88_800L)
+                db.accountRepo.upsert(archivedLocal.copy(isArchived = true))
+
+                // Source device renamed starterUid -> renamedName, reused acc_archived_old under a new name,
+                // and has a third custom account with a non-colliding UID.
+                val jsonBytes = """
+                    {
+                      "format": "qingjian-ledger",
+                      "schemaVersion": 1,
+                      "exportedAtMs": $ts,
+                      "appVersion": "1.3.0",
+                      "ledgers": [{"id": "l_src", "name": "日常账本", "isDefault": true}],
+                      "accounts": [
+                        {"id": "$starterUid", "name": "$renamedName", "type": "ASSET", "balanceCents": 999900},
+                        {"id": "acc_archived_old", "name": "新机同名撞号卡", "type": "ASSET", "balanceCents": 0},
+                        {"id": "acc_custom_keep", "name": "招行储蓄卡", "type": "ASSET", "balanceCents": 0}
+                      ],
+                      "categories": [{"id": "c_food", "name": "餐饮美食", "direction": "EXPENSE"}],
+                      "transactions": [
+                        {"uid": "imp_tx_1_$ts", "ledgerId": "l_src", "kind": "EXPENSE", "amountCents": $importSpendCents, "occurredAtMs": $ts, "recordedAtMs": $ts, "categoryId": "c_food", "accountId": "$starterUid", "merchant": "异机消费", "reviewState": "POSTED"},
+                        {"uid": "imp_tx_2_$ts", "ledgerId": "l_src", "kind": "EXPENSE", "amountCents": 100, "occurredAtMs": ${ts + 1000L}, "recordedAtMs": ${ts + 1000L}, "categoryId": "c_food", "accountId": "acc_archived_old", "merchant": "撞号卡消费", "reviewState": "POSTED"},
+                        {"uid": "imp_tx_3_$ts", "ledgerId": "l_src", "kind": "EXPENSE", "amountCents": 200, "occurredAtMs": ${ts + 2000L}, "recordedAtMs": ${ts + 2000L}, "categoryId": "c_food", "accountId": "acc_custom_keep", "merchant": "招行消费", "reviewState": "POSTED"}
+                      ]
+                    }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+
+                val preview = importUseCase.preview(jsonBytes, "renamed-starter.json")
+                val committed = importUseCase.commit(preview, basics.ledgerId)
+                committed.batch.importedCount shouldBe 3
+
+                // Local starter account MUST remain 100% untouched (name, uid, opening, and current balance)!
+                val localAfter = db.accountRepo.getById(localAcc.id)!!
+                localAfter.uid shouldBe starterUid
+                localAfter.name shouldBe localName
+                localAfter.initialBalanceCents shouldBe localOpeningCents
+                localAfter.balanceCents shouldBe expectedLocalBalance
+
+                // Archived local account MUST also remain untouched!
+                val archivedAfter = db.accountRepo.getById(archivedLocal.id)!!
+                archivedAfter.uid shouldBe "acc_archived_old"
+                archivedAfter.name shouldBe "旧卡已归档"
+                archivedAfter.isArchived.shouldBeTrue()
+                archivedAfter.balanceCents shouldBe 88_800L
+
+                // Imported renamed account MUST exist separately with a fresh UID != starterUid and exact delta!
+                val importedRenamedAcc = db.accountRepo.getAll(includeArchived = true).single { it.name == renamedName }
+                (importedRenamedAcc.uid != starterUid).shouldBeTrue()
+                (importedRenamedAcc.id != localAcc.id).shouldBeTrue()
+                importedRenamedAcc.balanceCents shouldBe -importSpendCents
+
+                val importedArchivedCollision = db.accountRepo.getAll(includeArchived = true).single { it.name == "新机同名撞号卡" }
+                (importedArchivedCollision.uid != "acc_archived_old").shouldBeTrue()
+                importedArchivedCollision.balanceCents shouldBe -100L
+
+                // Non-colliding custom UID is preserved cleanly.
+                val customAcc = db.accountRepo.getAll(includeArchived = true).single { it.name == "招行储蓄卡" }
+                customAcc.uid shouldBe "acc_custom_keep"
+                customAcc.balanceCents shouldBe -200L
+
+                // Undoing the import restores imported accounts to 0 while local accounts stay intact.
+                importUseCase.undoBatch(committed.batch.id).deletedTransactionCount shouldBe 3
+                db.accountRepo.getById(localAcc.id)!!.balanceCents shouldBe expectedLocalBalance
+                db.accountRepo.getById(archivedLocal.id)!!.balanceCents shouldBe 88_800L
+                db.accountRepo.getById(importedRenamedAcc.id)!!.balanceCents shouldBe 0L
+            }
+        }
 }

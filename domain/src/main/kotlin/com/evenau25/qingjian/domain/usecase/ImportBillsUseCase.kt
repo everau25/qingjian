@@ -95,9 +95,12 @@ class ImportBillsUseCase(
             ),
         )
 
-        val accountCache = accountRepo.getAll(includeArchived = true)
+        val existingAccounts = accountRepo.getAll(includeArchived = true)
+        val accountCache = existingAccounts
             .associateBy { it.nameNormalized }
             .toMutableMap()
+        val usedAccountUids = existingAccounts
+            .mapTo(HashSet(existingAccounts.size)) { it.uid }
         val categoryCache = categoryRepo.getAll(includeArchived = true)
             .associateBy { it.direction to it.name }
             .toMutableMap()
@@ -123,9 +126,19 @@ class ImportBillsUseCase(
             val norm = normalizeAccountName(trimmed)
             accountCache[norm]?.let { return it.id }
             val meta = backupAccountsByName[norm]
+            val candidateUid = meta?.id?.trim()?.ifBlank { null }
+            val safeUid = if (
+                candidateUid != null &&
+                candidateUid !in usedAccountUids &&
+                accountRepo.getByUid(candidateUid) == null
+            ) {
+                candidateUid
+            } else {
+                UUID.randomUUID().toString()
+            }
             val created = Account(
                 id = 0L,
-                uid = meta?.id ?: UUID.randomUUID().toString(),
+                uid = safeUid,
                 name = trimmed,
                 nameNormalized = norm,
                 accountType = meta?.type ?: AccountType.ASSET,
@@ -137,6 +150,7 @@ class ImportBillsUseCase(
                 updatedAtMs = nowMs,
             )
             val newId = accountRepo.upsert(created)
+            usedAccountUids += safeUid
             accountCache[norm] = created.copy(id = newId)
             createdAccountCount += 1
             return newId
