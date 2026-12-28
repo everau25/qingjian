@@ -36,6 +36,7 @@ import io.kotest.property.arbitrary.long
 import io.kotest.property.arbitrary.set
 import io.kotest.property.checkAll
 import io.kotest.property.exhaustive.boolean
+import io.kotest.property.exhaustive.collection
 import io.kotest.property.exhaustive.enum
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -376,6 +377,45 @@ class RootCenterAndMinePolicyPropertyTest {
         mineHub shouldContain "Lifecycle.Event.ON_RESUME"
         mineHub shouldContain "maskMoneyInMessage"
     }
+
+    @Test
+    fun `P1-21 shouldProbeRootLiveOnRefresh re-probes su on ON_RESUME only when not yet granted and avoids switch noise`() =
+        runBugProperty(
+            bugId = "P1-21",
+            testName = "root_center_live_probe_on_resume_when_ungranted",
+        ) { config ->
+            val nullableGranted = listOf(null, false, true)
+            val visited = mutableSetOf<Triple<Boolean, Boolean, Boolean?>>()
+
+            checkAll(
+                config.copy(iterations = 12),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+                Exhaustive.collection(nullableGranted),
+            ) { initialLiveChecked, resumeTickAdvanced, lastGranted ->
+                visited += Triple(initialLiveChecked, resumeTickAdvanced, lastGranted)
+                val lastTick = 1
+                val currentTick = if (resumeTickAdvanced) 2 else 1
+                val shouldProbe = shouldProbeRootLiveOnRefresh(
+                    initialLiveChecked = initialLiveChecked,
+                    resumeRefreshTick = currentTick,
+                    lastLiveProbeResumeTick = lastTick,
+                    lastSnapshotRootGranted = lastGranted,
+                )
+                val expected = !initialLiveChecked || (resumeTickAdvanced && lastGranted != true)
+                shouldProbe shouldBe expected
+            }
+            visited.size shouldBe 12
+
+            // Structural guard: RootCenterScreen must wire shouldProbeRootLiveOnRefresh with resumeRefreshTick.
+            val repoRoot = locateRepoRoot()
+            val rootCenter = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/rootcenter/RootCenterScreen.kt",
+            ).readText(Charsets.UTF_8)
+            rootCenter shouldContain "shouldProbeRootLiveOnRefresh("
+            rootCenter shouldContain "lastLiveProbeResumeTick"
+        }
 
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile

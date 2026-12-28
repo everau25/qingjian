@@ -82,6 +82,25 @@ internal fun dryRunPreviewFeedbackMessage(
 internal fun shouldRefreshPermissionsOnLifecycleEvent(event: Lifecycle.Event): Boolean =
     event == Lifecycle.Event.ON_RESUME
 
+/**
+ * Decides whether [RootCenterScreen] should execute a live `su -c id` probe on refresh:
+ * - Always probes once on initial entry (`!initialLiveChecked`).
+ * - Re-probes on subsequent `ON_RESUME` returns (`resumeRefreshTick != lastLiveProbeResumeTick`)
+ *   ONLY when Root was not yet granted (`lastSnapshotRootGranted != true`), so returning from
+ *   Magisk/KernelSU/SukiSU after granting immediately updates to green without re-probing on
+ *   in-screen switch toggles or once already authorized.
+ */
+internal fun shouldProbeRootLiveOnRefresh(
+    initialLiveChecked: Boolean,
+    resumeRefreshTick: Int,
+    lastLiveProbeResumeTick: Int,
+    lastSnapshotRootGranted: Boolean?,
+): Boolean {
+    if (!initialLiveChecked) return true
+    if (resumeRefreshTick == lastLiveProbeResumeTick) return false
+    return lastSnapshotRootGranted != true
+}
+
 internal fun readOverlayPermissionAllowed(context: Context): Boolean =
     runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
 

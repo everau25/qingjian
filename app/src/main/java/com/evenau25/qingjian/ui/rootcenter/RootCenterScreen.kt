@@ -118,6 +118,7 @@ fun RootCenterScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var resumeRefreshTick by remember { mutableIntStateOf(0) }
     var initialLiveChecked by remember { mutableStateOf(false) }
+    var lastLiveProbeResumeTick by remember { mutableIntStateOf(-1) }
     val recentTasks by remember(app.dataLayer) {
         app.dataLayer?.recognitionTaskPort?.observeRecent(5)
     }?.collectAsState(initial = emptyList()) ?: remember { mutableStateOf(emptyList()) }
@@ -143,9 +144,17 @@ fun RootCenterScreen(
 
     LaunchedEffect(captureRev, resumeRefreshTick) {
         app.manualDebugRecorder.checkAutoStop()
-        val checkLive = !initialLiveChecked
+        val checkLive = shouldProbeRootLiveOnRefresh(
+            initialLiveChecked = initialLiveChecked,
+            resumeRefreshTick = resumeRefreshTick,
+            lastLiveProbeResumeTick = lastLiveProbeResumeTick,
+            lastSnapshotRootGranted = statusSnapshot?.rootGranted,
+        )
         reloadStatus(checkLive = checkLive)
-        if (checkLive) initialLiveChecked = true
+        if (checkLive) {
+            initialLiveChecked = true
+            lastLiveProbeResumeTick = resumeRefreshTick
+        }
     }
 
     val debugSaveLauncher = rememberLauncherForActivityResult(

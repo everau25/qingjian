@@ -54,11 +54,18 @@ fun resolveRootShieldVisualState(rootHealthy: Boolean?): RootShieldVisualState =
     false -> RootShieldVisualState.ATTENTION
 }
 
-/** Whether HomeScreen should display the gentle one-tap Pure-Root recovery banner at the top. */
+/**
+ * Whether HomeScreen should display the gentle one-tap Pure-Root recovery banner at the top.
+ * Mirrors `CaptureSettingsSnapshot.anyCaptureEnabled`: shows when either foreground auto-capture
+ * OR bank/wallet notification listening (with >= 1 enabled source) is active and [rootHealthy] is `false`.
+ */
 fun shouldShowHomeRootRecoveryBanner(
     autoBookkeepingEnabled: Boolean,
     rootHealthy: Boolean?,
-): Boolean = autoBookkeepingEnabled && rootHealthy == false
+    bankNotifyEnabled: Boolean = false,
+    hasEnabledBankNotifySources: Boolean = false,
+): Boolean = (autoBookkeepingEnabled || (bankNotifyEnabled && hasEnabledBankNotifySources)) &&
+    rootHealthy == false
 
 /**
  * Calm dedicated Pure-Root status shield button placed beside the clean Settings gear:

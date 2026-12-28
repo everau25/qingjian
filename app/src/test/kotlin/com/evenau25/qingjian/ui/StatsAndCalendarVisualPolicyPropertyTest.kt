@@ -229,7 +229,7 @@ class StatsAndCalendarVisualPolicyPropertyTest {
         }
         reachedStates shouldBe RootShieldVisualState.entries.toSet()
 
-        // Exhaustive 6-state matrix (2 x 3) for shouldShowHomeRootRecoveryBanner.
+        // Exhaustive 6-state matrix (2 x 3) for legacy 2-arg call to shouldShowHomeRootRecoveryBanner.
         val visitedBannerPairs = mutableSetOf<Pair<Boolean, Boolean?>>()
         checkAll(
             config.copy(iterations = 6),
@@ -248,6 +248,46 @@ class StatsAndCalendarVisualPolicyPropertyTest {
             }
         }
         visitedBannerPairs.size shouldBe 6
+
+        // P1-21: Exhaustive 24-state matrix (2 x 2 x 2 x 3) covering bank-notification-only mode.
+        val visitedFullMatrix = mutableSetOf<List<Any?>>()
+        checkAll(
+            config.copy(iterations = 24),
+            Exhaustive.boolean(),
+            Exhaustive.boolean(),
+            Exhaustive.boolean(),
+            Exhaustive.collection(nullableHealthStates),
+        ) { autoEnabled, bankEnabled, hasBankSources, rootHealthy ->
+            visitedFullMatrix += listOf(autoEnabled, bankEnabled, hasBankSources, rootHealthy)
+            val showBanner = shouldShowHomeRootRecoveryBanner(
+                autoBookkeepingEnabled = autoEnabled,
+                rootHealthy = rootHealthy,
+                bankNotifyEnabled = bankEnabled,
+                hasEnabledBankNotifySources = hasBankSources,
+            )
+            val anyCapture = autoEnabled || (bankEnabled && hasBankSources)
+            showBanner shouldBe (anyCapture && rootHealthy == false)
+        }
+        visitedFullMatrix.size shouldBe 24
+
+        // Structural guard: HomeScreen must forward bankNotifyEnabled and enabledBankNotifyIds.isNotEmpty().
+        val repoRoot = generateSequence(java.io.File(System.getProperty("user.dir") ?: ".").canonicalFile) {
+            it.parentFile
+        }.firstNotNullOfOrNull { dir ->
+            when {
+                java.io.File(dir, "settings.gradle.kts").isFile &&
+                    java.io.File(dir, "app/build.gradle.kts").isFile -> dir
+                java.io.File(dir, "qingjian/settings.gradle.kts").isFile &&
+                    java.io.File(dir, "qingjian/app/build.gradle.kts").isFile -> java.io.File(dir, "qingjian")
+                else -> null
+            }
+        } ?: error("Unable to locate qingjian repository root")
+        val homeSrc = java.io.File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/home/HomeScreen.kt",
+        ).readText(Charsets.UTF_8)
+        homeSrc.contains("bankNotifyEnabled = state.prefs.bankNotifyEnabled").shouldBeTrue()
+        homeSrc.contains("hasEnabledBankNotifySources = state.prefs.enabledBankNotifyIds.isNotEmpty()").shouldBeTrue()
     }
 
     @Test

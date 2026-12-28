@@ -232,7 +232,13 @@ fun HomeScreen(
                     bottom = bottomContentPadding,
                 ),
             ) {
-                if (shouldShowHomeRootRecoveryBanner(state.prefs.autoBookkeepingEnabled, rootHealthy)) {
+                if (shouldShowHomeRootRecoveryBanner(
+                        autoBookkeepingEnabled = state.prefs.autoBookkeepingEnabled,
+                        rootHealthy = rootHealthy,
+                        bankNotifyEnabled = state.prefs.bankNotifyEnabled,
+                        hasEnabledBankNotifySources = state.prefs.enabledBankNotifyIds.isNotEmpty(),
+                    )
+                ) {
                     item(key = "home_root_recovery") {
                         RootRecoveryBanner(
                             onOpenRootCenter = onOpenRootCenter,
