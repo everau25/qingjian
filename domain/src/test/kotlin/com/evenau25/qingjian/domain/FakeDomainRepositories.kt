@@ -280,7 +280,7 @@ class FakeDomainDatabase {
         val commit = CommitTransactionUseCase(txRunner, ledgerRepo, accountRepo, txRepo, identityRepo, clock, categoryRepo)
         val reconcile = ReconcileAccountUseCase(txRunner, accountRepo, ledgerRepo, categoryRepo, commit, clock)
         val stats = ComputeStatsUseCase(txRepo, categoryRepo, budgetRepo, clock)
-        val recurring = RunRecurringUseCase(txRunner, recurringRepo, txRepo, commit, clock)
+        val recurring = RunRecurringUseCase(txRunner, recurringRepo, txRepo, commit, clock, accountRepo)
         val importer = ImportBillsUseCase(
             txRunner = txRunner,
             ledgerRepo = ledgerRepo,

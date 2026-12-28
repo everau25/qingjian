@@ -15,12 +15,14 @@ import com.evenau25.qingjian.core.bookkeeping.RecurringSchedule
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
+import com.evenau25.qingjian.domain.model.DomainConstraintException
 import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.MerchantRule
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.normalizeAccountName
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
+import com.evenau25.qingjian.domain.port.ChannelDefaultRepositoryPort
 import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
 import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
@@ -244,10 +246,79 @@ suspend fun saveMerchantRuleValidated(
     }
 }
 
+/** Detailed outcome of deleting or auto-archiving an account. */
+data class AccountDeleteResult(
+    val deleted: Boolean,
+    val pausedRecurringCount: Int = 0,
+    val hasTransactions: Boolean = false,
+)
+
+/** Returns the first archived account referenced by a recurring rule (`accountId` or `toAccountId`), or `null`. */
+internal suspend fun findArchivedAccountForRecurring(
+    accountId: Long,
+    toAccountId: Long?,
+    accountRepository: AccountRepositoryPort,
+): Account? {
+    accountRepository.getById(accountId)?.takeIf { it.isArchived }?.let { return it }
+    if (toAccountId != null) {
+        accountRepository.getById(toAccountId)?.takeIf { it.isArchived }?.let { return it }
+    }
+    return null
+}
+
+/**
+ * Deletes an unreferenced account (pruning any empty-shell merchant rules in the same transaction)
+ * or archives a referenced account while clearing non-default channel bindings and auto-pausing
+ * any enabled recurring rules bound to that account so closed cards are never silently charged.
+ */
+internal suspend fun deleteOrArchiveAccountValidated(
+    accountId: Long,
+    txRunner: TransactionRunner,
+    accountRepository: AccountRepositoryPort,
+    channelDefaultRepository: ChannelDefaultRepositoryPort,
+    recurringRepository: RecurringRepositoryPort,
+    merchantRuleRepository: MerchantRuleRepositoryPort,
+    transactionRepository: TransactionRepositoryPort,
+    clock: ClockPort,
+): AccountDeleteResult {
+    val existing = accountRepository.getById(accountId)
+        ?: throw DomainValidationException("账户不存在")
+    return try {
+        txRunner.inTransaction {
+            accountRepository.deleteById(accountId)
+            pruneOrphanedMerchantRules(merchantRuleRepository)
+        }
+        AccountDeleteResult(deleted = true)
+    } catch (_: DomainConstraintException) {
+        txRunner.inTransaction {
+            val latest = accountRepository.getById(accountId) ?: existing
+            accountRepository.upsert(
+                latest.copy(isArchived = true, updatedAtMs = clock.nowMillis()),
+            )
+            val boundChannels = channelDefaultRepository.getAll()
+                .filter { it.accountId == accountId && it.channel != AccountChannelResolver.CHANNEL_DEFAULT }
+            for (binding in boundChannels) {
+                channelDefaultRepository.clearChannelDefault(binding.channel)
+            }
+            val boundRecurring = recurringRepository.getAll()
+                .filter { it.isEnabled && (it.accountId == accountId || it.toAccountId == accountId) }
+            for (rule in boundRecurring) {
+                recurringRepository.upsert(rule.copy(isEnabled = false))
+            }
+            AccountDeleteResult(
+                deleted = false,
+                pausedRecurringCount = boundRecurring.size,
+                hasTransactions = transactionRepository.hasAnyForAccount(accountId),
+            )
+        }
+    }
+}
+
 /**
  * Atomically toggles a recurring rule. When re-enabling a previously disabled rule whose
  * `nextDueEpochDay` fell behind `today`, advances `nextDueEpochDay` along its original anchor
  * schedule to the earliest due date `>= today` so paused periods are never backfilled in bulk.
+ * Rejects enabling any rule whose bound account (`accountId` or `toAccountId`) is archived.
  */
 suspend fun toggleRecurringRuleValidated(
     ruleId: Long,
@@ -255,9 +326,22 @@ suspend fun toggleRecurringRuleValidated(
     txRunner: TransactionRunner,
     recurringRepository: RecurringRepositoryPort,
     clock: ClockPort,
+    accountRepository: AccountRepositoryPort? = null,
 ) = txRunner.inTransaction {
     val existing = recurringRepository.getById(ruleId)
         ?: throw DomainValidationException("周期规则不存在")
+    if (enabled && accountRepository != null) {
+        val archived = findArchivedAccountForRecurring(
+            accountId = existing.accountId,
+            toAccountId = existing.toAccountId,
+            accountRepository = accountRepository,
+        )
+        if (archived != null) {
+            throw DomainValidationException(
+                "关联账户「${archived.name}」已归档，请先编辑更换账户或恢复该账户后再启用",
+            )
+        }
+    }
     val today = clock.today(clock.zoneId())
     val todayEpochDay = today.toEpochDay()
     val resolvedNextDue = if (!existing.isEnabled && enabled && existing.nextDueEpochDay < todayEpochDay) {

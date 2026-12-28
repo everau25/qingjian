@@ -7,9 +7,11 @@
 package com.evenau25.qingjian.domain.usecase
 
 import com.evenau25.qingjian.core.bookkeeping.RecurringSchedule
+import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
+import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
 import com.evenau25.qingjian.domain.port.SystemClockPort
@@ -56,6 +58,7 @@ class RunRecurringUseCase(
     private val txRepo: TransactionRepositoryPort,
     private val commitTransaction: CommitTransactionUseCase,
     private val clock: ClockPort = SystemClockPort,
+    private val accountRepo: AccountRepositoryPort? = null,
 ) {
     private val executionMutex = Mutex()
 
@@ -164,6 +167,7 @@ class RunRecurringUseCase(
                 freq = rule.frequency,
                 interval = rule.intervalCount.coerceAtLeast(1),
             )
+            var pausedArchivedAccountName: String? = null
             txRunner.inTransaction {
                 val latestRule = recurringRepo.getById(rule.id) ?: return@inTransaction
                 if (!latestRule.isEnabled || latestRule.nextDueEpochDay > dueEpochDay) {
@@ -172,6 +176,15 @@ class RunRecurringUseCase(
                 if (dueEpochDay == upToDate.toEpochDay() &&
                     latestRule.timeOfDayMinutes.coerceIn(0, END_OF_DAY_MINUTES) > upToMinuteOfDay
                 ) {
+                    return@inTransaction
+                }
+
+                val archivedAccount = accountRepo?.let { repo ->
+                    findArchivedAccountForRecurring(latestRule.accountId, latestRule.toAccountId, repo)
+                }
+                if (archivedAccount != null) {
+                    recurringRepo.upsert(latestRule.copy(isEnabled = false))
+                    pausedArchivedAccountName = archivedAccount.name
                     return@inTransaction
                 }
 
@@ -214,6 +227,11 @@ class RunRecurringUseCase(
                     ruleId = latestRule.id,
                     nextDueEpochDay = nextDueDate.toEpochDay(),
                     lastExecutedEpochDay = dueEpochDay,
+                )
+            }
+            if (pausedArchivedAccountName != null) {
+                throw DomainValidationException(
+                    "周期规则「${rule.name}」关联账户「$pausedArchivedAccountName」已归档，已自动暂停",
                 )
             }
         }

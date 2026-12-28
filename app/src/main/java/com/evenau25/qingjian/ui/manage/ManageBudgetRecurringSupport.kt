@@ -250,3 +250,39 @@ internal fun buildSavedBudget(
         updatedAtMs = nowMs,
     )
 }
+
+internal fun formatRecurringAccountDisplay(
+    account: Account?,
+    toAccount: Account? = null,
+): String {
+    val fromLabel = when {
+        account == null -> "账户"
+        account.isArchived -> "${account.name}（已归档）"
+        else -> account.name
+    }
+    if (toAccount == null) return fromLabel
+    val toLabel = if (toAccount.isArchived) "${toAccount.name}（已归档）" else toAccount.name
+    return "$fromLabel → $toLabel"
+}
+
+/**
+ * Returns an inline card warning for `RecurringManageScreen` whenever a rule's bound account
+ * (`accountId` or `toAccountId`) or category is archived.
+ */
+internal fun formatRecurringArchivedNotice(
+    account: Account?,
+    toAccount: Account?,
+    category: Category?,
+): String? {
+    val archivedAccount = account?.takeIf { it.isArchived } ?: toAccount?.takeIf { it.isArchived }
+    val archivedCategory = category?.takeIf { it.isArchived }
+    return when {
+        archivedAccount != null && archivedCategory != null ->
+            "账户「${archivedAccount.name}」与分类「${archivedCategory.name}」已归档，请编辑更换账户后再启用"
+        archivedAccount != null ->
+            "关联账户「${archivedAccount.name}」已归档，请编辑更换账户或恢复账户后再启用"
+        archivedCategory != null ->
+            "关联分类「${archivedCategory.name}」已归档"
+        else -> null
+    }
+}

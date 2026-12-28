@@ -1214,4 +1214,91 @@ class LedgerManagementPropertyTest {
                 keptArchived.accountId shouldBe refAcc.id
             }
         }
+
+    @Test
+    fun `P1-13 archiving an account auto-pauses enabled bound recurring rules and blocks re-enabling until active`() =
+        runBugProperty(
+            bugId = "P1-13",
+            testName = "archivingAccountAutoPausesBoundRecurringRulesAndBlocksReenable",
+            iterations = 50,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<AccountType>(),
+                Arb.enum<RecurrenceFrequency>(),
+            ) { accType, freq ->
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val targetAcc = db.seedAccount("acc_target", "旧房租卡", accType, 100_000L)
+                val siblingAcc = db.seedAccount("acc_sibling", "正常卡", AccountType.ASSET, 200_000L)
+                val sourceAcc = db.seedAccount("acc_source", "工资卡", AccountType.ASSET, 300_000L)
+
+                val directRuleId = fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, targetAcc.id, basics.foodCategoryId).copy(
+                        name = "自动房租",
+                        frequency = freq,
+                        isEnabled = true,
+                    ),
+                )
+                val alreadyDisabledId = fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, targetAcc.id, basics.foodCategoryId).copy(
+                        name = "手动已停规则",
+                        frequency = freq,
+                        isEnabled = false,
+                    ),
+                )
+                val transferInRuleId = fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, sourceAcc.id, null).copy(
+                        name = "自动还旧卡",
+                        type = TransactionKind.TRANSFER,
+                        categoryId = null,
+                        toAccountId = targetAcc.id,
+                        frequency = freq,
+                        isEnabled = true,
+                    ),
+                )
+                val siblingRuleId = fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, siblingAcc.id, basics.foodCategoryId).copy(
+                        name = "正常会员",
+                        frequency = freq,
+                        isEnabled = true,
+                    ),
+                )
+
+                // Archiving targetAcc MUST pause enabled direct & transfer-in rules, keeping sibling untouched.
+                val deleteOutcome = fixture.manage.deleteOrArchiveAccountDetailed(targetAcc.id)
+                deleteOutcome.deleted.shouldBeFalse()
+                deleteOutcome.pausedRecurringCount shouldBe 2
+                deleteOutcome.hasTransactions.shouldBeFalse()
+                db.accountRepo.getById(targetAcc.id).shouldNotBeNull().isArchived.shouldBeTrue()
+                db.recurringRepo.getById(directRuleId).shouldNotBeNull().isEnabled.shouldBeFalse()
+                db.recurringRepo.getById(transferInRuleId).shouldNotBeNull().isEnabled.shouldBeFalse()
+                db.recurringRepo.getById(alreadyDisabledId).shouldNotBeNull().isEnabled.shouldBeFalse()
+                db.recurringRepo.getById(siblingRuleId).shouldNotBeNull().isEnabled.shouldBeTrue()
+
+                // Attempting to toggle ON a rule bound to archived account MUST fail cleanly.
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.toggleRecurringRule(directRuleId, true)
+                }.message.shouldNotBeNull().shouldContain("已归档")
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.toggleRecurringRule(transferInRuleId, true)
+                }.message.shouldNotBeNull().shouldContain("已归档")
+
+                // Attempting to save an ENABLED rule bound to archived account MUST fail; disabled edit still allowed.
+                val pausedDirect = db.recurringRepo.getById(directRuleId).shouldNotBeNull()
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveRecurringRule(pausedDirect.copy(isEnabled = true))
+                }.message.shouldNotBeNull().shouldContain("已归档")
+                fixture.manage.saveRecurringRule(pausedDirect.copy(name = "待更换账户房租"))
+                db.recurringRepo.getById(directRuleId).shouldNotBeNull().name shouldBe "待更换账户房租"
+
+                // Restoring targetAcc does NOT silently auto-re-enable paused rules; user can re-enable explicitly.
+                fixture.manage.restoreAccount(targetAcc.id)
+                db.recurringRepo.getById(directRuleId).shouldNotBeNull().isEnabled.shouldBeFalse()
+                fixture.manage.toggleRecurringRule(directRuleId, true)
+                db.recurringRepo.getById(directRuleId).shouldNotBeNull().isEnabled.shouldBeTrue()
+            }
+        }
 }

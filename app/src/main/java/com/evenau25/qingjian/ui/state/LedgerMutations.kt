@@ -25,6 +25,7 @@ import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
 import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
+import com.evenau25.qingjian.domain.usecase.AccountDeleteResult
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.domain.usecase.restoreAccountById as domainRestoreAccountById
 import com.evenau25.qingjian.domain.usecase.restoreCategoryById as domainRestoreCategoryById
@@ -80,8 +81,13 @@ internal class LedgerMutations(
     suspend fun restoreAccount(accountId: Long): Account =
         data.ledgerManagementUseCase.restoreAccount(accountId)
 
-    suspend fun deleteOrArchiveAccount(accountId: Long): Boolean =
-        data.ledgerManagementUseCase.deleteOrArchiveAccount(accountId)
+    suspend fun deleteOrArchiveAccount(accountId: Long): AccountDeleteResult {
+        val result = data.ledgerManagementUseCase.deleteOrArchiveAccountDetailed(accountId)
+        if (!result.deleted && result.pausedRecurringCount > 0) {
+            data.rescheduleAllAlarms()
+        }
+        return result
+    }
 
     suspend fun saveCategory(category: Category): Long =
         data.ledgerManagementUseCase.saveCategory(category)

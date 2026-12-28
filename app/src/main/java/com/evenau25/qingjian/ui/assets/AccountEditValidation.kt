@@ -193,10 +193,19 @@ data class AccountDeleteOutcomeUi(
     val snackbarMessage: String,
 )
 
+internal fun formatAccountDeleteDialogMessage(activeBoundRecurringCount: Int): String =
+    if (activeBoundRecurringCount > 0) {
+        "若该账户无关联流水将直接删除；若已有历史流水或周期规则则自动归档，历史账单不受影响。当前关联的 $activeBoundRecurringCount 条启用中周期记账将同步自动暂停。"
+    } else {
+        "若该账户无关联流水将直接删除；若已有历史流水则自动归档，历史账单不受影响。"
+    }
+
 internal fun resolveAccountDeleteOutcomeUi(
     accountName: String,
     wasArchived: Boolean,
     deleted: Boolean,
+    pausedRecurringCount: Int = 0,
+    hasTransactions: Boolean = true,
 ): AccountDeleteOutcomeUi = when {
     deleted -> AccountDeleteOutcomeUi(
         navTarget = AccountDeleteNavTarget.POP_TO_ASSETS,
@@ -204,10 +213,32 @@ internal fun resolveAccountDeleteOutcomeUi(
     )
     wasArchived -> AccountDeleteOutcomeUi(
         navTarget = AccountDeleteNavTarget.POP_BACK_ONE,
-        snackbarMessage = "「$accountName」存在历史流水，已保留为归档状态，不可永久删除",
+        snackbarMessage = buildString {
+            append(
+                if (hasTransactions) {
+                    "「$accountName」存在历史流水，已保留为归档状态，不可永久删除"
+                } else {
+                    "「$accountName」存在关联周期规则，已保留为归档状态，不可永久删除"
+                },
+            )
+            if (pausedRecurringCount > 0) {
+                append("，并已自动暂停 $pausedRecurringCount 条周期记账")
+            }
+        },
     )
     else -> AccountDeleteOutcomeUi(
         navTarget = AccountDeleteNavTarget.POP_BACK_ONE,
-        snackbarMessage = "「$accountName」存在历史流水，已自动归档",
+        snackbarMessage = buildString {
+            append(
+                if (hasTransactions) {
+                    "「$accountName」存在历史流水，已自动归档"
+                } else {
+                    "「$accountName」存在关联周期规则，已自动归档"
+                },
+            )
+            if (pausedRecurringCount > 0) {
+                append("，并已自动暂停 $pausedRecurringCount 条周期记账")
+            }
+        },
     )
 }

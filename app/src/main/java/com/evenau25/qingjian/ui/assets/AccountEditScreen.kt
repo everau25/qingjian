@@ -390,10 +390,13 @@ fun AccountEditScreen(
     }
 
     if (!appLocked && showDeleteDialog && existing != null) {
+        val activeBoundRecurringCount = state.recurringRules.count {
+            it.isEnabled && (it.accountId == existing.id || it.toAccountId == existing.id)
+        }
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             title = { Text("删除或归档「${existing.name}」") },
-            text = { Text("若该账户无关联流水将直接删除；若已有历史流水则自动归档，历史账单不受影响。") },
+            text = { Text(formatAccountDeleteDialogMessage(activeBoundRecurringCount)) },
             dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text("取消") } },
             confirmButton = {
                 TextButton(
@@ -405,12 +408,14 @@ fun AccountEditScreen(
                         val wasArchived = existing.isArchived
                         viewModel.deleteOrArchiveAccount(existing.id) { res ->
                             saving = false
-                            res.onSuccess { deleted ->
+                            res.onSuccess { outcome ->
                                 onAccountDeletedOrArchived(
                                     resolveAccountDeleteOutcomeUi(
                                         accountName = targetName,
                                         wasArchived = wasArchived,
-                                        deleted = deleted,
+                                        deleted = outcome.deleted,
+                                        pausedRecurringCount = outcome.pausedRecurringCount,
+                                        hasTransactions = outcome.hasTransactions,
                                     ),
                                 )
                             }

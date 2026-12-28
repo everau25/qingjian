@@ -643,4 +643,76 @@ class BudgetAndRecurringManagePropertyTest {
         editedToIncome.toAccountId.shouldBeNull()
         editedToIncome.categoryId shouldBe 11L
     }
+
+    @Test
+    fun `P1-13 RecurringManageScreen highlights archived accounts and categories on cards and surfaces toggle errors`() =
+        runBugProperty(
+            bugId = "P1-13",
+            testName = "recurringCardArchivedDisplayAndNoticeInvariants",
+            iterations = 50,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.element(true, false),
+                Arb.element(true, false),
+                Arb.element(true, false),
+            ) { accArchived, toAccArchived, catArchived ->
+                val acc = sampleAccount(id = 1L, isArchived = accArchived)
+                val toAcc = sampleAccount(id = 2L, isArchived = toAccArchived)
+                val cat = sampleCategory(id = 3L, isArchived = catArchived)
+
+                val singleDisplay = formatRecurringAccountDisplay(acc)
+                if (accArchived) {
+                    singleDisplay shouldContain "（已归档）"
+                } else {
+                    singleDisplay shouldBe acc.name
+                }
+
+                val transferDisplay = formatRecurringAccountDisplay(acc, toAcc)
+                transferDisplay shouldContain "→"
+                if (toAccArchived) {
+                    transferDisplay shouldContain "${toAcc.name}（已归档）"
+                }
+
+                val notice = formatRecurringArchivedNotice(acc, if (toAccArchived) toAcc else null, cat)
+                when {
+                    (accArchived || toAccArchived) && catArchived -> {
+                        notice.shouldNotBeNull().shouldContain("已归档")
+                        notice shouldContain "更换账户"
+                    }
+                    accArchived || toAccArchived -> {
+                        notice.shouldNotBeNull().shouldContain("关联账户")
+                        notice shouldContain "已归档"
+                    }
+                    catArchived -> {
+                        notice.shouldNotBeNull().shouldContain("关联分类")
+                        notice shouldContain "已归档"
+                    }
+                    else -> notice.shouldBeNull()
+                }
+            }
+
+            var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+            var repoRoot: File? = null
+            while (dir != null) {
+                if (File(dir, "settings.gradle.kts").isFile && File(dir, "app/build.gradle.kts").isFile) {
+                    repoRoot = dir
+                    break
+                }
+                val child = File(dir, "qingjian")
+                if (File(child, "settings.gradle.kts").isFile && File(child, "app/build.gradle.kts").isFile) {
+                    repoRoot = child
+                    break
+                }
+                dir = dir.parentFile
+            }
+            val recurringScreenText = File(
+                repoRoot.shouldNotBeNull(),
+                "app/src/main/java/com/evenau25/qingjian/ui/manage/RecurringManageScreen.kt",
+            ).readText(Charsets.UTF_8)
+            recurringScreenText shouldContain "formatRecurringAccountDisplay("
+            recurringScreenText shouldContain "formatRecurringArchivedNotice("
+            recurringScreenText shouldContain "viewModel.toggleRecurringRule(rule.id, enabled)"
+            recurringScreenText shouldContain "onFailure"
+        }
 }

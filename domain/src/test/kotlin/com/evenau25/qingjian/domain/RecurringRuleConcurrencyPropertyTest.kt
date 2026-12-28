@@ -306,4 +306,82 @@ class RecurringRuleConcurrencyPropertyTest {
             db.accountRepo.getById(acc.id)!!.balanceCents shouldBe (initBalance - morningAmt - eveningAmt)
         }
     }
+
+    @Test
+    fun `P1-13 runDue refuses to post to archived accounts auto-pauses the rule and isolates healthy siblings`() =
+        runBugProperty(
+            bugId = "P1-13",
+            testName = "runDueBlocksArchivedAccountAutoPausesAndPreservesHealthySiblings",
+            iterations = 50,
+        ) { config ->
+            checkAll(
+                config,
+                SyntheticArbs.localDate(2025, 2029),
+                SyntheticArbs.realisticBillCents(),
+                Arb.boolean(),
+            ) { today, amount, archiveAsTransferTarget ->
+                val zone = ZoneId.of("Asia/Shanghai")
+                val clock = TestClockPort(
+                    initialEpochMs = today.atTime(12, 0).atZone(zone).toInstant().toEpochMilli(),
+                    zone = zone,
+                )
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+
+                val archivedBalance = 500_000L
+                val activeBalance = 800_000L
+                val archivedAcc = db.seedAccount("acc_arch", "已销招行卡", AccountType.ASSET, archivedBalance)
+                db.accountRepo.upsert(archivedAcc.copy(isArchived = true))
+                val activeAcc = db.seedAccount("acc_act", "主力卡", AccountType.ASSET, activeBalance)
+
+                val archivedRuleId = db.recurringRepo.upsert(
+                    RecurringRule(
+                        uid = "rule_arch_${today}_$archiveAsTransferTarget",
+                        name = "旧卡固定扣款",
+                        ledgerId = basics.ledgerId,
+                        type = if (archiveAsTransferTarget) TransactionKind.TRANSFER else TransactionKind.EXPENSE,
+                        amountCents = amount,
+                        categoryId = if (archiveAsTransferTarget) null else basics.foodCategoryId,
+                        accountId = if (archiveAsTransferTarget) activeAcc.id else archivedAcc.id,
+                        toAccountId = if (archiveAsTransferTarget) archivedAcc.id else null,
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        dayOfMonth = today.dayOfMonth,
+                        startEpochDay = today.toEpochDay(),
+                        nextDueEpochDay = today.toEpochDay(),
+                        isEnabled = true,
+                    ),
+                )
+                val healthyRuleId = db.recurringRepo.upsert(
+                    RecurringRule(
+                        uid = "rule_ok_$today",
+                        name = "正常订阅",
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = amount,
+                        categoryId = basics.foodCategoryId,
+                        accountId = activeAcc.id,
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        dayOfMonth = today.dayOfMonth,
+                        startEpochDay = today.toEpochDay(),
+                        nextDueEpochDay = today.toEpochDay(),
+                        isEnabled = true,
+                    ),
+                )
+
+                val firstSweep = fixture.recurring.runDue(today)
+                firstSweep.createdCount shouldBe 1
+                firstSweep.failedRuleIds shouldBe setOf(archivedRuleId)
+                firstSweep.failedRules.single().message.contains("已归档") shouldBe true
+                db.txRepo.getAll().map { it.recurringRuleId } shouldBe listOf(healthyRuleId)
+                db.accountRepo.getById(archivedAcc.id)!!.balanceCents shouldBe archivedBalance
+                db.accountRepo.getById(activeAcc.id)!!.balanceCents shouldBe (activeBalance - amount)
+                db.recurringRepo.getById(archivedRuleId)!!.isEnabled shouldBe false
+
+                // Subsequent sweep MUST NOT keep failing or retrying the auto-paused rule.
+                val secondSweep = fixture.recurring.runDue(today)
+                secondSweep.createdCount shouldBe 0
+                secondSweep.failedRules.size shouldBe 0
+            }
+        }
 }

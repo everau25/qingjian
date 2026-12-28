@@ -260,30 +260,20 @@ class LedgerManagementUseCase(
         }
     }
 
-    suspend fun deleteOrArchiveAccount(accountId: Long): Boolean {
-        val existing = accountRepo.getById(accountId)
-            ?: throw DomainValidationException("账户不存在")
-        return try {
-            txRunner.inTransaction {
-                accountRepo.deleteById(accountId)
-                pruneOrphanedMerchantRules(merchantRuleRepo)
-            }
-            true
-        } catch (_: DomainConstraintException) {
-            txRunner.inTransaction {
-                val latest = accountRepo.getById(accountId) ?: existing
-                accountRepo.upsert(
-                    latest.copy(isArchived = true, updatedAtMs = clock.nowMillis()),
-                )
-                val boundChannels = channelDefaultRepo.getAll()
-                    .filter { it.accountId == accountId && it.channel != AccountChannelResolver.CHANNEL_DEFAULT }
-                for (binding in boundChannels) {
-                    channelDefaultRepo.clearChannelDefault(binding.channel)
-                }
-            }
-            false
-        }
-    }
+    suspend fun deleteOrArchiveAccountDetailed(accountId: Long): AccountDeleteResult =
+        deleteOrArchiveAccountValidated(
+            accountId = accountId,
+            txRunner = txRunner,
+            accountRepository = accountRepo,
+            channelDefaultRepository = channelDefaultRepo,
+            recurringRepository = recurringRepo,
+            merchantRuleRepository = merchantRuleRepo,
+            transactionRepository = txRepo,
+            clock = clock,
+        )
+
+    suspend fun deleteOrArchiveAccount(accountId: Long): Boolean =
+        deleteOrArchiveAccountDetailed(accountId).deleted
 
     suspend fun saveCategory(category: Category): Long {
         val trimmed = category.name.trim()
@@ -418,6 +408,14 @@ class LedgerManagementUseCase(
             if (sanitizedToAccountId != null && accountRepo.getById(sanitizedToAccountId) == null) {
                 throw DomainValidationException("转入账户不存在")
             }
+            if (rule.isEnabled) {
+                val archived = findArchivedAccountForRecurring(rule.accountId, sanitizedToAccountId, accountRepo)
+                if (archived != null) {
+                    throw DomainValidationException(
+                        "关联账户「${archived.name}」已归档，请先更换为启用账户或先暂停规则",
+                    )
+                }
+            }
             if (sanitizedCategoryId != null) {
                 val cat = categoryRepo.getById(sanitizedCategoryId)
                     ?: throw DomainValidationException("关联分类不存在")
@@ -449,6 +447,7 @@ class LedgerManagementUseCase(
             txRunner = txRunner,
             recurringRepository = recurringRepo,
             clock = clock,
+            accountRepository = accountRepo,
         )
     }
 

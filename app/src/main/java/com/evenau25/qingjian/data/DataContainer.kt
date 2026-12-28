@@ -141,6 +141,7 @@ class QingJianDataLayer(
         txRepo = transactionRepository,
         commitTransaction = commitTransactionUseCase,
         clock = clock,
+        accountRepo = accountRepository,
     )
     val importBillsUseCase = ImportBillsUseCase(
         txRunner = txRunner,

@@ -663,9 +663,34 @@ class AccountAndCategoryLifecyclePropertyTest {
 
             editScreenText shouldContain "onAccountDeletedOrArchived"
             editScreenText shouldContain "resolveAccountDeleteOutcomeUi("
+            editScreenText shouldContain "formatAccountDeleteDialogMessage("
             appRootText shouldContain "onAccountDeletedOrArchived"
             appRootText shouldContain "popBackStack(AssetsRoute, inclusive = false)"
             appRootText shouldContain "outcome.snackbarMessage"
+
+            // P1-13: archiving an account with active recurring rules reports exact pause count.
+            val pausedWithTx = resolveAccountDeleteOutcomeUi(
+                accountName = "招行卡",
+                wasArchived = false,
+                deleted = false,
+                pausedRecurringCount = 2,
+                hasTransactions = true,
+            )
+            pausedWithTx.navTarget shouldBe AccountDeleteNavTarget.POP_BACK_ONE
+            pausedWithTx.snackbarMessage shouldContain "历史流水"
+            pausedWithTx.snackbarMessage shouldContain "已自动暂停 2 条周期记账"
+
+            val pausedRecurringOnly = resolveAccountDeleteOutcomeUi(
+                accountName = "旧房租卡",
+                wasArchived = false,
+                deleted = false,
+                pausedRecurringCount = 1,
+                hasTransactions = false,
+            )
+            pausedRecurringOnly.snackbarMessage shouldContain "关联周期规则"
+            pausedRecurringOnly.snackbarMessage shouldContain "已自动暂停 1 条周期记账"
+            formatAccountDeleteDialogMessage(activeBoundRecurringCount = 2) shouldContain "2 条启用中周期记账"
+            formatAccountDeleteDialogMessage(activeBoundRecurringCount = 0) shouldNotContain "自动暂停"
         }
 
     private fun locateRepoRoot(): File {

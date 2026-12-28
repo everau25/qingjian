@@ -31,6 +31,7 @@ import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TrashedTransaction
+import com.evenau25.qingjian.domain.usecase.AccountDeleteResult
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.ui.add.AddSheetRequest
 import com.evenau25.qingjian.ui.add.AddSheetSessionCache
@@ -407,7 +408,7 @@ class LedgerViewModel(
 
     fun saveAccount(account: Account, onResult: (Result<Long>) -> Unit = {}) = runMutation(onResult) { mutations.saveAccount(account) }
     fun restoreAccount(accountId: Long, onResult: (Result<Account>) -> Unit = {}) = runMutation(onResult) { mutations.restoreAccount(accountId) }
-    fun deleteOrArchiveAccount(accountId: Long, onResult: (Result<Boolean>) -> Unit = {}) = runMutation(onResult) { mutations.deleteOrArchiveAccount(accountId) }
+    fun deleteOrArchiveAccount(accountId: Long, onResult: (Result<AccountDeleteResult>) -> Unit = {}) = runMutation(onResult) { mutations.deleteOrArchiveAccount(accountId) }
     fun saveCategory(category: Category, onResult: (Result<Long>) -> Unit = {}) = runMutation(onResult) { mutations.saveCategory(category) }
     fun restoreCategory(categoryId: Long, onResult: (Result<Category>) -> Unit = {}) = runMutation(onResult) { mutations.restoreCategory(categoryId) }
     fun deleteCategory(categoryId: Long, onResult: (Result<Boolean>) -> Unit = {}) = runMutation(onResult) { mutations.deleteCategory(categoryId) }
@@ -417,7 +418,7 @@ class LedgerViewModel(
     fun deleteBudget(budgetId: Long, onResult: (Result<Unit>) -> Unit = {}) = runMutation(onResult) { data.budgetRepository.deleteById(budgetId) }
     fun saveRecurringRule(rule: RecurringRule, onResult: (Result<Long>) -> Unit = {}) = runMutation(onResult) { mutations.saveRecurringRule(rule) }
     fun deleteRecurringRule(ruleId: Long, onResult: (Result<Unit>) -> Unit = {}) = runMutation(onResult) { mutations.deleteRecurringRule(ruleId) }
-    fun toggleRecurringRule(ruleId: Long, enabled: Boolean, onResult: (Result<Unit>) -> Unit = {}) = runMutation(onResult) { mutations.toggleRecurringRule(ruleId, enabled) }
+    fun toggleRecurringRule(ruleId: Long, enabled: Boolean, onResult: (Result<Unit>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.toggleRecurringRule(ruleId, enabled) }
     fun saveMerchantRule(
         id: Long,
         direction: Direction,

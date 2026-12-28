@@ -135,8 +135,11 @@ fun RecurringManageScreen(
             } else {
                 items(state.recurringRules, key = { it.id }) { rule ->
                     val account = state.accountsById[rule.accountId]
-                    val accName = account?.name ?: "账户"
+                    val toAccount = rule.toAccountId?.let { state.accountsById[it] }
+                    val accName = formatRecurringAccountDisplay(account, toAccount)
+                    val hasArchivedAccount = account?.isArchived == true || toAccount?.isArchived == true
                     val cat = rule.categoryId?.let { state.categoriesById[it] }
+                    val archivedNotice = formatRecurringArchivedNotice(account, toAccount, cat)
                     val isIncome = rule.type == TransactionKind.INCOME
                     val badgeColors = resolveBadgeColors(
                         rawHex = cat?.colorHex,
@@ -183,7 +186,7 @@ fun RecurringManageScreen(
                                     Text(
                                         text = accName,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (hasArchivedAccount) jade.statusWarn else MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -193,11 +196,25 @@ fun RecurringManageScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                if (archivedNotice != null) {
+                                    Text(
+                                        text = archivedNotice,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = jade.statusWarn,
+                                    )
+                                }
                             }
                             Switch(
                                 checked = rule.isEnabled,
                                 onCheckedChange = { enabled ->
-                                    viewModel.toggleRecurringRule(rule.id, enabled)
+                                    viewModel.toggleRecurringRule(rule.id, enabled) { res ->
+                                        res.onFailure { err ->
+                                            scope.launch {
+                                                snackbar.currentSnackbarData?.dismiss()
+                                                snackbar.showSnackbar(viewModel.friendlyErrorMessage(err))
+                                            }
+                                        }
+                                    }
                                 },
                             )
                             IconButton(onClick = { editing = rule }) {
