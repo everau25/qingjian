@@ -333,14 +333,32 @@ internal fun populateOverlayEditorChips(
 
     val dir = if (selectedType == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
     views.categoryRow.removeAllViews()
-    categories.filter { !it.isArchived && it.direction == dir }.take(10).forEach { cat ->
+    var selectedCategoryChip: View? = null
+    categories.filter { !it.isArchived && it.direction == dir }.forEach { cat ->
         val selected = cat.id == selectedCategoryId
-        views.categoryRow.addView(
-            context.pillButton(cat.name, if (selected) palette.primaryContainer else palette.surfaceLow, if (selected) palette.onPrimaryContainer else palette.onSurface, minHeightDp = 48f, bold = selected, strokeColor = if (selected) palette.primary else null) {
-                onCategorySelected(cat.id)
-            },
-            horizontalWrapParams(marginEndPx = context.dpPx(8f)),
-        )
+        val chip = context.pillButton(
+            label = cat.name,
+            bgColor = if (selected) palette.primaryContainer else palette.surfaceLow,
+            textColor = if (selected) palette.onPrimaryContainer else palette.onSurface,
+            minHeightDp = 48f,
+            bold = selected,
+            strokeColor = if (selected) palette.primary else null,
+        ) {
+            onCategorySelected(cat.id)
+        }
+        if (selected) selectedCategoryChip = chip
+        views.categoryRow.addView(chip, horizontalWrapParams(marginEndPx = context.dpPx(8f)))
+    }
+    val categoryScroller = views.categoryRow.parent as? HorizontalScrollView
+    val targetCategoryChip = selectedCategoryChip
+    if (categoryScroller != null && targetCategoryChip != null) {
+        categoryScroller.post {
+            val viewWidth = categoryScroller.width
+            val scrollX = categoryScroller.scrollX
+            if (viewWidth <= 0 || targetCategoryChip.left < scrollX || targetCategoryChip.right > scrollX + viewWidth) {
+                categoryScroller.scrollTo((targetCategoryChip.left - context.dpPx(12f)).coerceAtLeast(0), 0)
+            }
+        }
     }
 
     views.accountRow.removeAllViews()
