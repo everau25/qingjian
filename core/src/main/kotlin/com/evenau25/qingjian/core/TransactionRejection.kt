@@ -17,8 +17,8 @@ object TransactionRejection {
     private val closed = Regex("交易(?:已)?关闭|订单(?:已)?关闭|订单已取消|交易已取消")
     private val refundPending = Regex("退款处理中|退款申请中|退款审核中|退款受理中|退款中|待退款|等待退款")
     private val awaitingReceipt = Regex("^(?:(?:当前|交易|转账)状态[：:]?)?(?:(?:待|等待).{0,40}收[款钱]|对方(?:尚未|未)收[款钱])(?:[，,。].*)?$")
-    private val paidTotal = Regex("^(?:实付款|实付金额|实际支付)[：:]?[¥￥]?([0-9]+(?:\\.[0-9]{1,2})?)(?:元)?$")
-    private val refundTotal = Regex("^退款(?:成功|完成)(?:支付宝|微信(?:支付渠道)?)?[：:]?[¥￥]([0-9]+(?:\\.[0-9]{1,2})?)(?:元)?$")
+    private val paidTotal = Regex("^(?:实付款|实付金额|实际支付)[：:]?[¥￥]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]{1,2})?)(?:元)?$")
+    private val refundTotal = Regex("^退款(?:成功|完成)(?:支付宝|微信(?:支付渠道)?)?[：:]?[¥￥]((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.[0-9]{1,2})?)(?:元)?$")
 
     fun reason(raw: String, manualCapture: Boolean = false): String? {
         val normalized = Normalizer.normalize(raw, Normalizer.Form.NFKC)

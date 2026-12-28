@@ -36,7 +36,12 @@ object CapturePrivacy {
         "K宝", "k宝", "K令", "k令", "安全码",
         "安全验证", "身份验证", "指纹验证", "人脸验证", "面容验证", "刷脸验证",
         "刷脸认证", "人脸识别", "实名认证", "绑定银行卡",
-        "指纹支付", "刷脸支付", "验证指纹", "验证身份", "确认支付", "确认付款", "立即付款",
+        "验证指纹", "验证身份", "确认支付", "确认付款", "立即付款",
+    )
+
+    private val biometricPayLabels = listOf("指纹支付", "刷脸支付")
+    private val biometricPayPromoRegex = Regex(
+        "(?:开通|开启|启用|设置|升级|体验|了解|管理|支持)(?:快捷|免密|微信|支付宝)?(?:指纹支付|刷脸支付)",
     )
 
     private val sensitiveCvvToken = Regex("(?<![A-Za-z])cvv2?(?![A-Za-z])", RegexOption.IGNORE_CASE)
@@ -120,8 +125,11 @@ object CapturePrivacy {
             if (rawLine.isBlank()) return@any false
             val normalized = normalize(rawLine)
             val folded = inlineWhitespace.replace(normalized, "")
+            val withoutBiometricPromo = biometricPayPromoRegex.replace(folded, "")
             sensitiveLabels.any { label ->
                 normalized.contains(label) || folded.contains(label)
+            } || biometricPayLabels.any { label ->
+                withoutBiometricPromo.contains(label)
             } || sensitiveCvvToken.containsMatchIn(normalized) ||
                 sensitiveCvvToken.containsMatchIn(folded) ||
                 spacedCvvToken.containsMatchIn(normalized) ||

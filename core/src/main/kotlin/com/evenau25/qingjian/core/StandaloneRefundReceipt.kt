@@ -19,7 +19,7 @@ object StandaloneRefundReceipt {
     private val fullRefundPattern = Regex("已全[额颌]退款|已全部退款|全额退款成功")
     private val arrivalPattern = Regex("退款成功|退款已到账|退款到账成功")
     private val detailMarkers = Regex("查看原账单|退款方式|退回方式|退款到账时间")
-    private val originalPaymentMarkers = Regex("原(?:付款|支付|交易|订单)金[额額]{1,2}|原付[：:¥0-9]|累计(?:成功)?退款|已部分退款")
+    private val originalPaymentMarkers = Regex("原(?:付款|支付|交易|订单)金[额額]{1,2}|原付[：:¥0-9]|累计(?:成功)?退款")
 
     fun message(raw: String): String =
         if (fullRefundPattern.containsMatchIn(raw.filterNot(Char::isWhitespace))) "已全额退款，不予记账" else MESSAGE

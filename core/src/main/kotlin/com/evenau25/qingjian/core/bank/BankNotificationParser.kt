@@ -445,6 +445,7 @@ object BankNotificationParser {
         }
         val suffix = when {
             isRefund -> "退款"
+            direction == Direction.INCOME && cardKind == BankCardKind.CREDIT && text.contains("还款") -> "还款"
             direction == Direction.INCOME -> "入账"
             else -> "消费"
         }
@@ -462,12 +463,7 @@ object BankNotificationParser {
         normBody: String,
         isRefund: Boolean = false,
     ): String {
-        val timeKey = if (timeExplicit) {
-            // Minute precision matches the bank notification timestamp (e.g. 12月17日14:01).
-            "t:${occurredAtMs / 60_000L}"
-        } else {
-            "b:${occurredAtMs / 120_000L}"
-        }
+        val timeKey = BankNotificationPatterns.formatEventTimeKey(occurredAtMs, timeExplicit, normBody)
         val kindTag = if (isRefund) "REFUND" else direction.name
         val raw = "bank_notify|$packageName|$bankId|${cardTail.orEmpty()}|$kindTag|$amountCents|$timeKey|${normBody.take(96)}"
         return "bank_notify:${sha256Hex(raw)}"

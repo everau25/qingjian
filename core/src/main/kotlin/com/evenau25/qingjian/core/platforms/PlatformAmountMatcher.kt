@@ -18,7 +18,7 @@ import com.evenau25.qingjian.core.Money
  */
 internal object PlatformAmountMatcher {
     val transactionLabels = listOf(
-        "交易单号", "转账单号", "支付宝交易号", "交易号", "订单编号", "订单号",
+        "交易单号", "转账单号", "支付宝交易号", "交易号", "拼多多订单编号", "拼多多订单号", "订单编号", "订单号",
         "交易流水号", "转账流水号", "业务流水号", "流水号",
     )
 
@@ -73,7 +73,7 @@ internal object PlatformAmountMatcher {
     val nonFreeShippingFee = Regex("(?<!免)运费")
     val fullReductionPattern = Regex("满[0-9.,]+减[0-9.,]+")
     private val promoUpsellPattern = Regex("开通.{0,8}(?:支付|白条|月付|免密|会员)|开会员")
-    private val idPattern = Regex("[0-9A-Za-z]{16,64}")
+    private val idPattern = Regex("[0-9A-Za-z][0-9A-Za-z_-]{15,63}")
     private val bareAmount = Regex("[+\\-−]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2}")
     private val ocrCurrencyGlyphAmount = Regex("^[¥Y][+\\-−]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,9})\\.[0-9]{2})$")
     private val currencyAmount = Regex(

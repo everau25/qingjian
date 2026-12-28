@@ -46,14 +46,15 @@ internal object BankNotificationPatterns {
     )
 
     val expenseAmountPatterns: List<Regex> = listOf(
-        Regex("(?:发生一笔|完成一笔|成功)?(?:消费|刷卡消费|快捷支付|网上支付|线上支付|扫码支付|POS消费|预授权完成|支出|支取|扣款|扣费|代扣|转出|汇出|转账支出|付款|支付|缴费|取款|取现|消费支出)(?:金额)?(?:人民币|RMB|CNY|¥|￥|为|：|:|\\s|[-－]){0,7}$AMT\\s*元?"),
+        Regex("(?:发生一笔|完成一笔|成功)?(?:消费|刷卡消费|快捷支付|网上支付|线上支付|扫码支付|POS消费|预授权完成|支出|支取|扣款|扣费|代扣|转出|汇出|转账支出|付款|支付|缴费|取款|取现|消费支出|还信用卡|向[^，,。]{0,16}信用卡还款|还款转出|还款支出|还款扣款)(?:金额)?(?:人民币|RMB|CNY|¥|￥|为|：|:|\\s|[-－]){0,7}$AMT\\s*元?"),
         Regex("(?:[-－]\\s*)?(?:人民币|RMB|CNY|¥|￥)\\s*(?:[-－]\\s*)?$AMT\\s*元?\\s*(?:消费|支出|扣款|扣费|转出|付款|支付)"),
         Regex("[-－]\\s*$AMT\\s*元\\s*(?:消费|支出|扣款|扣费|转出|付款|支付)"),
     )
 
     val incomeAmountPatterns: List<Regex> = listOf(
-        Regex("(?:发生一笔|完成一笔|成功)?(?:收入|入账|到账|转入|汇入|收款|存入|代发工资|工资入账|奖金入账|报销入账|银联入账|网银转入|跨行转入)(?:金额)?(?:人民币|RMB|CNY|¥|￥|为|：|:|\\s|[+＋]){0,7}$AMT\\s*元?"),
-        Regex("(?:[+＋]\\s*)?(?:人民币|RMB|CNY|¥|￥)\\s*(?:[+＋]\\s*)?$AMT\\s*元?\\s*(?:收入|入账|到账|转入|汇入|收款|存入)"),
+        Regex("(?:发生一笔|完成一笔|成功)?(?:收入|入账|到账|转入|汇入|收款|存入|代发工资|工资入账|奖金入账|报销入账|银联入账|网银转入|跨行转入|成功还款|还款成功|还款入账|还款到账|收到还款)(?:金额)?(?:人民币|RMB|CNY|¥|￥|为|：|:|\\s|[+＋]){0,7}$AMT\\s*元?"),
+        Regex("还款(?:金额)?(?:人民币|RMB|CNY|¥|￥|为|：|:|\\s|[+＋]){0,7}$AMT\\s*元?\\s*(?:已?入账|已?到账|成功)"),
+        Regex("(?:[+＋]\\s*)?(?:人民币|RMB|CNY|¥|￥)\\s*(?:[+＋]\\s*)?$AMT\\s*元?\\s*(?:收入|入账|到账|转入|汇入|收款|存入|还款入账|还款到账)"),
         Regex("[+＋]\\s*$AMT\\s*元\\s*(?:收入|入账|到账|转入|汇入|收款|存入)"),
     )
 
@@ -67,8 +68,17 @@ internal object BankNotificationPatterns {
         "退款|退货|原路退回|消费退回|退回(?:卡|账户|零钱|银行卡|储蓄卡|信用卡|人民币|RMB|CNY|¥|￥|[0-9])|交易撤销|消费撤销|撤消退货|撤销退货",
     )
 
-    val expenseVerbCue = Regex("消费|支出|支取|扣款|扣费|代扣|转出|汇出|快捷支付|网上支付|扫码支付|付款|缴费|取款|取现")
-    val incomeVerbCue = Regex("收入|入账|到账|转入|汇入|收款|存入|工资|报销")
+    val expenseVerbCue = Regex("消费|支出|支取|扣款|扣费|代扣|转出|汇出|快捷支付|网上支付|扫码支付|付款|缴费|取款|取现|还信用卡")
+    val incomeVerbCue = Regex("收入|入账|到账|转入|汇入|收款|存入|工资(?!卡)|报销|成功还款|还款成功|还款入账|还款到账|收到还款")
+
+    private val explicitSecondsRegex = Regex("[0-9]{1,2}[:：][0-9]{2}[:：][0-9]{2}")
+    private const val NO_TIME_EVENT_BUCKET_MS = 15_000L
+
+    fun formatEventTimeKey(occurredAtMs: Long, timeExplicit: Boolean, normBody: String): String = when {
+        timeExplicit && explicitSecondsRegex.containsMatchIn(normBody) -> "s:${occurredAtMs / 1_000L}"
+        timeExplicit -> "t:${occurredAtMs / 60_000L}"
+        else -> "b:${occurredAtMs / NO_TIME_EVENT_BUCKET_MS}"
+    }
 
     val fullDateTimeRegex = Regex(
         "(20[0-9]{2})[年/.-]([0-9]{1,2})[月/.-]([0-9]{1,2})日?\\s*([0-9]{1,2})[:：]([0-9]{2})(?:[:：]([0-9]{2}))?",
