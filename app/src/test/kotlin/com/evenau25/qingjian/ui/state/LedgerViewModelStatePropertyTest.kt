@@ -532,4 +532,151 @@ class LedgerViewModelStatePropertyTest {
                 state.filteredMonthTransactions.single().id shouldBe pendingReviewExpense.id
             }
         }
+
+    @Test
+    fun `P2-2 buildMainUiState drops hard-deleted filterAccountId and filterCategoryId while keeping archived and pre-load filters`() =
+        runBugProperty(
+            bugId = "P2-2",
+            testName = "stale_deleted_filter_account_and_category_sanitized",
+            iterations = 60,
+        ) { config ->
+            val ledger = sampleLedger(id = 1L, isDefault = true)
+            val today = LocalDate.of(2026, 12, 15)
+            val nowMs = today.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+            val activeAcc = com.evenau25.qingjian.domain.model.Account(
+                id = 1L,
+                uid = "a1",
+                name = "微信零钱",
+                nameNormalized = com.evenau25.qingjian.domain.model.normalizeAccountName("微信零钱"),
+                accountType = com.evenau25.qingjian.core.bookkeeping.AccountType.ASSET,
+            )
+            val archivedAcc = com.evenau25.qingjian.domain.model.Account(
+                id = 2L,
+                uid = "a2",
+                name = "旧银行卡",
+                nameNormalized = com.evenau25.qingjian.domain.model.normalizeAccountName("旧银行卡"),
+                accountType = com.evenau25.qingjian.core.bookkeeping.AccountType.ASSET,
+                isArchived = true,
+            )
+            val activeCat = com.evenau25.qingjian.domain.model.Category(
+                id = 10L,
+                uid = "c10",
+                name = "餐饮",
+                direction = com.evenau25.qingjian.core.Direction.EXPENSE,
+            )
+            val archivedCat = com.evenau25.qingjian.domain.model.Category(
+                id = 11L,
+                uid = "c11",
+                name = "旧分类",
+                direction = com.evenau25.qingjian.core.Direction.EXPENSE,
+                isArchived = true,
+            )
+            val txActive = sampleExpense(1L, ledger.id, 3_000L).copy(
+                accountId = activeAcc.id,
+                categoryId = activeCat.id,
+                occurredAtMs = nowMs,
+            )
+            val txArchived = sampleExpense(2L, ledger.id, 4_000L).copy(
+                accountId = archivedAcc.id,
+                categoryId = archivedCat.id,
+                occurredAtMs = nowMs,
+            )
+            val loadedGlobal = GlobalSnapshot(
+                ledgers = listOf(ledger),
+                allAccounts = listOf(activeAcc, archivedAcc),
+                allCategories = listOf(activeCat, archivedCat),
+                recurringRules = emptyList(),
+                importBatches = emptyList(),
+                isLoaded = true,
+            )
+            val scoped = LedgerScopedSnapshot(
+                ledgerId = ledger.id,
+                transactions = listOf(txActive, txArchived),
+                budgets = emptyList(),
+                isLoaded = true,
+            )
+
+            checkAll(
+                config,
+                Arb.long(100L..9_999L),
+                Arb.long(100L..9_999L),
+            ) { deletedAccId, deletedCatId ->
+                // 1. Loaded snapshot with hard-deleted filterAccountId / filterCategoryId clears stale filters.
+                val deletedState = buildMainUiState(
+                    global = loadedGlobal,
+                    prefs = AppPreferences(activeLedgerId = ledger.id),
+                    prefsLoaded = true,
+                    scoped = scoped,
+                    ctrl = UiControls(
+                        selectedMonth = YearMonth.of(2026, 12),
+                        selectedDate = today,
+                        filterAccountId = deletedAccId,
+                        filterCategoryId = deletedCatId,
+                        statsAnchorDate = today,
+                    ),
+                    rev = 1L,
+                    err = null,
+                    nowMs = nowMs,
+                    zone = zone,
+                    computeStatsUseCase = computeStats,
+                )
+                deletedState.filterAccountId.shouldBeNull()
+                deletedState.filterCategoryId.shouldBeNull()
+                deletedState.activeFilter.isActive shouldBe false
+                deletedState.filteredMonthTransactions shouldHaveSize 2
+
+                // 2. Archived account & category remain filterable (never treated as deleted).
+                val archivedState = buildMainUiState(
+                    global = loadedGlobal,
+                    prefs = AppPreferences(activeLedgerId = ledger.id),
+                    prefsLoaded = true,
+                    scoped = scoped,
+                    ctrl = UiControls(
+                        selectedMonth = YearMonth.of(2026, 12),
+                        selectedDate = today,
+                        filterAccountId = archivedAcc.id,
+                        filterCategoryId = archivedCat.id,
+                        statsAnchorDate = today,
+                    ),
+                    rev = 1L,
+                    err = null,
+                    nowMs = nowMs,
+                    zone = zone,
+                    computeStatsUseCase = computeStats,
+                )
+                archivedState.filterAccountId shouldBe archivedAcc.id
+                archivedState.filterCategoryId shouldBe archivedCat.id
+                archivedState.activeFilter.isActive shouldBe true
+                archivedState.filteredMonthTransactions.map { it.id } shouldBe listOf(txArchived.id)
+
+                // 3. Before global Room emission (isLoaded == false), pending filter IDs are preserved.
+                val coldState = buildMainUiState(
+                    global = GlobalSnapshot(
+                        ledgers = emptyList(),
+                        allAccounts = emptyList(),
+                        allCategories = emptyList(),
+                        recurringRules = emptyList(),
+                        importBatches = emptyList(),
+                        isLoaded = false,
+                    ),
+                    prefs = AppPreferences(activeLedgerId = ledger.id),
+                    prefsLoaded = false,
+                    scoped = LedgerScopedSnapshot(0L, emptyList(), emptyList(), isLoaded = false),
+                    ctrl = UiControls(
+                        selectedMonth = YearMonth.of(2026, 12),
+                        selectedDate = today,
+                        filterAccountId = deletedAccId,
+                        filterCategoryId = deletedCatId,
+                        statsAnchorDate = today,
+                    ),
+                    rev = 1L,
+                    err = null,
+                    nowMs = nowMs,
+                    zone = zone,
+                    computeStatsUseCase = computeStats,
+                )
+                coldState.filterAccountId shouldBe deletedAccId
+                coldState.filterCategoryId shouldBe deletedCatId
+            }
+        }
 }

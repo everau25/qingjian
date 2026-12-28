@@ -341,6 +341,91 @@ class HomeScreenPolicyPropertyTest {
             homeSrc shouldContain "viewModel.clearError()"
         }
 
+    @Test
+    fun `P2-2 HomeFilterBar disambiguates same-name expense vs income categories, labels archived items, and guards stale selection`() {
+        val expOther = com.evenau25.qingjian.domain.model.Category(
+            id = 1L,
+            uid = "c-exp-other",
+            name = "其他",
+            direction = com.evenau25.qingjian.core.Direction.EXPENSE,
+        )
+        val incOther = com.evenau25.qingjian.domain.model.Category(
+            id = 2L,
+            uid = "c-inc-other",
+            name = "其他",
+            direction = com.evenau25.qingjian.core.Direction.INCOME,
+        )
+        val expFood = com.evenau25.qingjian.domain.model.Category(
+            id = 3L,
+            uid = "c-food",
+            name = "餐饮美食",
+            direction = com.evenau25.qingjian.core.Direction.EXPENSE,
+        )
+        val archivedExp = com.evenau25.qingjian.domain.model.Category(
+            id = 4L,
+            uid = "c-old",
+            name = "旧房租",
+            direction = com.evenau25.qingjian.core.Direction.EXPENSE,
+            isArchived = true,
+        )
+        val archivedIncOther = com.evenau25.qingjian.domain.model.Category(
+            id = 5L,
+            uid = "c-old-coffee",
+            name = "咖啡",
+            direction = com.evenau25.qingjian.core.Direction.INCOME,
+            isArchived = true,
+        )
+        val expCoffee = com.evenau25.qingjian.domain.model.Category(
+            id = 6L,
+            uid = "c-exp-coffee",
+            name = "咖啡",
+            direction = com.evenau25.qingjian.core.Direction.EXPENSE,
+        )
+        val allCats = listOf(expOther, incOther, expFood, archivedExp, archivedIncOther, expCoffee)
+
+        // Dialog option labels ALWAYS distinguish direction and archived status.
+        formatHomeFilterCategoryOptionLabel(expOther) shouldBe "其他（支出）"
+        formatHomeFilterCategoryOptionLabel(incOther) shouldBe "其他（收入）"
+        formatHomeFilterCategoryOptionLabel(expFood) shouldBe "餐饮美食（支出）"
+        formatHomeFilterCategoryOptionLabel(archivedExp) shouldBe "旧房租（支出 · 已归档）"
+        formatHomeFilterCategoryOptionLabel(archivedIncOther) shouldBe "咖啡（收入 · 已归档）"
+
+        // Chip labels keep unique active names concise, disambiguate opposite-direction duplicates, and mark archived.
+        formatHomeFilterCategoryChipLabel(null, allCats) shouldBe "分类"
+        formatHomeFilterCategoryChipLabel(expFood, allCats) shouldBe "分类: 餐饮美食"
+        formatHomeFilterCategoryChipLabel(expOther, allCats) shouldBe "分类: 其他（支出）"
+        formatHomeFilterCategoryChipLabel(incOther, allCats) shouldBe "分类: 其他（收入）"
+        formatHomeFilterCategoryChipLabel(archivedExp, allCats) shouldBe "分类: 旧房租（已归档）"
+        formatHomeFilterCategoryChipLabel(archivedIncOther, allCats) shouldBe "分类: 咖啡（收入 · 已归档）"
+
+        // Account dialog & chip labels surface archived status cleanly.
+        val activeAcc = com.evenau25.qingjian.domain.model.Account(
+            id = 1L,
+            uid = "a1",
+            name = "微信零钱",
+            nameNormalized = com.evenau25.qingjian.domain.model.normalizeAccountName("微信零钱"),
+            accountType = com.evenau25.qingjian.core.bookkeeping.AccountType.ASSET,
+        )
+        val archivedAcc = activeAcc.copy(id = 2L, uid = "a2", name = "旧招行卡", isArchived = true)
+        formatHomeFilterAccountOptionLabel(activeAcc) shouldBe "微信零钱"
+        formatHomeFilterAccountOptionLabel(archivedAcc) shouldBe "旧招行卡（已归档）"
+        formatHomeFilterAccountChipLabel(null) shouldBe "账户"
+        formatHomeFilterAccountChipLabel(activeAcc) shouldBe "账户: 微信零钱"
+        formatHomeFilterAccountChipLabel(archivedAcc) shouldBe "账户: 旧招行卡（已归档）"
+
+        // Structural guard: HomeFilterBar uses the formatters and ties chip selection to resolved entities.
+        val repoRoot = locateRepoRoot()
+        val filterBarSrc = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/home/HomeFilterBar.kt",
+        ).readText(Charsets.UTF_8)
+        filterBarSrc shouldContain "selected = selectedAccount != null"
+        filterBarSrc shouldContain "selected = selectedCategory != null"
+        filterBarSrc shouldContain "formatHomeFilterAccountOptionLabel("
+        filterBarSrc shouldContain "formatHomeFilterCategoryOptionLabel("
+        filterBarSrc shouldContain "formatHomeFilterCategoryChipLabel("
+    }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {

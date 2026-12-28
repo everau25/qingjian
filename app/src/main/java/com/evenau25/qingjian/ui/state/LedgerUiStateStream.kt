@@ -183,11 +183,13 @@ internal fun buildMainUiState(
     val latestPendingReviewMonth = pendingReviewTxs
         .maxByOrNull { it.occurredAtMs }
         ?.let { YearMonth.from(Instant.ofEpochMilli(it.occurredAtMs).atZone(zone).toLocalDate()) }
+    val effectiveFilterAccountId = ctrl.filterAccountId?.takeIf { !global.isLoaded || it in accountsById }
+    val effectiveFilterCategoryId = ctrl.filterCategoryId?.takeIf { !global.isLoaded || it in categoriesById }
     val filter = TransactionFilter(
         searchQuery = ctrl.searchQuery,
         kind = ctrl.filterKind,
-        accountId = ctrl.filterAccountId,
-        categoryId = ctrl.filterCategoryId,
+        accountId = effectiveFilterAccountId,
+        categoryId = effectiveFilterCategoryId,
         minCents = ctrl.filterMinCents,
         maxCents = ctrl.filterMaxCents,
         reviewState = ctrl.filterReviewState,
@@ -237,8 +239,8 @@ internal fun buildMainUiState(
         selectedDate = ctrl.selectedDate,
         searchQuery = ctrl.searchQuery,
         filterKind = ctrl.filterKind,
-        filterAccountId = ctrl.filterAccountId,
-        filterCategoryId = ctrl.filterCategoryId,
+        filterAccountId = effectiveFilterAccountId,
+        filterCategoryId = effectiveFilterCategoryId,
         filterMinCents = ctrl.filterMinCents,
         filterMaxCents = ctrl.filterMaxCents,
         filterReviewState = ctrl.filterReviewState,

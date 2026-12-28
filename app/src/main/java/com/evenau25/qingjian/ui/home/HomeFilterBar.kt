@@ -53,6 +53,8 @@ import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Account
+import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.ui.components.AccountBadge
 import com.evenau25.qingjian.ui.components.AccountMiniIcon
@@ -147,9 +149,9 @@ fun HomeFilterBar(
                 colors = chipColors,
                 border = BorderStroke(JadeRadii.hairline, jade.hairline),
             )
-            val accLabel = selectedAccount?.let { "账户: ${it.name}" } ?: "账户"
+            val accLabel = formatHomeFilterAccountChipLabel(selectedAccount)
             FilterChip(
-                selected = state.filterAccountId != null,
+                selected = selectedAccount != null,
                 onClick = { activeDialog = FilterDialogKind.ACCOUNT },
                 leadingIcon = if (selectedAccount != null) {
                     { AccountMiniIcon(account = selectedAccount, size = 15.dp) }
@@ -160,9 +162,9 @@ fun HomeFilterBar(
                 colors = chipColors,
                 border = BorderStroke(JadeRadii.hairline, jade.hairline),
             )
-            val catLabel = selectedCategory?.let { "分类: ${it.name}" } ?: "分类"
+            val catLabel = formatHomeFilterCategoryChipLabel(selectedCategory, state.allCategories)
             FilterChip(
-                selected = state.filterCategoryId != null,
+                selected = selectedCategory != null,
                 onClick = { activeDialog = FilterDialogKind.CATEGORY },
                 label = { Text(catLabel, style = MaterialTheme.typography.labelMedium) },
                 colors = chipColors,
@@ -214,8 +216,8 @@ fun HomeFilterBar(
             val accountsById = remember(state.allAccounts) { state.allAccounts.associateBy { it.id } }
             SingleChoiceFilterDialog(
                 title = "筛选账户",
-                options = listOf(null to "全部账户") + state.allAccounts.map { it.id to it.name },
-                selected = state.filterAccountId,
+                options = listOf(null to "全部账户") + state.allAccounts.map { it.id to formatHomeFilterAccountOptionLabel(it) },
+                selected = selectedAccount?.id,
                 onSelect = { onAccountChange(it); activeDialog = null },
                 onDismiss = { activeDialog = null },
                 leadingContent = { accountId ->
@@ -237,8 +239,8 @@ fun HomeFilterBar(
             val categoriesById = remember(state.allCategories) { state.allCategories.associateBy { it.id } }
             SingleChoiceFilterDialog(
                 title = "筛选分类",
-                options = listOf(null to "全部分类") + state.allCategories.map { it.id to it.name },
-                selected = state.filterCategoryId,
+                options = listOf(null to "全部分类") + state.allCategories.map { it.id to formatHomeFilterCategoryOptionLabel(it) },
+                selected = selectedCategory?.id,
                 onSelect = { onCategoryChange(it); activeDialog = null },
                 onDismiss = { activeDialog = null },
                 leadingContent = { categoryId ->
@@ -402,4 +404,32 @@ private fun AmountRangeFilterDialog(
             ) { Text("确定") }
         },
     )
+}
+
+internal fun formatHomeFilterAccountOptionLabel(account: Account): String =
+    if (account.isArchived) "${account.name}（已归档）" else account.name
+
+internal fun formatHomeFilterAccountChipLabel(account: Account?): String =
+    account?.let { "账户: ${formatHomeFilterAccountOptionLabel(it)}" } ?: "账户"
+
+internal fun formatHomeFilterCategoryOptionLabel(category: Category): String {
+    val dirLabel = if (category.direction == Direction.INCOME) "收入" else "支出"
+    val suffix = if (category.isArchived) "$dirLabel · 已归档" else dirLabel
+    return "${category.name}（$suffix）"
+}
+
+internal fun formatHomeFilterCategoryChipLabel(
+    category: Category?,
+    allCategories: List<Category>,
+): String {
+    if (category == null) return "分类"
+    val hasOppositeSameName = allCategories.any {
+        it.id != category.id && it.direction != category.direction && it.name == category.name
+    }
+    val tags = buildList {
+        if (hasOppositeSameName) add(if (category.direction == Direction.INCOME) "收入" else "支出")
+        if (category.isArchived) add("已归档")
+    }
+    val display = if (tags.isEmpty()) category.name else "${category.name}（${tags.joinToString(" · ")}）"
+    return "分类: $display"
 }
