@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -148,105 +150,113 @@ fun TransactionDetailSheet(
                 .padding(bottom = JadeSpacing.xl),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            GlyphBadge(
-                icon = badge.icon,
-                tint = badge.tint,
-                containerColor = badge.container,
-                containerBottomColor = badge.containerBottom,
-                borderColor = badge.border,
-                artworkRes = badge.artworkRes,
-                size = 56.dp,
-            )
-            Spacer(modifier = Modifier.height(JadeSpacing.sm))
-            Text(
-                text = transaction.merchant.ifBlank { category?.name ?: transactionKindLabel(transaction.type) },
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(modifier = Modifier.height(JadeSpacing.xs))
-            ClampedFontScale(1.15f) {
-                Text(text = amountText, style = MoneyHero, color = amountColor, maxLines = 1)
-            }
-            if (hasDiscount) {
-                Spacer(modifier = Modifier.height(6.dp))
-                val discountPillText = if (privacyMask) {
-                    "已含优惠"
-                } else {
-                    val disc = formatDisplayMoney(transaction.discountCents, privacyMask = false)
-                    val orig = formatDisplayMoney(transaction.originalAmountCents, privacyMask = false)
-                    "已优惠 $disc · 原价 $orig"
-                }
-                StatusPill(
-                    text = discountPillText,
-                    tint = jade.discount,
-                    containerColor = jade.discountContainer,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                GlyphBadge(
+                    icon = badge.icon,
+                    tint = badge.tint,
+                    containerColor = badge.container,
+                    containerBottomColor = badge.containerBottom,
+                    borderColor = badge.border,
+                    artworkRes = badge.artworkRes,
+                    size = 56.dp,
                 )
-            }
-            Spacer(modifier = Modifier.height(JadeSpacing.lg))
-
-            val rows = buildList {
+                Spacer(modifier = Modifier.height(JadeSpacing.sm))
+                Text(
+                    text = transaction.merchant.ifBlank { category?.name ?: transactionKindLabel(transaction.type) },
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.height(JadeSpacing.xs))
+                ClampedFontScale(1.15f) {
+                    Text(text = amountText, style = MoneyHero, color = amountColor, maxLines = 1)
+                }
                 if (hasDiscount) {
-                    val origStr = formatDisplayMoney(transaction.originalAmountCents, privacyMask)
-                    val discStr = if (privacyMask) {
-                        formatDisplayMoney(transaction.discountCents, privacyMask = true)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val discountPillText = if (privacyMask) {
+                        "已含优惠"
                     } else {
-                        "-${formatDisplayMoney(transaction.discountCents, privacyMask = false)}"
+                        val disc = formatDisplayMoney(transaction.discountCents, privacyMask = false)
+                        val orig = formatDisplayMoney(transaction.originalAmountCents, privacyMask = false)
+                        "已优惠 $disc · 原价 $orig"
                     }
-                    add(DetailRowItem("原价", origStr))
-                    add(DetailRowItem("优惠立减", discStr, valueColor = jade.discount, boldValue = true))
-                    add(DetailRowItem("实付金额", rawMoney, boldValue = true))
-                }
-                add(DetailRowItem("类型", transactionKindLabel(transaction.type)))
-                if (transaction.type != TransactionKind.TRANSFER) {
-                    add(DetailRowItem("分类", category?.name ?: "未分类"))
-                    add(DetailRowItem("账户", account?.name ?: "未指定", leadingAccount = account))
-                } else {
-                    add(DetailRowItem("转出账户", account?.name ?: "未指定", leadingAccount = account))
-                    add(DetailRowItem("转入账户", toAccount?.name ?: "未指定", leadingAccount = toAccount))
-                }
-                add(DetailRowItem("时间", formatFullTimestamp(transaction, zoneId)))
-                add(DetailRowItem("来源", sourceDetailLabel(transaction.source)))
-                if (transaction.reviewState == TransactionReviewState.REVIEW) {
-                    val statusText = when {
-                        reviewEligibility == ReviewConfirmEligibility.BLOCKED_BY_REVIEW_ORIGINAL ->
-                            "待核对（请先核对原支出）"
-                        transaction.type == TransactionKind.EXPENSE ->
-                            "待核对（未入账 · 暂不可退款）"
-                        else ->
-                            "待核对（未计入余额与统计）"
-                    }
-                    add(DetailRowItem("状态", statusText, valueColor = jade.statusWarn, boldValue = true))
-                }
-                if (transaction.type == TransactionKind.EXPENSE && refundedCents > 0L) {
-                    val remaining = (transaction.amountCents - refundedCents).coerceAtLeast(0L)
-                    add(
-                        DetailRowItem(
-                            "退款进度",
-                            "已退 ${formatDisplayMoney(refundedCents, privacyMask)} · 净 ${formatDisplayMoney(remaining, privacyMask)}",
-                        ),
+                    StatusPill(
+                        text = discountPillText,
+                        tint = jade.discount,
+                        containerColor = jade.discountContainer,
                     )
                 }
-                if (transaction.type == TransactionKind.REFUND && transaction.refundOfId != null) {
-                    val origText = if (originalTransaction != null) {
-                        val name = originalTransaction.merchant.ifBlank { "原消费" }
-                        "$name (${formatDisplayMoney(originalTransaction.amountCents, privacyMask)})"
-                    } else {
-                        "原账单已删除"
-                    }
-                    add(DetailRowItem("关联原单", origText))
-                }
-                if (transaction.note.isNotBlank()) {
-                    add(DetailRowItem("备注", transaction.note))
-                }
-            }
+                Spacer(modifier = Modifier.height(JadeSpacing.lg))
 
-            PaperCard(cornerRadius = JadeRadii.card) {
-                rows.forEachIndexed { index, item ->
-                    DetailMetaRow(item = item)
-                    if (index < rows.lastIndex) {
-                        PaperHairlineDivider(startIndent = JadeSpacing.lg, endIndent = JadeSpacing.lg)
+                val rows = buildList {
+                    if (hasDiscount) {
+                        val origStr = formatDisplayMoney(transaction.originalAmountCents, privacyMask)
+                        val discStr = if (privacyMask) {
+                            formatDisplayMoney(transaction.discountCents, privacyMask = true)
+                        } else {
+                            "-${formatDisplayMoney(transaction.discountCents, privacyMask = false)}"
+                        }
+                        add(DetailRowItem("原价", origStr))
+                        add(DetailRowItem("优惠立减", discStr, valueColor = jade.discount, boldValue = true))
+                        add(DetailRowItem("实付金额", rawMoney, boldValue = true))
+                    }
+                    add(DetailRowItem("类型", transactionKindLabel(transaction.type)))
+                    if (transaction.type != TransactionKind.TRANSFER) {
+                        add(DetailRowItem("分类", category?.name ?: "未分类"))
+                        add(DetailRowItem("账户", account?.name ?: "未指定", leadingAccount = account))
+                    } else {
+                        add(DetailRowItem("转出账户", account?.name ?: "未指定", leadingAccount = account))
+                        add(DetailRowItem("转入账户", toAccount?.name ?: "未指定", leadingAccount = toAccount))
+                    }
+                    add(DetailRowItem("时间", formatFullTimestamp(transaction, zoneId)))
+                    add(DetailRowItem("来源", sourceDetailLabel(transaction.source)))
+                    if (transaction.reviewState == TransactionReviewState.REVIEW) {
+                        val statusText = when {
+                            reviewEligibility == ReviewConfirmEligibility.BLOCKED_BY_REVIEW_ORIGINAL ->
+                                "待核对（请先核对原支出）"
+                            transaction.type == TransactionKind.EXPENSE ->
+                                "待核对（未入账 · 暂不可退款）"
+                            else ->
+                                "待核对（未计入余额与统计）"
+                        }
+                        add(DetailRowItem("状态", statusText, valueColor = jade.statusWarn, boldValue = true))
+                    }
+                    if (transaction.type == TransactionKind.EXPENSE && refundedCents > 0L) {
+                        val remaining = (transaction.amountCents - refundedCents).coerceAtLeast(0L)
+                        add(
+                            DetailRowItem(
+                                "退款进度",
+                                "已退 ${formatDisplayMoney(refundedCents, privacyMask)} · 净 ${formatDisplayMoney(remaining, privacyMask)}",
+                            ),
+                        )
+                    }
+                    if (transaction.type == TransactionKind.REFUND && transaction.refundOfId != null) {
+                        val origText = if (originalTransaction != null) {
+                            val name = originalTransaction.merchant.ifBlank { "原消费" }
+                            "$name (${formatDisplayMoney(originalTransaction.amountCents, privacyMask)})"
+                        } else {
+                            "原账单已删除"
+                        }
+                        add(DetailRowItem("关联原单", origText))
+                    }
+                    if (transaction.note.isNotBlank()) {
+                        add(DetailRowItem("备注", transaction.note))
+                    }
+                }
+
+                PaperCard(cornerRadius = JadeRadii.card) {
+                    rows.forEachIndexed { index, item ->
+                        DetailMetaRow(item = item)
+                        if (index < rows.lastIndex) {
+                            PaperHairlineDivider(startIndent = JadeSpacing.lg, endIndent = JadeSpacing.lg)
+                        }
                     }
                 }
             }

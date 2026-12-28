@@ -36,6 +36,7 @@ import io.kotest.property.checkAll
 import io.kotest.property.exhaustive.boolean
 import io.kotest.property.exhaustive.enum
 import org.junit.Test
+import java.io.File
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
@@ -261,4 +262,49 @@ class HomeScreenPolicyPropertyTest {
             summary.overallBudget.shouldNotBeNull().spentCents shouldBe 37_000L
             summary.weeklyOverallBudget.shouldNotBeNull().spentCents shouldBe 12_000L
         }
+
+    @Test
+    fun `P1-5 TransactionDetailSheet and LedgerPickerSheet wrap body content in bounded verticalScroll keeping actions reachable`() {
+        val repoRoot = locateRepoRoot()
+        val detailSrc = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/home/TransactionDetailSheet.kt",
+        ).readText(Charsets.UTF_8)
+        val pickersSrc = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/home/HomePickers.kt",
+        ).readText(Charsets.UTF_8)
+
+        // TransactionDetailSheet must scroll detail content inside weight(1f, fill = false) while keeping action buttons pinned below.
+        detailSrc shouldContain "verticalScroll(rememberScrollState())"
+        detailSrc shouldContain ".weight(1f, fill = false)"
+        val scrollIdx = detailSrc.indexOf("verticalScroll(rememberScrollState())")
+        val confirmIdx = detailSrc.indexOf("Text(\"确认入账\")")
+        val deleteIdx = detailSrc.indexOf("Text(\"删除\"")
+        val editIdx = detailSrc.indexOf("Text(\"编辑\")")
+        (scrollIdx in 1 until confirmIdx).shouldBeTrue()
+        (confirmIdx < deleteIdx).shouldBeTrue()
+        (deleteIdx < editIdx).shouldBeTrue()
+
+        // LedgerPickerSheet must also wrap its ledger list in bounded verticalScroll + navigationBarsPadding.
+        val ledgerSheetSrc = pickersSrc.substringAfter("fun LedgerPickerSheet(").substringBefore("fun YearMonthPickerDialog(")
+        ledgerSheetSrc shouldContain "verticalScroll(rememberScrollState())"
+        ledgerSheetSrc shouldContain ".weight(1f, fill = false)"
+        ledgerSheetSrc shouldContain "navigationBarsPadding()"
+    }
+
+    private fun locateRepoRoot(): File {
+        var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        while (current != null) {
+            if (File(current, "settings.gradle.kts").isFile && File(current, "app/build.gradle.kts").isFile) {
+                return current
+            }
+            val child = File(current, "qingjian")
+            if (File(child, "settings.gradle.kts").isFile && File(child, "app/build.gradle.kts").isFile) {
+                return child
+            }
+            current = current.parentFile
+        }
+        error("Unable to locate repository root")
+    }
 }

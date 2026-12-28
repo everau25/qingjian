@@ -15,9 +15,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
@@ -63,37 +66,49 @@ fun LedgerPickerSheet(
         shape = RoundedCornerShape(topStart = JadeRadii.hero, topEnd = JadeRadii.hero),
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
-        Column(modifier = Modifier.padding(horizontal = JadeSpacing.lg, vertical = JadeSpacing.sm)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = JadeSpacing.lg, vertical = JadeSpacing.sm),
+        ) {
             Text(
                 text = "选择账本",
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(bottom = JadeSpacing.md),
             )
-            PaperCard {
-                ledgers.forEachIndexed { idx, ledger ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 58.dp)
-                            .clickable { onSelect(ledger) }
-                            .padding(horizontal = JadeSpacing.lg, vertical = JadeSpacing.sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LedgerCoverBadge(
-                            iconKey = ledger.iconKey,
-                            name = ledger.name,
-                            size = 34.dp,
-                        )
-                        Spacer(modifier = Modifier.width(JadeSpacing.md))
-                        Text(ledger.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                        if (ledger.id == activeLedgerId) {
-                            Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                PaperCard {
+                    ledgers.forEachIndexed { idx, ledger ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 58.dp)
+                                .clickable { onSelect(ledger) }
+                                .padding(horizontal = JadeSpacing.lg, vertical = JadeSpacing.sm),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            LedgerCoverBadge(
+                                iconKey = ledger.iconKey,
+                                name = ledger.name,
+                                size = 34.dp,
+                            )
+                            Spacer(modifier = Modifier.width(JadeSpacing.md))
+                            Text(ledger.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                            if (ledger.id == activeLedgerId) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            }
                         }
+                        if (idx < ledgers.lastIndex) PaperHairlineDivider(startIndent = 62.dp, endIndent = JadeSpacing.lg)
                     }
-                    if (idx < ledgers.lastIndex) PaperHairlineDivider(startIndent = 62.dp, endIndent = JadeSpacing.lg)
                 }
+                Spacer(modifier = Modifier.height(JadeSpacing.xxl))
             }
-            Spacer(modifier = Modifier.height(JadeSpacing.xxl))
         }
     }
 }
