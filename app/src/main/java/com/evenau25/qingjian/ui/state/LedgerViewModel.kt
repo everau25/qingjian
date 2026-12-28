@@ -363,10 +363,13 @@ class LedgerViewModel(
         onResult: (Result<Transaction>) -> Unit = {},
     ) = runMutation(onResult) { mutations.saveTransaction(draft, editTransactionId) }
 
-    fun deleteTransactionWithUndo(txId: Long, onDeleted: (Transaction) -> Unit = {}) =
-        runMutation<Transaction>({ it.getOrNull()?.let(onDeleted) }) {
-            mutations.deleteTransactionWithSnapshot(txId)
-        }
+    fun deleteTransactionWithUndo(
+        txId: Long,
+        onFailure: (Throwable) -> Unit = {},
+        onDeleted: (Transaction) -> Unit = {},
+    ) = runMutation<Transaction>({ res -> res.onSuccess(onDeleted).onFailure(onFailure) }) {
+        mutations.deleteTransactionWithSnapshot(txId)
+    }
 
     fun restoreDeletedTransaction(tx: Transaction, onResult: (Result<Transaction>) -> Unit = {}) =
         runMutation(onResult) { mutations.restoreTransaction(tx) }

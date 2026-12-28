@@ -293,6 +293,54 @@ class HomeScreenPolicyPropertyTest {
         ledgerSheetSrc shouldContain "navigationBarsPadding()"
     }
 
+    @Test
+    fun `P1-6 HomeScreen forwards errorMessage and mutation failures to Snackbar so scrolled-down errors stay visible`() =
+        runBugProperty(
+            bugId = "P1-6",
+            testName = "home_error_snackbar_forwarding_and_dedup_policy",
+        ) { config ->
+            // Blank / null messages never trigger an error Snackbar; non-blank messages trim cleanly.
+            resolveHomeErrorSnackbarMessage(null).shouldBeNull()
+            resolveHomeErrorSnackbarMessage("").shouldBeNull()
+            resolveHomeErrorSnackbarMessage("   \n\t  ").shouldBeNull()
+            resolveHomeErrorSnackbarMessage("  该支出存在关联退款，请先删除退款  ") shouldBe "该支出存在关联退款，请先删除退款"
+
+            // Effect-level dedup prevents double-popping the same error after direct callback display,
+            // yet re-arms once errorMessage clears or changes to a distinct message.
+            val msgA = "该支出存在关联退款，请先删除退款"
+            val msgB = "加载账本数据失败，请重试"
+            shouldShowHomeErrorEffectSnackbar(incomingError = null, lastHandledError = null).shouldBeFalse()
+            shouldShowHomeErrorEffectSnackbar(incomingError = "   ", lastHandledError = null).shouldBeFalse()
+            shouldShowHomeErrorEffectSnackbar(incomingError = msgA, lastHandledError = null).shouldBeTrue()
+            shouldShowHomeErrorEffectSnackbar(incomingError = msgA, lastHandledError = msgA).shouldBeFalse()
+            shouldShowHomeErrorEffectSnackbar(incomingError = "  $msgA  ", lastHandledError = msgA).shouldBeFalse()
+            shouldShowHomeErrorEffectSnackbar(incomingError = msgB, lastHandledError = msgA).shouldBeTrue()
+
+            checkAll(
+                config.copy(iterations = 4),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+            ) { hasIncoming, matchesPrevious ->
+                val incoming = if (hasIncoming) msgA else null
+                val previous = if (matchesPrevious) msgA else null
+                shouldShowHomeErrorEffectSnackbar(incoming, previous) shouldBe (hasIncoming && !matchesPrevious)
+            }
+
+            // Structural wiring guard: HomeScreen must forward state.errorMessage via LaunchedEffect
+            // and surface failures from delete/batch/confirm actions directly to snackbarHostState.
+            val repoRoot = locateRepoRoot()
+            val homeSrc = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/home/HomeScreen.kt",
+            ).readText(Charsets.UTF_8)
+            homeSrc shouldContain "LaunchedEffect(state.errorMessage)"
+            homeSrc shouldContain "resolveHomeErrorSnackbarMessage"
+            homeSrc shouldContain "shouldShowHomeErrorEffectSnackbar"
+            homeSrc shouldContain "showErrorSnackbar("
+            homeSrc shouldContain "onFailure ="
+            homeSrc shouldContain "viewModel.clearError()"
+        }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {

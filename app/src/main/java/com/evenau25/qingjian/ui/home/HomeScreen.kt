@@ -81,6 +81,7 @@ fun HomeScreen(
     var showLedgerPicker by remember { mutableStateOf(false) }
     var showMonthPicker by remember { mutableStateOf(false) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var lastHandledError by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val activeSelectedIds = reconcileSelectionOnScopeChange(lastSelectionScope, selectionScope, selectedIds)
@@ -123,9 +124,43 @@ fun HomeScreen(
         }
     }
 
+    fun showErrorSnackbar(rawMessage: String?) {
+        val msg = resolveHomeErrorSnackbarMessage(rawMessage) ?: return
+        lastHandledError = msg
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val res = snackbarHostState.showSnackbar(
+                message = msg,
+                actionLabel = "知道了",
+                duration = SnackbarDuration.Long,
+            )
+            if (res == SnackbarResult.ActionPerformed) viewModel.clearError()
+        }
+    }
+
+    LaunchedEffect(state.errorMessage) {
+        val msg = resolveHomeErrorSnackbarMessage(state.errorMessage)
+        if (msg == null) {
+            lastHandledError = null
+            return@LaunchedEffect
+        }
+        if (!shouldShowHomeErrorEffectSnackbar(msg, lastHandledError)) return@LaunchedEffect
+        lastHandledError = msg
+        snackbarHostState.currentSnackbarData?.dismiss()
+        val res = snackbarHostState.showSnackbar(
+            message = msg,
+            actionLabel = "知道了",
+            duration = SnackbarDuration.Long,
+        )
+        if (res == SnackbarResult.ActionPerformed) viewModel.clearError()
+    }
+
     fun deleteWithUndo(txId: Long) {
         if (revealedTxId == txId) revealedTxId = null
-        viewModel.deleteTransactionWithUndo(txId) { deleted ->
+        viewModel.deleteTransactionWithUndo(
+            txId = txId,
+            onFailure = { showErrorSnackbar(viewModel.friendlyErrorMessage(it)) },
+        ) { deleted ->
             scope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
                 val res = snackbarHostState.showSnackbar(
@@ -161,6 +196,8 @@ fun HomeScreen(
                                         snackbarHostState.showSnackbar("已确认 $count 笔待核对账单入账")
                                     }
                                 }
+                            }.onFailure { err ->
+                                showErrorSnackbar(viewModel.friendlyErrorMessage(err))
                             }
                         }
                     },
@@ -357,6 +394,9 @@ fun HomeScreen(
                             snackbarHostState.currentSnackbarData?.dismiss()
                             snackbarHostState.showSnackbar("已核对入账")
                         }
+                    }.onFailure { err ->
+                        detailTxId = null
+                        showErrorSnackbar(viewModel.friendlyErrorMessage(err))
                     }
                 }
             },
@@ -388,10 +428,24 @@ fun HomeScreen(
                     onClick = {
                         val targets = activeSelectedIds
                         showBatchDeleteConfirm = false
-                        viewModel.deleteTransactionsBatch(targets) { if (it.isSuccess) selectedIds = emptySet() }
+                        viewModel.deleteTransactionsBatch(targets) { res ->
+                            res.onSuccess { selectedIds = emptySet() }
+                                .onFailure { err -> showErrorSnackbar(viewModel.friendlyErrorMessage(err)) }
+                        }
                     },
                 ) { Text("删除", color = LocalJadeColors.current.expense) }
             },
         )
     }
+}
+
+internal fun resolveHomeErrorSnackbarMessage(errorMessage: String?): String? =
+    errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+
+internal fun shouldShowHomeErrorEffectSnackbar(
+    incomingError: String?,
+    lastHandledError: String?,
+): Boolean {
+    val normalized = resolveHomeErrorSnackbarMessage(incomingError) ?: return false
+    return normalized != lastHandledError
 }
