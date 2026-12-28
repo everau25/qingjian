@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,6 +54,7 @@ import com.evenau25.qingjian.domain.model.TRASH_RETENTION_DAYS
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.model.remainingTrashDays
+import com.evenau25.qingjian.domain.usecase.TrashRestoreResult
 import com.evenau25.qingjian.ui.components.CleanTopBar
 import com.evenau25.qingjian.ui.components.ConfirmDeleteDialog
 import com.evenau25.qingjian.ui.components.EmptyStateCard
@@ -163,8 +165,15 @@ fun TrashBinScreen(
                                 viewModel.restoreFromTrash(item.id) { result ->
                                     scope.launch {
                                         snackbar.currentSnackbarData?.dismiss()
-                                        result.onSuccess {
-                                            snackbar.showSnackbar("已恢复账单并同步更新余额")
+                                        result.onSuccess { restored ->
+                                            snackbar.showSnackbar(
+                                                message = formatTrashRestoreSnackbar(restored),
+                                                duration = if (restored.hasReferenceFallback) {
+                                                    SnackbarDuration.Long
+                                                } else {
+                                                    SnackbarDuration.Short
+                                                },
+                                            )
                                         }.onFailure { err ->
                                             snackbar.showSnackbar(viewModel.friendlyErrorMessage(err))
                                         }
@@ -352,3 +361,33 @@ private fun TrashedTransactionCard(
 
 internal fun resolveTrashDisplayTitle(item: TrashedTransaction): String =
     item.merchant.ifBlank { item.categoryNameSnapshot.ifBlank { transactionKindLabel(item.type) } }
+
+internal fun formatTrashRestoreSnackbar(result: TrashRestoreResult): String {
+    if (!result.hasReferenceFallback) {
+        return when {
+            result.balanceUpdated -> "已恢复账单并同步更新余额"
+            result.transaction.reviewState == TransactionReviewState.REVIEW ->
+                "已恢复待核对账单（确认入账后更新余额）"
+            else -> "已恢复账单"
+        }
+    }
+    val reasons = buildList {
+        if (result.accountCleared) add("原账户已删除，未更新余额，请手动补选账户")
+        if (result.accountFallback) add("原账户已删除，已改挂原支出账户")
+        if (result.categoryFallback) {
+            add(
+                if (result.transaction.categoryId == null) {
+                    "原分类已删除，已清空分类"
+                } else {
+                    "原分类已删除，已回退默认分类"
+                },
+            )
+        }
+        if (result.ledgerFallback) {
+            val targetLedger = result.restoredLedgerName.ifBlank { "默认账本" }
+            add("原账本已删除，已恢复至「$targetLedger」")
+        }
+    }
+    val prefix = if (result.balanceUpdated) "已恢复账单并更新余额，但" else "已恢复账单，但"
+    return prefix + reasons.joinToString("；")
+}

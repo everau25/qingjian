@@ -6,10 +6,13 @@
  */
 package com.evenau25.qingjian.domain
 
+import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.DomainValidationException
+import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.TRASH_RETENTION_DAYS
 import com.evenau25.qingjian.domain.model.TRASH_RETENTION_MS
 import com.evenau25.qingjian.domain.model.TransactionReviewState
@@ -20,12 +23,16 @@ import com.evenau25.qingjian.domain.model.remainingTrashDays
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.pbt.runBugProperty
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.property.Arb
+import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.enum
 import io.kotest.property.arbitrary.long
 import io.kotest.property.checkAll
@@ -161,10 +168,16 @@ class TrashBinLifecyclePropertyTest {
                 db.trashRepo.getAll() shouldHaveSize 2
 
                 // Restoring parent then refund re-links refund to parent's NEW ID and restores exact balance!
-                val restoredParent = fixture.manage.restoreFromTrash(trashedParent.id)
+                val restoredParentResult = fixture.manage.restoreFromTrash(trashedParent.id)
+                restoredParentResult.hasReferenceFallback.shouldBeFalse()
+                restoredParentResult.balanceUpdated.shouldBeTrue()
+                val restoredParent = restoredParentResult.transaction
                 restoredParent.uid shouldBe parent.uid
                 restoredParent.discountCents shouldBe 500L
-                val restoredRefund = fixture.manage.restoreFromTrash(trashedRefund.id)
+                val restoredRefundResult = fixture.manage.restoreFromTrash(trashedRefund.id)
+                restoredRefundResult.hasReferenceFallback.shouldBeFalse()
+                restoredRefundResult.balanceUpdated.shouldBeTrue()
+                val restoredRefund = restoredRefundResult.transaction
                 restoredRefund.refundOfId shouldBe restoredParent.id
                 db.trashRepo.getAll().shouldBeEmpty()
                 db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + expectedAllDelta)
@@ -244,6 +257,127 @@ class TrashBinLifecyclePropertyTest {
                 fixture.manage.emptyTrash() shouldBe 1
                 db.trashRepo.getAll().shouldBeEmpty()
                 db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 100_000L
+            }
+        }
+
+    @Test
+    fun `P1-14 restoreFromTrash surfaces structured fallback outcome when original account category or ledger was deleted`() =
+        runBugProperty(
+            bugId = "P1-14",
+            testName = "trashRestoreSurfacesStructuredFallbackMetadata",
+            iterations = 60,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.long(100L..50_000L),
+                Arb.boolean(),
+                Arb.boolean(),
+                Arb.boolean(),
+                Arb.enum<TransactionReviewState>(),
+            ) { amountCents, deleteAccount, deleteCategory, deleteLedger, reviewState ->
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val subLedgerId = fixture.manage.saveLedger(Ledger(uid = "", name = "旅行账本", isDefault = false))
+                val customCatId = fixture.manage.saveCategory(Category(uid = "", name = "门票", direction = Direction.EXPENSE))
+                val tempAcc = db.seedAccount("acc_temp", "临时卡", AccountType.ASSET, 100_000L)
+
+                val tx = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = subLedgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = amountCents,
+                        categoryId = customCatId,
+                        accountId = tempAcc.id,
+                        merchant = "景区门票",
+                        occurredAtMs = baseMs,
+                        reviewState = reviewState,
+                    ),
+                )
+                fixture.manage.deleteTransactionWithSnapshot(tx.id)
+                if (deleteAccount) fixture.manage.deleteOrArchiveAccount(tempAcc.id).shouldBeTrue()
+                if (deleteCategory) fixture.manage.deleteCategory(customCatId).shouldBeTrue()
+                if (deleteLedger) fixture.manage.deleteLedger(subLedgerId)
+
+                val trashed = db.trashRepo.getAll().single()
+                val result = fixture.manage.restoreFromTrash(trashed.id)
+
+                result.accountCleared shouldBe deleteAccount
+                result.accountFallback.shouldBeFalse()
+                result.categoryFallback shouldBe deleteCategory
+                result.ledgerFallback shouldBe deleteLedger
+                result.hasReferenceFallback shouldBe (deleteAccount || deleteCategory || deleteLedger)
+                val expectedBalanceUpdated = !deleteAccount && reviewState == TransactionReviewState.POSTED
+                result.balanceUpdated shouldBe expectedBalanceUpdated
+
+                if (deleteAccount) {
+                    result.transaction.accountId.shouldBeNull()
+                } else {
+                    result.transaction.accountId shouldBe tempAcc.id
+                    val expectedBal = if (reviewState == TransactionReviewState.POSTED) 100_000L - amountCents else 100_000L
+                    db.accountRepo.getById(tempAcc.id).shouldNotBeNull().balanceCents shouldBe expectedBal
+                }
+                if (deleteCategory) {
+                    result.transaction.categoryId.shouldBeNull()
+                } else {
+                    result.transaction.categoryId shouldBe customCatId
+                }
+                if (deleteLedger) {
+                    result.transaction.ledgerId shouldBe basics.ledgerId
+                    result.restoredLedgerName shouldBe "日常账本"
+                } else {
+                    result.transaction.ledgerId shouldBe subLedgerId
+                    result.restoredLedgerName shouldBe "旅行账本"
+                }
+            }
+
+            // Refund whose own account and category were deleted falls back to parent expense's account/category.
+            run {
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val parentAcc = db.seedAccount("acc_parent", "主卡", AccountType.ASSET, 200_000L)
+                val refundOnlyAcc = db.seedAccount("acc_refund", "退款临时卡", AccountType.ASSET, 50_000L)
+                val refundOnlyCat = fixture.manage.saveCategory(Category(uid = "", name = "临时退款类", direction = Direction.EXPENSE))
+
+                val parent = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = 10_000L,
+                        categoryId = basics.foodCategoryId,
+                        accountId = parentAcc.id,
+                        merchant = "测试店",
+                        occurredAtMs = baseMs,
+                    ),
+                )
+                val refund = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.REFUND,
+                        amountCents = 4_000L,
+                        categoryId = refundOnlyCat,
+                        accountId = refundOnlyAcc.id,
+                        refundOfId = parent.id,
+                        merchant = "测试店",
+                        occurredAtMs = baseMs + 60_000L,
+                    ),
+                )
+                fixture.manage.deleteTransactionWithSnapshot(refund.id)
+                fixture.manage.deleteOrArchiveAccount(refundOnlyAcc.id).shouldBeTrue()
+                fixture.manage.deleteCategory(refundOnlyCat).shouldBeTrue()
+
+                val restoredRefund = fixture.manage.restoreFromTrash(db.trashRepo.getAll().single().id)
+                restoredRefund.accountCleared.shouldBeFalse()
+                restoredRefund.accountFallback.shouldBeTrue()
+                restoredRefund.categoryFallback.shouldBeTrue()
+                restoredRefund.ledgerFallback.shouldBeFalse()
+                restoredRefund.balanceUpdated.shouldBeTrue()
+                restoredRefund.transaction.accountId shouldBe parentAcc.id
+                restoredRefund.transaction.categoryId shouldBe basics.foodCategoryId
+                db.accountRepo.getById(parentAcc.id).shouldNotBeNull().balanceCents shouldBe 194_000L
             }
         }
 }

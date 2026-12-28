@@ -27,6 +27,7 @@ import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
 import com.evenau25.qingjian.domain.usecase.AccountDeleteResult
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
+import com.evenau25.qingjian.domain.usecase.TrashRestoreResult
 import com.evenau25.qingjian.domain.usecase.restoreAccountById as domainRestoreAccountById
 import com.evenau25.qingjian.domain.usecase.restoreCategoryById as domainRestoreCategoryById
 import com.evenau25.qingjian.domain.usecase.saveAccountValidated as domainSaveAccountValidated
@@ -63,7 +64,7 @@ internal class LedgerMutations(
     suspend fun confirmTransactionsPostedBatch(ids: Set<Long>): Int =
         data.ledgerManagementUseCase.confirmTransactionsPostedBatch(ids)
 
-    suspend fun restoreFromTrash(trashId: Long): Transaction =
+    suspend fun restoreFromTrash(trashId: Long): TrashRestoreResult =
         data.ledgerManagementUseCase.restoreFromTrash(trashId)
 
     suspend fun deleteTrashedPermanently(trashId: Long) =

@@ -21,6 +21,23 @@ import com.evenau25.qingjian.domain.port.TrashedTransactionRepositoryPort
 import java.util.UUID
 
 /**
+ * Structured outcome of restoring a bill from the 30-day Recycle Bin, recording whether any
+ * deleted ledger/account/category triggered fallback resolution and whether live balances changed.
+ */
+data class TrashRestoreResult(
+    val transaction: Transaction,
+    val accountCleared: Boolean = false,
+    val accountFallback: Boolean = false,
+    val categoryFallback: Boolean = false,
+    val ledgerFallback: Boolean = false,
+    val balanceUpdated: Boolean = false,
+    val restoredLedgerName: String = "",
+) {
+    val hasReferenceFallback: Boolean
+        get() = accountCleared || accountFallback || categoryFallback || ledgerFallback
+}
+
+/**
  * Archives [tx] (including dedup identities, `refundOfUid`, and display name snapshots) into
  * [trashRepo] inside an active DB transaction before [CommitTransactionUseCase.deleteInTransaction]
  * removes the live row. Any failure during deletion rolls back the archived row atomically.
@@ -93,7 +110,7 @@ internal suspend fun restoreTrashedTransactionInTx(
     txRepo: TransactionRepositoryPort,
     trashRepo: TrashedTransactionRepositoryPort,
     commitTransaction: CommitTransactionUseCase,
-): Transaction {
+): TrashRestoreResult {
     val resolvedParent = if (item.type == TransactionKind.REFUND) {
         val byId = item.refundOfId?.let { txRepo.getById(it) }
         val byUid = item.refundOfUid?.takeIf { it.isNotBlank() }?.let { txRepo.getByUid(it) }
@@ -103,12 +120,14 @@ internal suspend fun restoreTrashedTransactionInTx(
         null
     }
 
-    val resolvedLedgerId = when {
-        resolvedParent != null -> resolvedParent.ledgerId
-        ledgerRepo.getById(item.ledgerId) != null -> item.ledgerId
-        else -> (ledgerRepo.getDefault() ?: ledgerRepo.getAll().firstOrNull())?.id
-            ?: throw DomainValidationException("当前没有可用账本，无法恢复该账单")
-    }
+    val resolvedLedger = when {
+        resolvedParent != null -> ledgerRepo.getById(resolvedParent.ledgerId)
+        else -> ledgerRepo.getById(item.ledgerId)
+            ?: ledgerRepo.getDefault()
+            ?: ledgerRepo.getAll().firstOrNull()
+    } ?: throw DomainValidationException("当前没有可用账本，无法恢复该账单")
+    val resolvedLedgerId = resolvedLedger.id
+    val ledgerFallback = resolvedParent == null && resolvedLedgerId != item.ledgerId
 
     val resolvedCategoryId = if (item.type == TransactionKind.TRANSFER) {
         null
@@ -167,5 +186,15 @@ internal suspend fun restoreTrashedTransactionInTx(
 
     val restored = commitTransaction.addInTransaction(draft)
     trashRepo.deleteById(item.id)
-    return restored
+    return TrashRestoreResult(
+        transaction = restored,
+        accountCleared = item.accountId != null && restored.accountId == null,
+        accountFallback = item.accountId != null && restored.accountId != null && restored.accountId != item.accountId,
+        categoryFallback = item.type != TransactionKind.TRANSFER &&
+            item.categoryId != null &&
+            restored.categoryId != item.categoryId,
+        ledgerFallback = ledgerFallback,
+        balanceUpdated = restored.accountEffectCents != 0L || restored.toAccountEffectCents != 0L,
+        restoredLedgerName = resolvedLedger.name,
+    )
 }

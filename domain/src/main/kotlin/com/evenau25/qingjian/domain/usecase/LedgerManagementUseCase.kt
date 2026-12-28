@@ -108,12 +108,12 @@ class LedgerManagementUseCase(
                 txRepo = txRepo,
                 trashRepo = trashRepo,
                 commitTransaction = commitTransaction,
-            )
+            ).transaction
         }
         commitTransaction.addInTransaction(tx.toReviewStateDraft(tx.reviewState))
     }
 
-    suspend fun restoreFromTrash(trashId: Long): Transaction = txRunner.inTransaction {
+    suspend fun restoreFromTrash(trashId: Long): TrashRestoreResult = txRunner.inTransaction {
         val repo = trashRepo ?: throw DomainValidationException("回收站未就绪")
         val item = repo.getById(trashId)
             ?: throw DomainValidationException("回收站记录不存在或已被清理")

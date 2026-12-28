@@ -33,6 +33,7 @@ import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.usecase.AccountDeleteResult
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
+import com.evenau25.qingjian.domain.usecase.TrashRestoreResult
 import com.evenau25.qingjian.ui.add.AddSheetRequest
 import com.evenau25.qingjian.ui.add.AddSheetSessionCache
 import com.evenau25.qingjian.ui.add.AddSheetStateController
@@ -432,7 +433,7 @@ class LedgerViewModel(
         mutations.saveMerchantRule(id, direction, matchMode, pattern, categoryId, accountId)
     }
     fun deleteMerchantRule(ruleId: Long, onResult: (Result<Unit>) -> Unit = {}) = runMutation(onResult) { mutations.deleteMerchantRule(ruleId) }
-    fun restoreFromTrash(trashId: Long, onResult: (Result<Transaction>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.restoreFromTrash(trashId) }
+    fun restoreFromTrash(trashId: Long, onResult: (Result<TrashRestoreResult>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.restoreFromTrash(trashId) }
     fun deleteTrashedPermanently(trashId: Long, onResult: (Result<Unit>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.deleteTrashedPermanently(trashId) }
     fun emptyTrash(onResult: (Result<Int>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.emptyTrash() }
     fun purgeExpiredTrash(onResult: (Result<Int>) -> Unit = {}) = runMutation(onResult, surfaceGlobalError = false) { mutations.purgeExpiredTrash() }
