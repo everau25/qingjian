@@ -120,8 +120,8 @@ object InternalTransferMatcher {
                         .thenByDescending { it.txId },
                 )
 
-            if (paired != null) {
-                val existingAccId = paired.accountId!!
+            val existingAccId = paired?.accountId
+            if (paired != null && existingAccId != null) {
                 val (fromId, toId) = if (incoming.direction == Direction.EXPENSE) {
                     incoming.accountId to existingAccId
                 } else {

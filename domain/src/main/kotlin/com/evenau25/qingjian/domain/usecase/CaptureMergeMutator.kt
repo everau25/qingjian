@@ -66,8 +66,9 @@ internal class CaptureMergeMutator(
         }
 
         var newNote = existing.note
-        val tailTag = resolved?.unmatchedCardTail?.let { "尾号$it" }
-        if (tailTag != null && !newNote.contains(resolved.unmatchedCardTail!!)) {
+        val unmatchedTail = resolved?.unmatchedCardTail
+        if (unmatchedTail != null && !newNote.contains(unmatchedTail)) {
+            val tailTag = "尾号$unmatchedTail"
             newNote = if (newNote.isBlank()) tailTag else "$newNote · $tailTag"
         }
 

@@ -303,6 +303,28 @@ class LedgerViewModelStatePropertyTest {
     }
 
     @Test
+    fun `P2-6 computeHomeSummary deducts discountCents on full and partial posted refunds`() {
+        val fullExp = sampleExpense(10L, 1L, 10_000L).copy(discountCents = 2_000L)
+        val fullRef = sampleExpense(11L, 1L, 10_000L).copy(type = TransactionKind.REFUND, refundOfId = 10L)
+        val partExp = sampleExpense(12L, 1L, 10_000L).copy(discountCents = 2_000L)
+        val partRef = sampleExpense(13L, 1L, 2_500L).copy(type = TransactionKind.REFUND, refundOfId = 12L)
+        val revRefExp = sampleExpense(14L, 1L, 10_000L).copy(discountCents = 1_000L)
+        val revRef = sampleExpense(15L, 1L, 10_000L).copy(
+            type = TransactionKind.REFUND,
+            refundOfId = 14L,
+            reviewState = TransactionReviewState.REVIEW,
+        )
+        val all = listOf(fullExp, fullRef, partExp, partRef, revRefExp, revRef)
+        val summary = computeHomeSummary(
+            monthTransactions = all,
+            budgets = emptyList(),
+            selectedMonth = month,
+            allTransactions = all,
+        )
+        summary.totalDiscountCents shouldBe 2_500L // 0 + 1_500 + 1_000
+    }
+
+    @Test
     fun `T4-STATE buildMainUiState threads monthBudgetStartDay and weekStartDay into HomeSummary and StatsSummary`() {
         val ledger = sampleLedger(id = 1L, isDefault = true)
         val dec10 = LocalDate.of(2026, 12, 10)

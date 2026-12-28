@@ -19,6 +19,7 @@ import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
 import com.evenau25.qingjian.domain.usecase.BudgetCycleCalculator
+import com.evenau25.qingjian.domain.usecase.ComputeStatsUseCase
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.math.RoundingMode
@@ -266,14 +267,20 @@ fun computeHomeSummary(
     var refunded = BigInteger.ZERO
     var income = BigInteger.ZERO
     var totalDiscount = BigInteger.ZERO
+    val postedRefundedByOriginalId = ComputeStatsUseCase.computePostedRefundedByOriginalId(allTransactions)
     for (tx in monthTransactions) {
         if (tx.reviewState != TransactionReviewState.POSTED) continue
         val amt = BigInteger.valueOf(tx.amountCents.coerceAtLeast(0L))
         when (tx.type) {
             TransactionKind.EXPENSE -> {
                 grossExp = grossExp.add(amt)
-                if (tx.discountCents > 0L) {
-                    totalDiscount = totalDiscount.add(BigInteger.valueOf(tx.discountCents))
+                val effDiscount = ComputeStatsUseCase.effectiveDiscountCents(
+                    expenseAmountCents = tx.amountCents,
+                    discountCents = tx.discountCents,
+                    refundedCents = postedRefundedByOriginalId[tx.id] ?: 0L,
+                )
+                if (effDiscount > 0L) {
+                    totalDiscount = totalDiscount.add(BigInteger.valueOf(effDiscount))
                 }
             }
             TransactionKind.REFUND -> refunded = refunded.add(amt)

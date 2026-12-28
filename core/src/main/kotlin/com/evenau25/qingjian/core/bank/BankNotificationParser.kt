@@ -247,8 +247,9 @@ object BankNotificationParser {
         }
 
         val bankId = resolvedBank?.id ?: "bank_sms_generic"
-        val bankName = resolvedBank?.bankName ?: genericSmsBankName!!
-        val bankLabel = resolvedBank?.label ?: genericSmsBankName!!
+        val bankName = resolvedBank?.bankName ?: genericSmsBankName
+            ?: return BankNotificationParseResult(null, "sms_no_bank_signature")
+        val bankLabel = resolvedBank?.label ?: bankName
         val channelKey = resolvedBank?.channelKey ?: "bank_sms"
 
         // Strip trailing balance / credit-limit clauses BEFORE scanning transaction amounts

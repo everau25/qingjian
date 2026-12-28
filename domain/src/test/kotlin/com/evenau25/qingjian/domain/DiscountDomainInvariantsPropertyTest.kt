@@ -265,10 +265,142 @@ class DiscountDomainInvariantsPropertyTest {
             stats.refundedCents shouldBe 334L
             stats.netExpenseCents shouldBe 2_500L
             stats.totalIncomeCents shouldBe 0L
-            stats.totalDiscountCents shouldBe 2_526L
+            stats.totalDiscountCents shouldBe 2_522L
             stats.categoryBreakdown.sumOf { it.amountCents } shouldBe 2_500L
             stats.budgetStatuses.single().spentCents shouldBe 2_500L
         }
+
+    @Test
+    fun `P2-6 ComputeStatsUseCase deducts discountCents on full and partial posted refunds and ignores REVIEW refunds`() =
+        runTest {
+            val clock = TestClockPort(anchorMs, shanghai)
+            val db = FakeDomainDatabase()
+            val fixture = db.useCases(clock)
+            val basics = db.seedBasicLedgerAndCategories()
+            val acc = db.seedAccount("a1", "微信零钱", AccountType.ASSET, 200_000L)
+
+            // 1. Fully refunded expense (¥100 paid, ¥20 discount, ¥100 posted refund) -> effective discount = 0.
+            val fullExp = fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 10_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    occurredAtMs = anchorMs,
+                    discountCents = 2_000L,
+                ),
+            )
+            fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.REFUND,
+                    amountCents = 10_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    refundOfId = fullExp.id,
+                    occurredAtMs = anchorMs + 1_000L,
+                ),
+            )
+
+            // 2. Partially refunded expense (¥100 paid, ¥20 discount, ¥25 posted refund -> 75% net -> ¥15 discount).
+            val partExp = fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 10_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    occurredAtMs = anchorMs + 2_000L,
+                    discountCents = 2_000L,
+                ),
+            )
+            fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.REFUND,
+                    amountCents = 2_500L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    refundOfId = partExp.id,
+                    occurredAtMs = anchorMs + 3_000L,
+                ),
+            )
+
+            // 3. Expense with REVIEW refund (¥100 paid, ¥10 discount, ¥100 REVIEW refund) -> keeps full ¥10 until posted.
+            val reviewRefExp = fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 10_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    occurredAtMs = anchorMs + 4_000L,
+                    discountCents = 1_000L,
+                ),
+            )
+            fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.REFUND,
+                    amountCents = 10_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    refundOfId = reviewRefExp.id,
+                    occurredAtMs = anchorMs + 5_000L,
+                    reviewState = TransactionReviewState.REVIEW,
+                ),
+            )
+
+            val stats = fixture.stats.loadForPeriod(basics.ledgerId, StatsPeriodType.MONTH, anchorDate)
+            stats.totalDiscountCents shouldBe 2_500L // 0 + 1_500 + 1_000
+        }
+
+    @Test
+    fun `P2-6 suspend helpers never swallow CancellationException during merchant learning`() = runTest {
+        val clock = TestClockPort(anchorMs, shanghai)
+        val db = FakeDomainDatabase()
+        val fixture = db.useCases(clock)
+        val basics = db.seedBasicLedgerAndCategories()
+        val acc = db.seedAccount("a1", "微信零钱", AccountType.ASSET, 200_000L)
+        val otherCatId = db.categoryRepo.getAll()
+            .first { it.direction == com.evenau25.qingjian.core.Direction.EXPENSE && it.id != basics.foodCategoryId }.id
+
+        val initial = fixture.commit.add(
+            TransactionDraft(
+                ledgerId = basics.ledgerId,
+                type = TransactionKind.EXPENSE,
+                amountCents = 2_000L,
+                categoryId = otherCatId,
+                accountId = acc.id,
+                merchant = "瑞幸咖啡",
+                occurredAtMs = anchorMs,
+            ),
+        )
+
+        var threwCancel = false
+        try {
+            com.evenau25.qingjian.domain.usecase.saveTransactionWithLearning(
+                draft = TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 2_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    merchant = "瑞幸咖啡",
+                    occurredAtMs = anchorMs,
+                ),
+                editTransactionId = initial.id,
+                transactionRepository = db.txRepo,
+                commitAdd = fixture.commit::add,
+                commitUpdate = fixture.commit::update,
+                learnMerchantCategory = { _, _, _ -> throw kotlinx.coroutines.CancellationException("cancelled") },
+            )
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            threwCancel = true
+        }
+        threwCancel shouldBe true
+    }
 
     @Test
     fun `BackupRestoreUseCase and ImportBillsUseCase preserve discountCents across JSON and CSV round-trips and legacy imports`() =

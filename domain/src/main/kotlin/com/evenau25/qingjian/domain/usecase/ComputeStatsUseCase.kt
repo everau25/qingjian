@@ -110,8 +110,8 @@ class ComputeStatsUseCase(
                 it.type != TransactionKind.TRANSFER
         }
 
-        val currentTotals = aggregateTotals(activeCurrent)
-        val prevTotals = aggregateTotals(activePrev)
+        val currentTotals = aggregateTotals(activeCurrent, computePostedRefundedByOriginalId(currentTransactions))
+        val prevTotals = aggregateTotals(activePrev, computePostedRefundedByOriginalId(previousTransactions))
 
         val expenseBreakdown = StatsBreakdownBuilder.buildExpenseCategoryBreakdown(
             transactions = activeCurrent,
@@ -166,7 +166,10 @@ class ComputeStatsUseCase(
         )
     }
 
-    private fun aggregateTotals(transactions: List<Transaction>): PeriodTotals {
+    private fun aggregateTotals(
+        transactions: List<Transaction>,
+        postedRefundedByOriginalId: Map<Long, Long>,
+    ): PeriodTotals {
         var grossExp = BigInteger.ZERO
         var refunded = BigInteger.ZERO
         var income = BigInteger.ZERO
@@ -176,8 +179,13 @@ class ComputeStatsUseCase(
             when (tx.type) {
                 TransactionKind.EXPENSE -> {
                     grossExp = grossExp.add(amount)
-                    if (tx.discountCents > 0L) {
-                        totalDiscount = totalDiscount.add(BigInteger.valueOf(tx.discountCents))
+                    val effDiscount = effectiveDiscountCents(
+                        expenseAmountCents = tx.amountCents,
+                        discountCents = tx.discountCents,
+                        refundedCents = postedRefundedByOriginalId[tx.id] ?: 0L,
+                    )
+                    if (effDiscount > 0L) {
+                        totalDiscount = totalDiscount.add(BigInteger.valueOf(effDiscount))
                     }
                 }
                 TransactionKind.REFUND -> refunded = refunded.add(amount)
@@ -299,6 +307,38 @@ class ComputeStatsUseCase(
         const val UNKNOWN_CATEGORY_NAME: String = "未分类"
         const val UNKNOWN_CATEGORY_ICON: String = "category_other"
         const val UNKNOWN_CATEGORY_COLOR: String = "#8A9691"
+
+        /** Aggregates posted linked refund totals keyed by original expense ID. */
+        fun computePostedRefundedByOriginalId(transactions: List<Transaction>): Map<Long, Long> {
+            val refundedByOrig = HashMap<Long, Long>()
+            for (tx in transactions) {
+                if (tx.reviewState != TransactionReviewState.POSTED) continue
+                if (tx.type != TransactionKind.REFUND) continue
+                val origId = tx.refundOfId ?: continue
+                refundedByOrig[origId] = (refundedByOrig[origId] ?: 0L) + tx.amountCents.coerceAtLeast(0L)
+            }
+            return refundedByOrig
+        }
+
+        /**
+         * Single-source integer-cent effective discount after posted refunds:
+         * - Full refund -> `0L`; unrefunded -> full `discountCents`.
+         * - Partial refund -> integer-truncated net share `discount * (amount - refunded) / amount`.
+         */
+        fun effectiveDiscountCents(
+            expenseAmountCents: Long,
+            discountCents: Long,
+            refundedCents: Long,
+        ): Long {
+            if (discountCents <= 0L || expenseAmountCents <= 0L) return 0L
+            if (refundedCents <= 0L) return discountCents
+            if (refundedCents >= expenseAmountCents) return 0L
+            val netCents = expenseAmountCents - refundedCents
+            return BigInteger.valueOf(discountCents)
+                .multiply(BigInteger.valueOf(netCents))
+                .divide(BigInteger.valueOf(expenseAmountCents))
+                .toLong()
+        }
 
         /**
          * Period-over-period percentage change.

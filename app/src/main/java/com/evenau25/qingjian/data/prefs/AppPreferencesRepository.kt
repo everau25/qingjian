@@ -23,6 +23,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.evenau25.qingjian.core.PaymentApps
 import com.evenau25.qingjian.core.bank.BankNotificationApp
 import com.evenau25.qingjian.data.db.enumValueOrDefault
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -184,7 +185,7 @@ class AppPreferencesRepository(
             writeSyncMirror(_state.value)
         }
         scope.launch {
-            runCatching { setBootAutoRestoreEnabled(enabled) }
+            runSuspendCatching { setBootAutoRestoreEnabled(enabled) }
         }
     }
 

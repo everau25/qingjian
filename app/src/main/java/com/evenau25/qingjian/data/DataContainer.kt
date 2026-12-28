@@ -46,6 +46,7 @@ import com.evenau25.qingjian.domain.usecase.ImportBillsUseCase
 import com.evenau25.qingjian.domain.usecase.LedgerManagementUseCase
 import com.evenau25.qingjian.domain.usecase.ReconcileAccountUseCase
 import com.evenau25.qingjian.domain.usecase.RunRecurringUseCase
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -222,7 +223,7 @@ class QingJianDataLayer(
         ledgerManagementUseCase.purgeExpiredTrash()
         val recurringSummary = runRecurringUseCase.runDue()
         if (recurringSummary.failedRules.isNotEmpty()) {
-            runCatching {
+            runSuspendCatching {
                 diagnosticRepository.append(
                     DiagnosticEvent(
                         atMs = clock.nowMillis(),

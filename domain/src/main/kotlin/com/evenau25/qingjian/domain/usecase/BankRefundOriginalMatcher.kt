@@ -395,7 +395,9 @@ internal object BankRefundOriginalMatcher {
         accountRepo: AccountRepositoryPort,
         captureEventRepo: CaptureEventRepositoryPort,
     ): RefundCommitDecision {
-        val orig = txRepo.getById(candidate.refundOfId!!)
+        val refundOfId = candidate.refundOfId
+            ?: return RefundCommitDecision.EarlyReturn(CaptureIngestResult.Skipped("原支出账单已不存在"))
+        val orig = txRepo.getById(refundOfId)
             ?: return RefundCommitDecision.EarlyReturn(CaptureIngestResult.Skipped("原支出账单已不存在"))
         val refundParentIsReview = orig.reviewState == TransactionReviewState.REVIEW
         val refundOriginalCategoryId = orig.categoryId

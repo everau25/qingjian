@@ -29,6 +29,7 @@ import com.evenau25.qingjian.domain.port.CapturedTxSummary
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import com.evenau25.qingjian.ocr.LocalOcrResultCache
 import com.evenau25.qingjian.ocr.OcrClient
 import com.evenau25.qingjian.ocr.RecognitionException
@@ -242,7 +243,7 @@ class CaptureProcessor(
             taskId?.let { id ->
                 LocalOcrResultCache.remove(id)
                 withContext(NonCancellable) {
-                    runCatching { tasks.markTerminal(id, RecognitionTaskStatus.CANCELLED, "识别已停止，未新增账单") }
+                    runSuspendCatching { tasks.markTerminal(id, RecognitionTaskStatus.CANCELLED, "识别已停止，未新增账单") }
                 }
             }
             onStateChanged()
@@ -251,7 +252,7 @@ class CaptureProcessor(
             taskId?.let { id ->
                 LocalOcrResultCache.remove(id)
                 val msg = (error as? RecognitionException)?.userMessage ?: "识别失败，请换一张清晰截图重试"
-                runCatching { tasks.markTerminal(id, RecognitionTaskStatus.FAILED, msg) }
+                runSuspendCatching { tasks.markTerminal(id, RecognitionTaskStatus.FAILED, msg) }
             }
             diagnostics.recordEvent(
                 category = "model",

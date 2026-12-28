@@ -13,9 +13,11 @@ package com.evenau25.qingjian.core
 object MerchantLexicon {
     private const val NUM_BRAND_LEFT = "(?<![0-9.,¥￥\$+/\\-])"
     private const val NUM_BRAND_RIGHT = "(?![0-9.,%元块角分圆年月日时時分秒:/]|\\s*(?:元|块|人民币|RMB|CNY))"
+    private const val ALPHA_LEFT = "(?<![A-Za-z])"
+    private const val ALPHA_RIGHT = "(?![A-Za-z])"
 
     private val transportRegex = Regex(
-        "ETC|高速|停车|地铁|公交|公共交通|通卡|乘车码|羊城通|深圳通|一卡通|出租|打车|滴滴|高德打车|曹操出行|T3出行|花小猪|享道|哈啰|青桔|美团单车|单车|骑行|加油|中石化|中石油|壳牌|道达尔|充电桩|特来电|星星充电|铁路|${NUM_BRAND_LEFT}12306${NUM_BRAND_RIGHT}|高铁|火车|航空|机票|机场|携程|去哪儿|飞猪|航旅|轮渡|客运",
+        "${ALPHA_LEFT}ETC${ALPHA_RIGHT}|高速|停车|地铁|公交|公共交通|通卡|乘车码|羊城通|深圳通|一卡通|出租|打车|滴滴|高德打车|曹操出行|T3出行|花小猪|享道|哈啰|青桔|美团单车|单车|骑行|加油|中石化|中石油|壳牌|道达尔|充电桩|特来电|星星充电|铁路|${NUM_BRAND_LEFT}12306${NUM_BRAND_RIGHT}|高铁|火车|航空|机票|机场|携程|去哪儿|飞猪|航旅|轮渡|客运",
         RegexOption.IGNORE_CASE,
     )
     private val diningRegex = Regex(
@@ -47,7 +49,7 @@ object MerchantLexicon {
         RegexOption.IGNORE_CASE,
     )
     private val beautyRegex = Regex(
-        "理发|美发|发廊|造型|剪发|美容|美甲|美睫|护肤|化妆品|丝芙兰|悦诗风吟|优衣库|UNIQLO|ZARA|H&M|UR|迪卡侬|耐克|Nike|阿迪达斯|Adidas|安踏|李宁|波司登|服饰|服装|男装|女装|童装|鞋业|鞋店|眼镜|配镜|宝岛眼镜|JINS|首饰|珠宝|周大福|老凤祥",
+        "理发|美发|发廊|造型|剪发|美容|美甲|美睫|护肤|化妆品|丝芙兰|悦诗风吟|优衣库|UNIQLO|ZARA|H&M|${ALPHA_LEFT}UR${ALPHA_RIGHT}|迪卡侬|耐克|Nike|阿迪达斯|Adidas|安踏|李宁|波司登|服饰|服装|男装|女装|童装|鞋业|鞋店|眼镜|配镜|宝岛眼镜|JINS|首饰|珠宝|周大福|老凤祥",
         RegexOption.IGNORE_CASE,
     )
     private val fitnessRegex = Regex(

@@ -381,8 +381,8 @@ private fun AmountRangeFilterDialog(
                     shape = RoundedCornerShape(JadeRadii.input),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 )
-                if (error != null) {
-                    Text(error!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                error?.let { errMsg ->
+                    Text(errMsg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
             }
         },

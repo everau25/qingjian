@@ -14,6 +14,7 @@ import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
 import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import com.evenau25.qingjian.ocr.LocalOcrResultCache
 import com.evenau25.qingjian.ocr.RecognitionException
 import kotlinx.coroutines.CancellationException
@@ -118,7 +119,7 @@ class PaymentRecognitionQueue(
             } catch (_: CancellationException) {
                 if (externallyCancelled.add(id)) {
                     withContext(NonCancellable) {
-                        runCatching {
+                        runSuspendCatching {
                             tasks.markTerminal(id, RecognitionTaskStatus.CANCELLED, "识别已停止，未新增账单")
                         }
                     }
@@ -126,7 +127,7 @@ class PaymentRecognitionQueue(
             } catch (error: Exception) {
                 val message = (error as? RecognitionException)?.userMessage ?: "识别失败，请重新补录"
                 if (id !in externallyCancelled) {
-                    runCatching { tasks.markTerminal(id, RecognitionTaskStatus.FAILED, message) }
+                    runSuspendCatching { tasks.markTerminal(id, RecognitionTaskStatus.FAILED, message) }
                     if (allowed()) feedback.showTerminalNotice(message)
                 }
             }
@@ -141,8 +142,8 @@ class PaymentRecognitionQueue(
             onStateChanged()
             scope.launch(ioDispatcher) {
                 val active = activeTaskIds()
-                runCatching { onCleanup(active) }
-                runCatching { resume() }
+                runSuspendCatching { onCleanup(active) }
+                runSuspendCatching { resume() }
             }
         }
         work.start()
@@ -201,7 +202,7 @@ class PaymentRecognitionQueue(
         for (id in allIds) {
             externallyCancelled.add(id)
             LocalOcrResultCache.remove(id)
-            runCatching { tasks.markTerminal(id, RecognitionTaskStatus.CANCELLED, "自动识别已关闭，未新增账单") }
+            runSuspendCatching { tasks.markTerminal(id, RecognitionTaskStatus.CANCELLED, "自动识别已关闭，未新增账单") }
         }
         for ((_, job) in activeMatches) {
             job.cancel()

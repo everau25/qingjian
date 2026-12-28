@@ -28,6 +28,7 @@ import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
 import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import java.time.LocalDate
 import java.util.UUID
 
@@ -174,7 +175,7 @@ suspend fun saveTransactionWithLearning(
     val learnedCategoryId = saved.categoryId
     if (learnedCategoryId != null && shouldLearnMerchantCategoryOnSave(previous, saved, editId)) {
         val dir = if (saved.type == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
-        runCatching {
+        runSuspendCatching {
             learnMerchantCategory(dir, saved.merchant, learnedCategoryId)
         }
     }

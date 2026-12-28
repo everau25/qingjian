@@ -268,8 +268,12 @@ object CsvCodecSupport {
             } else {
                 when (c) {
                     '"' -> {
-                        require(cell.isEmpty() && !closed) { "CSV 引号格式错误" }
-                        quoted = true
+                        if (cell.isEmpty() && !closed) {
+                            quoted = true
+                        } else {
+                            require(!closed) { "CSV 引号格式错误" }
+                            cell.append('"')
+                        }
                     }
                     ',' -> addCell()
                     '\r' -> {

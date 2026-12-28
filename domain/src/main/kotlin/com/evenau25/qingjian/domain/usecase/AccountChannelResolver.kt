@@ -55,11 +55,12 @@ object AccountChannelResolver {
         // Priority 1: Explicit 4-digit card tail match against user's own account names/notes.
         val cardHint = BankCardHintExtractor.extract(rawText, originPackage = originPkg)
         var unmatchedTail: String? = null
-        if (cardHint?.cardTail != null) {
+        val cardTail = cardHint?.cardTail
+        if (cardHint != null && cardTail != null) {
             val activeAccounts = accountRepo.getAll(includeArchived = false)
             val tailMatched = matchAccountByCardTail(
                 accounts = activeAccounts,
-                tail = cardHint.cardTail!!,
+                tail = cardTail,
                 cardKind = cardHint.cardKind,
                 bankId = cardHint.bankId,
             )
@@ -72,7 +73,7 @@ object AccountChannelResolver {
                     isSpecificBankCard = true,
                 )
             }
-            unmatchedTail = cardHint.cardTail
+            unmatchedTail = cardTail
         }
 
         // Priority 1.5: Explicit non-tail sub-channel routing (花呗/余额宝/零钱通/分付/白条/美团月付/抖音月付).

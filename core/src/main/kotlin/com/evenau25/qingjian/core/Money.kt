@@ -10,6 +10,7 @@
  */
 package com.evenau25.qingjian.core
 
+import com.evenau25.qingjian.core.bank.BankNotificationPatterns
 import java.math.BigDecimal
 import java.text.Normalizer
 import java.util.Locale
@@ -50,29 +51,25 @@ object Money {
 internal fun normalize(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFKC)
     .replace('￥', '¥').replace('\u00a0', ' ')
 
+private val providerLookup: Map<String, String> = buildMap {
+    for (app in PaymentApp.entries) {
+        put(app.packageName.lowercase(Locale.ROOT), app.providerKey)
+        put(app.label.lowercase(Locale.ROOT), app.providerKey)
+        put(app.id.lowercase(Locale.ROOT), app.providerKey)
+        put(app.providerKey.lowercase(Locale.ROOT), app.providerKey)
+    }
+    put("微信支付", "wechat")
+    put("淘宝闪购", "taobao")
+    put("中国农业银行", "abc_bank")
+    put("abc", "abc_bank")
+}
+
+internal val bankSenders: Set<String> = BankNotificationPatterns.smsBankShortcodeMap.keys + "95501"
+
 internal fun provider(origin: String): String? {
     val value = normalize(origin).trim().lowercase(Locale.ROOT)
     val pkg = value.substringAfter(':')
-    return when {
-        value == "com.tencent.mm" || pkg == "com.tencent.mm" || value == "微信" || value == "微信支付" || value == "wechat" -> "wechat"
-        value == "com.eg.android.alipaygphone" || pkg == "com.eg.android.alipaygphone" || value == "支付宝" || value == "alipay" -> "alipay"
-        value == "com.taobao.taobao" || pkg == "com.taobao.taobao" || value == "淘宝" || value == "淘宝闪购" || value == "taobao" -> "taobao"
-        value == "com.sankuai.meituan" || pkg == "com.sankuai.meituan" || value == "美团" || value == "meituan" -> "meituan"
-        value == "com.sankuai.meituan.takeoutnew" || pkg == "com.sankuai.meituan.takeoutnew" || value == "美团外卖" || value == "meituan_waimai" -> "meituan_waimai"
-        value == "com.dianping.v1" || pkg == "com.dianping.v1" || value == "大众点评" || value == "dianping" -> "dianping"
-        value == "com.xunmeng.pinduoduo" || pkg == "com.xunmeng.pinduoduo" || value == "拼多多" || value == "pinduoduo" -> "pinduoduo"
-        value == "com.jingdong.app.mall" || pkg == "com.jingdong.app.mall" || value == "京东" || value == "jd" -> "jd"
-        value == "com.ss.android.ugc.aweme" || pkg == "com.ss.android.ugc.aweme" ||
-            value == "com.ss.android.ugc.livelite" || pkg == "com.ss.android.ugc.livelite" ||
-            value == "抖音" || value == "抖音商城" || value == "douyin" || value == "douyin_mall" -> "douyin"
-        value == "com.android.bankabc" || pkg == "com.android.bankabc" ||
-            value == "农业银行" || value == "中国农业银行" || value == "abc_bank" || value == "abc" -> "abc_bank"
-        value in bankSenders -> "bank:$value"
-        else -> null
-    }
+    return providerLookup[value]
+        ?: providerLookup[pkg]
+        ?: if (value in bankSenders) "bank:$value" else null
 }
-
-internal val bankSenders = setOf(
-    "95588", "95533", "95599", "95566", "95555", "95559", "95561",
-    "95595", "95508", "95528", "95501", "95568", "95511", "95580",
-)

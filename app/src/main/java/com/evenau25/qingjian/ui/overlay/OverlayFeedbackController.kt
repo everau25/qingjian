@@ -28,6 +28,7 @@ import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -270,8 +271,8 @@ class OverlayFeedbackController(
 
     private fun launchOverlayView(request: OverlayRequest, loadToken: Long) {
         scope.launch(Dispatchers.IO) {
-            val cats = runCatching { categoriesProvider() }.getOrDefault(emptyList())
-            val accs = runCatching { accountsProvider() }.getOrDefault(emptyList())
+            val cats = runSuspendCatching { categoriesProvider() }.getOrDefault(emptyList())
+            val accs = runSuspendCatching { accountsProvider() }.getOrDefault(emptyList())
             val dark = resolveDark()
             val privacyMask = privacyMaskProvider()
             mainHandler.post {

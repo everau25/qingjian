@@ -112,7 +112,8 @@ class RootHealthStateMachine(
             return RootHealthTransition(snapshot = state)
         }
         val reason = "heartbeat_timeout:${elapsed}ms"
-        val cooldownReady = state.lastAlertAtMs == null || (nowMs - state.lastAlertAtMs!!) >= config.alertCooldownMs
+        val lastAlertAtMs = state.lastAlertAtMs
+        val cooldownReady = lastAlertAtMs == null || (nowMs - lastAlertAtMs) >= config.alertCooldownMs
         val emit = !state.alertActive && cooldownReady
         val next = state.copy(
             status = if (emit || state.alertActive) RootHealthStatus.SILENT_DEATH_ALERTED else RootHealthStatus.DEGRADED,

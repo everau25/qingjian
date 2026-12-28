@@ -313,11 +313,15 @@ internal object PlatformAmountMatcher {
         return if (actualAmounts.isNotEmpty()) actualAmounts else allAmounts
     }
 
-    fun amounts(text: String): List<Long> = (when {
-        bareAmount.matches(text) -> listOf(text.trimStart('+', '-', '−'))
-        ocrCurrencyGlyphAmount.matches(text) -> listOf(ocrCurrencyGlyphAmount.matchEntire(text)!!.groupValues[1])
-        else -> currencyAmount.findAll(text).map { it.groupValues[1].ifBlank { it.groupValues[2] } }.toList()
-    }).mapNotNull(Money::parseCents)
+    fun amounts(text: String): List<Long> {
+        val glyphMatch = ocrCurrencyGlyphAmount.matchEntire(text)
+        val rawTokens = when {
+            bareAmount.matches(text) -> listOf(text.trimStart('+', '-', '−'))
+            glyphMatch != null -> listOf(glyphMatch.groupValues[1])
+            else -> currencyAmount.findAll(text).map { it.groupValues[1].ifBlank { it.groupValues[2] } }.toList()
+        }
+        return rawTokens.mapNotNull(Money::parseCents)
+    }
 
     fun transactionId(texts: List<String>): String? = texts.firstNotNullOfOrNull { text ->
         transactionLabels.firstNotNullOfOrNull { label ->

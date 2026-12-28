@@ -24,6 +24,7 @@ import com.evenau25.qingjian.core.PaymentPageDetector
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import com.evenau25.qingjian.ocr.LocalInferenceGate
 import com.evenau25.qingjian.ocr.LocalOcrResult
 import com.evenau25.qingjian.ocr.LocalOcrResultCache
@@ -191,7 +192,7 @@ internal class RootCaptureProbeRunner(
                         shouldStayActive() && host.settingsSnapshot().autoAllowed(pkg) && host.autoGeneration(pkg) == epoch
                     }
                     if (allowedToFlush()) {
-                        runCatching { flushPendingNfcCandidate(pkg, activity, pending, allowedToFlush) }.getOrNull()
+                        runSuspendCatching { flushPendingNfcCandidate(pkg, activity, pending, allowedToFlush) }.getOrNull()
                             ?.let { logProbeOutcome(pkg, activity, pending.attempt, it, postCashierMode) }
                     }
                 }
@@ -205,7 +206,7 @@ internal class RootCaptureProbeRunner(
         if (now - prev < RootActivityPolicy.ACTIVE_WAKE_PING_INTERVAL_MS - 100L) return
         if (!lastWakePingSentAtElapsedMs.compareAndSet(prev, now)) return
         state.wakePingsSent.incrementAndGet()
-        runCatching { shell.run(RootEventCommandBuilder.buildSyncWakeCommand(ownPackage), timeoutMs = 2_000L) }
+        runSuspendCatching { shell.run(RootEventCommandBuilder.buildSyncWakeCommand(ownPackage), timeoutMs = 2_000L) }
     }
 
     private suspend fun runSingleProbe(

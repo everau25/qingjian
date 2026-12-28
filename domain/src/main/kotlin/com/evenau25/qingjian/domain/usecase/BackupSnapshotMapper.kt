@@ -233,14 +233,15 @@ internal object BackupSnapshotMapper {
         if (tx.reviewState == TransactionReviewState.REVIEW.name) return AccountEffect(0L, 0L)
         val fromType = tx.accountId?.let(accountTypesByUid::get)
         val toType = tx.toAccountId?.let(accountTypesByUid::get)
+        val embeddedRefund = tx.refund
         return when {
-            tx.kind == TransactionKind.EXPENSE && tx.refund != null -> {
+            tx.kind == TransactionKind.EXPENSE && embeddedRefund != null -> {
                 if (fromType == null) return AccountEffect(0L, 0L)
                 val origDelta = BookkeepingMath.computeAccountEffect(
-                    TransactionKind.EXPENSE, tx.refund!!.originalAmountCents, fromType,
+                    TransactionKind.EXPENSE, embeddedRefund.originalAmountCents, fromType,
                 ).fromAccountDeltaCents
                 val refDelta = BookkeepingMath.computeAccountEffect(
-                    TransactionKind.REFUND, tx.refund!!.refundedCents, fromType,
+                    TransactionKind.REFUND, embeddedRefund.refundedCents, fromType,
                 ).fromAccountDeltaCents
                 AccountEffect(fromAccountDeltaCents = origDelta + refDelta, toAccountDeltaCents = 0L)
             }
