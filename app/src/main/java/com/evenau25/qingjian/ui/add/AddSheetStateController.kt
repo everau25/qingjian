@@ -239,9 +239,19 @@ internal class AddSheetStateController private constructor(
         val cur = state
         if (!canSubmitAddSheet(request, cur.editLoadState, cur.saving)) return AddSheetSubmitDecision.Ignored
         if (cur.calcState.hasPendingOperator) {
+            val existingErr = cur.calcState.error
+            if (existingErr != null) {
+                update { it.copy(validationError = existingErr) }
+                return AddSheetSubmitDecision.ValidationFailed(existingErr)
+            }
             val evaluated = engine.press(CalcKey.EQUALS)
-            update { it.copy(calcState = evaluated) }
-            return AddSheetSubmitDecision.EvaluatedPendingOperator
+            update { it.copy(calcState = evaluated, validationError = evaluated.error) }
+            val evalErr = evaluated.error
+            return if (evalErr != null) {
+                AddSheetSubmitDecision.ValidationFailed(evalErr)
+            } else {
+                AddSheetSubmitDecision.EvaluatedPendingOperator
+            }
         }
         val cents = cur.calcState.valueCents ?: 0L
         val err = validateAddSheetDraft(

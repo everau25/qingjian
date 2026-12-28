@@ -746,4 +746,80 @@ class AddSheetStateControllerTest {
         ctrl.state.timeEdited.shouldBeTrue()
         ctrl.state.activeDialog shouldBe ActiveSheetDialog.NONE
     }
+
+    @Test
+    fun `P1-1 prepareSubmit surfaces negative, overflow, and divide-by-zero errors on first equals and never zeroes formula on repeat equals`() {
+        // 1. Negative expression: 10 - 20
+        val negCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 50L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        listOf(CalcKey.D1, CalcKey.D0, CalcKey.SUB, CalcKey.D2, CalcKey.D0).forEach(negCtrl::onCalcKey)
+        negCtrl.state.calcState.expression shouldBe "10-20"
+        negCtrl.state.calcState.hasPendingOperator.shouldBeTrue()
+
+        val firstNeg = negCtrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
+        firstNeg.message shouldContain "负数"
+        negCtrl.state.validationError shouldBe firstNeg.message
+        negCtrl.state.calcState.expression shouldBe "10-20"
+
+        // Second press of '=' must NOT silently clear the formula to "0".
+        val secondNeg = negCtrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
+        secondNeg.message shouldBe firstNeg.message
+        negCtrl.state.validationError shouldBe firstNeg.message
+        negCtrl.state.calcState.expression shouldBe "10-20"
+
+        // Pressing Backspace edits "10-20" -> "10-2", clears error, and '=' evaluates cleanly to 800 cents.
+        negCtrl.onCalcKey(CalcKey.BACKSPACE)
+        negCtrl.state.validationError.shouldBeNull()
+        negCtrl.state.calcState.expression shouldBe "10-2"
+        negCtrl.prepareSubmit(categoriesById = catsById) shouldBe AddSheetSubmitDecision.EvaluatedPendingOperator
+        negCtrl.state.calcState.valueCents shouldBe 800L
+        negCtrl.state.validationError.shouldBeNull()
+
+        // 2. Overflow expression: 999999999 + 999999999
+        val ovfCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 51L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        val nineDigits = List(9) { CalcKey.D9 }
+        (nineDigits + CalcKey.ADD + nineDigits).forEach(ovfCtrl::onCalcKey)
+        val firstOvf = ovfCtrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
+        firstOvf.message shouldContain "超出范围"
+        ovfCtrl.state.validationError shouldBe firstOvf.message
+        ovfCtrl.state.calcState.expression shouldBe "999999999+999999999"
+
+        val secondOvf = ovfCtrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
+        secondOvf.message shouldBe firstOvf.message
+        ovfCtrl.state.calcState.expression shouldBe "999999999+999999999"
+
+        // 3. Divide-by-zero expression: 10 ÷ 0
+        val divCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 52L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        listOf(CalcKey.D1, CalcKey.D0, CalcKey.DIV, CalcKey.D0).forEach(divCtrl::onCalcKey)
+        val firstDiv = divCtrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
+        firstDiv.message shouldContain "除数不能为零"
+        divCtrl.state.validationError shouldBe firstDiv.message
+        divCtrl.state.calcState.expression shouldBe "10÷0"
+
+        divCtrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
+        divCtrl.state.calcState.expression shouldBe "10÷0"
+    }
 }
