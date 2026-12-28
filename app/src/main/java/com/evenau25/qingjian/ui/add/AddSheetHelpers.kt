@@ -371,11 +371,11 @@ internal fun resolveInitialAddSheetForm(
         rawCategoryId
     }
     val draftAccId = restoredDraft?.accountId?.takeIf { id -> accountMap[id]?.isArchived == false }
-    val draftToAccId = restoredDraft?.toAccountId?.takeIf { id -> accountMap[id]?.isArchived == false }
     val accountId = editingTx?.accountId ?: request.prefill?.accountId ?: effectiveInitialRefundOrig?.accountId
         ?: draftAccId ?: state.accounts.firstOrNull()?.id
+    val draftToAccId = restoredDraft?.toAccountId?.takeIf { id -> id != accountId && accountMap[id]?.isArchived == false }
     val toAccountId = editingTx?.toAccountId ?: draftToAccId
-        ?: state.accounts.firstOrNull { it.id != accountId }?.id ?: state.accounts.getOrNull(1)?.id
+        ?: state.accounts.firstOrNull { it.id != accountId }?.id
     val draftLedgerId = restoredDraft?.ledgerId?.takeIf { id -> state.ledgers.any { it.id == id } }
     val ledgerId = if (isEditRequest) {
         editingTx?.ledgerId ?: 0L

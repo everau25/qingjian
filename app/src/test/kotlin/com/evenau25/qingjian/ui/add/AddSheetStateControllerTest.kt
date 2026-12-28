@@ -1318,4 +1318,137 @@ class AddSheetStateControllerTest {
         rootSrc shouldContain "acquireController = viewModel::acquireAddSheetController"
         rootSrc shouldContain "isRequestActive = { viewModel.isAddSheetRequestActive(req.key) }"
     }
+
+    @Test
+    fun `P2-1 switching out of REFUND strips refundOfId from saved draft while keeping round-trip, and transfer avoids same-account collision`() {
+        val origExp = sampleTx(id = 950L, amountCents = 4_500L, merchant = "瑞幸咖啡")
+
+        // 1. Pick a refund original, switch out to EXPENSE/INCOME/TRANSFER and clear visible inputs ->
+        //    toSavedAddDraft MUST strip refundOfId so blank sheet never triggers a ghost draft.
+        for (targetKind in listOf(TransactionKind.EXPENSE, TransactionKind.INCOME, TransactionKind.TRANSFER)) {
+            val draftStore = FakeDraftStorage()
+            val ctrl = AddSheetStateController.create(
+                request = AddSheetRequest(key = 110L + targetKind.ordinal),
+                mainState = sampleState(listOf(origExp)),
+                zoneId = zone,
+                nowMs = nowMs,
+                draftStorage = draftStore,
+            )
+            ctrl.onSelectKind(TransactionKind.REFUND, null, catsById, allCats)
+            ctrl.onSelectRefundOriginal(origExp, remainingCents = 4_500L)
+            ctrl.onSelectKind(targetKind, origExp, catsById, allCats)
+            ctrl.onCalcKey(CalcKey.CLEAR)
+            ctrl.onMerchantChange("")
+            ctrl.onNoteChange("")
+
+            val draft = ctrl.state.toSavedAddDraft()
+            draft.refundOfId.shouldBeNull()
+            draft.hasContent.shouldBeFalse()
+            ctrl.closeWithDraftCheck().shouldBeFalse()
+            draftStore.peek().shouldBeNull()
+        }
+
+        // 2. Unsettled onDispose after REFUND -> EXPENSE with blank fields also does NOT persist ghost draft.
+        val disposeStore = FakeDraftStorage()
+        val disposeCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 115L),
+            mainState = sampleState(listOf(origExp)),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = disposeStore,
+        )
+        disposeCtrl.onSelectKind(TransactionKind.REFUND, null, catsById, allCats)
+        disposeCtrl.onSelectRefundOriginal(origExp, remainingCents = 4_500L)
+        disposeCtrl.onSelectKind(TransactionKind.EXPENSE, origExp, catsById, allCats)
+        disposeCtrl.onCalcKey(CalcKey.CLEAR)
+        disposeCtrl.onMerchantChange("")
+        disposeCtrl.onNoteChange("")
+        disposeCtrl.onDispose()
+        disposeStore.peek().shouldBeNull()
+
+        // 3. Round-trip REFUND -> EXPENSE -> REFUND inside the same open sheet preserves refundOfId & draft.
+        val rtStore = FakeDraftStorage()
+        val rtCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 116L),
+            mainState = sampleState(listOf(origExp)),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = rtStore,
+        )
+        rtCtrl.onSelectKind(TransactionKind.REFUND, null, catsById, allCats)
+        rtCtrl.onSelectRefundOriginal(origExp, remainingCents = 4_500L)
+        rtCtrl.onSelectKind(TransactionKind.EXPENSE, origExp, catsById, allCats)
+        rtCtrl.onSelectKind(TransactionKind.REFUND, origExp, catsById, allCats)
+        rtCtrl.state.refundOfId shouldBe origExp.id
+        rtCtrl.state.toSavedAddDraft().refundOfId shouldBe origExp.id
+
+        // 4. Restored draft whose toAccountId collides with accountId MUST pick a distinct active toAccountId.
+        val collidingDraft = SavedAddDraft(
+            kind = TransactionKind.EXPENSE,
+            amountCents = 1_200L,
+            categoryId = catFood.id,
+            accountId = accCard.id,
+            toAccountId = accCard.id,
+            ledgerId = ledgerA.id,
+            refundOfId = null,
+            merchant = "便利店",
+            note = "",
+            occurredAtMs = nowMs,
+        )
+        val restoredCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 117L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(collidingDraft),
+        )
+        restoredCtrl.state.accountId shouldBe accCard.id
+        restoredCtrl.state.toAccountId shouldBe accCash.id
+
+        // 5. Selecting the 2nd account (which equals default toAccountId) then switching to TRANSFER
+        //    MUST pick a distinct active account instead of colliding from == to.
+        val switchCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 118L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        switchCtrl.state.accountId shouldBe accCash.id
+        switchCtrl.state.toAccountId shouldBe accCard.id
+        switchCtrl.onSelectAccount(accCard.id)
+        switchCtrl.onSelectKind(TransactionKind.TRANSFER, null, catsById, allCats, allAccounts)
+        switchCtrl.state.accountId shouldBe accCard.id
+        switchCtrl.state.toAccountId shouldBe accCash.id
+
+        // 6. Single-account ledger switching to TRANSFER clears colliding toAccountId to null.
+        val singleAccState = sampleState().copy(
+            accounts = listOf(accCash),
+            allAccounts = listOf(accCash),
+            accountsById = mapOf(accCash.id to accCash),
+        )
+        val singleCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 119L),
+            mainState = singleAccState,
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        singleCtrl.onSelectKind(TransactionKind.TRANSFER, null, catsById, allCats, listOf(accCash))
+        singleCtrl.state.accountId shouldBe accCash.id
+        singleCtrl.state.toAccountId.shouldBeNull()
+
+        // 7. Structural guard: AddTransactionSheet passes state.accounts to controller.onSelectKind.
+        val start = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        val repoRoot = generateSequence(start) { it.parentFile }.firstNotNullOfOrNull { dir ->
+            when {
+                File(dir, "settings.gradle.kts").isFile && File(dir, "app/build.gradle.kts").isFile -> dir
+                File(dir, "qingjian/settings.gradle.kts").isFile &&
+                    File(dir, "qingjian/app/build.gradle.kts").isFile -> File(dir, "qingjian")
+                else -> null
+            }
+        } ?: error("Unable to locate qingjian repository root")
+        val sheetSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/add/AddTransactionSheet.kt").readText(Charsets.UTF_8)
+        sheetSrc shouldContain "state.accounts,"
+    }
 }

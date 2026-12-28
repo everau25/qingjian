@@ -11,6 +11,7 @@ import com.evenau25.qingjian.core.bookkeeping.CalcKey
 import com.evenau25.qingjian.core.bookkeeping.CalcState
 import com.evenau25.qingjian.core.bookkeeping.CalculatorEngine
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
@@ -124,7 +125,8 @@ internal data class AddSheetFormState(
     fun toSavedAddDraft(): SavedAddDraft = SavedAddDraft(
         kind = kind, amountCents = calcState.valueCents ?: 0L, categoryId = categoryId,
         accountId = accountId, toAccountId = toAccountId, ledgerId = ledgerId.takeIf { it > 0L },
-        refundOfId = refundOfId, merchant = if (kind == TransactionKind.TRANSFER) "" else merchant.trim(), note = note.trim(),
+        refundOfId = if (kind == TransactionKind.REFUND) refundOfId else null,
+        merchant = if (kind == TransactionKind.TRANSFER) "" else merchant.trim(), note = note.trim(),
         occurredAtMs = occurredAtMs, discountCents = if (kind == TransactionKind.EXPENSE) discountCents else 0L,
     )
 }
@@ -219,6 +221,7 @@ internal class AddSheetStateController private constructor(
     fun onSelectKind(
         nextKind: TransactionKind, selectedRefundOrig: Transaction?,
         categoriesById: Map<Long, Category>, activeCategories: List<Category>,
+        activeAccounts: List<Account> = emptyList(),
     ) {
         val cur = state
         if (nextKind == cur.kind) return
@@ -226,8 +229,15 @@ internal class AddSheetStateController private constructor(
         val nextCatId = resolveCategoryIdAfterKindSwitch(
             nextKind, cur.categoryId, cur.refundOfId, selectedRefundOrig, categoriesById, activeCategories,
         )
+        val nextToAccountId = if (nextKind == TransactionKind.TRANSFER &&
+            (cur.toAccountId == null || cur.toAccountId == cur.accountId)
+        ) {
+            activeAccounts.firstOrNull { !it.isArchived && it.id != cur.accountId }?.id
+        } else {
+            cur.toAccountId
+        }
         update { it.copy(
-            kind = nextKind, categoryId = nextCatId,
+            kind = nextKind, categoryId = nextCatId, toAccountId = nextToAccountId,
             discountCents = if (nextKind == TransactionKind.EXPENSE) it.discountCents else 0L,
             validationError = null,
             refundSelectionEpoch = if (bumpEpoch) it.refundSelectionEpoch + 1L else it.refundSelectionEpoch,

@@ -208,7 +208,13 @@ internal fun AddTransactionSheet(
                 KindSegmentedPill(
                     selected = form.kind,
                     onSelect = { next ->
-                        controller.onSelectKind(next, refundBindings.selectedRefundOrig, state.categoriesById, state.categories)
+                        controller.onSelectKind(
+                            next,
+                            refundBindings.selectedRefundOrig,
+                            state.categoriesById,
+                            state.categories,
+                            state.accounts,
+                        )
                     },
                     modifier = Modifier.weight(1f),
                 )
