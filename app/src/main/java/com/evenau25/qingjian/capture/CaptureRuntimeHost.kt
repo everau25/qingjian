@@ -43,6 +43,19 @@ data class CaptureSettingsSnapshot(
 
     fun enabledBankNotifyPackages(): Set<String> =
         if (bankNotifyEnabled) BankNotificationApp.packagesForEnabledIds(enabledBankNotifyIds) else emptySet()
+
+    companion object {
+        /** Safe all-disabled snapshot returned while the database is unavailable or startup-blocked. */
+        val DISABLED: CaptureSettingsSnapshot = CaptureSettingsSnapshot(
+            autoBookkeepingEnabled = false,
+            enabledPaymentApps = emptySet(),
+            bankNotifyEnabled = false,
+            enabledBankNotifyIds = emptySet(),
+            bootAutoRestoreEnabled = false,
+            overlayEnabled = false,
+            liveUpdateEnabled = false,
+        )
+    }
 }
 
 /** Zero-PII diagnostic event sink bridged to Room `diagnostic_events` by the application container. */

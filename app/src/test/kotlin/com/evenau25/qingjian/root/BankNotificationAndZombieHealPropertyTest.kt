@@ -852,4 +852,171 @@ class BankNotificationAndZombieHealPropertyTest {
             advanceUntilIdle()
             dumpCalls shouldBe 1
         }
+
+    @Test
+    fun `P0-4 bank notification arriving before DB is ready is not marked seen and ingests cleanly once DB opens`() =
+        runTest(StandardTestDispatcher()) {
+            val baseWallMs = 1_797_487_320_000L
+            val pkg = "com.android.bankabc"
+            val dump = buildNotificationDump(
+                pkg,
+                "中国农业银行",
+                listOf(
+                    Triple(
+                        1,
+                        baseWallMs,
+                        "您尾号为4321的农行信用卡于12月17日14:01发生一笔消费28.50元，详情请登录掌银查看。",
+                    ),
+                ),
+            )
+            var dbReady = false
+            var ledgerBound = false
+            val committedAmounts = mutableListOf<Long>()
+            val realLedger = object : com.evenau25.qingjian.domain.port.CaptureLedgerPort {
+                override suspend fun hasCaptureEvent(eventKey: String): Boolean = false
+                override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long) = Unit
+                override suspend fun findSummary(transactionId: Long): com.evenau25.qingjian.domain.port.CapturedTxSummary? = null
+                override suspend fun prepareCandidate(
+                    capture: com.evenau25.qingjian.core.Capture,
+                    bill: com.evenau25.qingjian.core.ParsedBill,
+                    eventKey: String?,
+                    requireReview: Boolean,
+                ): com.evenau25.qingjian.domain.port.CapturePrepOutcome {
+                    val amt = bill.amountCents ?: 0L
+                    return com.evenau25.qingjian.domain.port.CapturePrepOutcome.Ready(
+                        com.evenau25.qingjian.domain.port.PendingCaptureCandidate(
+                            eventKey = eventKey,
+                            capture = capture,
+                            bill = bill,
+                            ledgerId = 1L,
+                            type = com.evenau25.qingjian.core.bookkeeping.TransactionKind.EXPENSE,
+                            amountCents = amt,
+                            categoryId = 1L,
+                            categoryName = "其他",
+                            accountId = 1L,
+                            accountName = "农行卡 4321",
+                            merchant = bill.merchant,
+                            note = "",
+                            occurredAtMs = bill.occurredAt,
+                            timeExplicit = bill.timeExplicit,
+                            reviewState = com.evenau25.qingjian.domain.model.TransactionReviewState.POSTED,
+                        ),
+                    )
+                }
+
+                override suspend fun commitCandidate(
+                    candidate: com.evenau25.qingjian.domain.port.PendingCaptureCandidate,
+                    overrides: com.evenau25.qingjian.domain.port.CaptureUserOverrides?,
+                ): com.evenau25.qingjian.domain.port.CaptureIngestResult {
+                    committedAmounts += candidate.amountCents
+                    return com.evenau25.qingjian.domain.port.CaptureIngestResult.Saved(
+                        com.evenau25.qingjian.domain.port.CapturedTxSummary(
+                            transactionId = 1L,
+                            uid = "tx-1",
+                            type = candidate.type,
+                            amountCents = candidate.amountCents,
+                            merchant = candidate.merchant,
+                            categoryName = candidate.categoryName,
+                            accountName = candidate.accountName,
+                            occurredAtMs = candidate.occurredAtMs,
+                            reviewState = candidate.reviewState,
+                            createdAtMs = candidate.occurredAtMs,
+                        ),
+                    )
+                }
+
+                override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long) = Unit
+                override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean = false
+            }
+
+            val noOpFeedback = object : com.evenau25.qingjian.domain.port.CaptureFeedbackPort {
+                override fun showLoading(taskId: Long, message: String) = Unit
+                override fun showPendingOverlay(
+                    taskId: Long,
+                    candidate: com.evenau25.qingjian.domain.port.PendingCaptureCandidate,
+                    countdownSec: Int,
+                    onCommit: (com.evenau25.qingjian.domain.port.CaptureUserOverrides?) -> Unit,
+                    onDismiss: () -> Unit,
+                    onHandoffToFullEdit: () -> Unit,
+                ) = onCommit(null)
+                override fun showSavedFeedback(saved: com.evenau25.qingjian.domain.port.CaptureIngestResult.Saved) = Unit
+                override fun showTerminalNotice(message: String) = Unit
+                override fun setOverlayHiddenForScreenshot(hidden: Boolean): Boolean = false
+            }
+
+            val liveLedger = com.evenau25.qingjian.LiveCaptureLedgerPort {
+                if (ledgerBound) realLedger else com.evenau25.qingjian.DisabledCaptureLedgerPort
+            }
+            val fakeHost = object : com.evenau25.qingjian.capture.CaptureRuntimeHost {
+                override val applicationScope = this@runTest
+                override val captureLedger = liveLedger
+                override val recognitionTasks = com.evenau25.qingjian.DisabledRecognitionTaskPort
+                override val captureFeedback = noOpFeedback
+                override val ocrClient = com.evenau25.qingjian.ocr.OcrClient(
+                    object : com.evenau25.qingjian.ocr.RecognitionBackend {
+                        override suspend fun recognize(
+                            image: ByteArray,
+                            onPrepared: (ByteArray) -> Unit,
+                            stillAllowed: () -> Boolean,
+                            livePaymentAt: Long?,
+                            expenseOnly: Boolean,
+                            origin: String,
+                        ) = error("unused")
+                    },
+                )
+                override val captureQueue: com.evenau25.qingjian.capture.PaymentRecognitionQueue
+                    get() = error("unused")
+                override val rootHealthWatchdog: RootHealthWatchdog
+                    get() = error("unused")
+                override val liveUpdate: com.evenau25.qingjian.capture.RecognitionLiveUpdate
+                    get() = error("unused")
+                override val alarmRescheduler = com.evenau25.qingjian.capture.AlarmRescheduleCallback {}
+                override val diagnostics = CaptureDiagnosticSink.NoOp
+                override val taskRecovery = CompletableDeferred(Unit)
+                override val isDatabaseAvailable: Boolean
+                    get() = dbReady
+                override fun settingsSnapshot(): CaptureSettingsSnapshot = CaptureSettingsSnapshot(
+                    autoBookkeepingEnabled = false,
+                    bankNotifyEnabled = true,
+                    enabledBankNotifyIds = setOf(BankNotificationApp.ABC.id),
+                    overlayEnabled = false,
+                )
+                override fun createMainActivityIntent() = error("unused")
+                override fun createEditTransactionIntent(transactionId: Long) = error("unused")
+                override fun createRootCenterIntent() = error("unused")
+            }
+
+            var dumpCalls = 0
+            val watcher = RootBankNotificationWatcher(
+                host = fakeHost,
+                scope = this,
+                shouldStayActive = { true },
+                shell = object : ShellRunner {
+                    override suspend fun run(command: String, timeoutMs: Long): RootCommandResult {
+                        dumpCalls += 1
+                        return RootCommandResult(0, dump, "")
+                    }
+                },
+                nowWallMs = { baseWallMs + currentTime },
+                debounceMs = 0L,
+            )
+
+            // Phase 1: DB is NOT ready yet -> inspection must NOT dump or mark the notification as seen!
+            watcher.inspectPackageNotifications(pkg)
+            committedAmounts.shouldBeEmpty()
+            dumpCalls shouldBe 0
+
+            // Phase 2: Even if DB flag flips before real ledger binds (DisabledCaptureLedgerPort still active),
+            // DisabledCaptureLedgerPort returns Skipped(DATABASE_UNAVAILABLE_MESSAGE) so seenKeys stays clean!
+            dbReady = true
+            watcher.inspectPackageNotifications(pkg)
+            committedAmounts.shouldBeEmpty()
+            dumpCalls shouldBe 1
+
+            // Phase 3: Real ledger binds -> the exact same notification MUST be ingested cleanly (never swallowed)!
+            ledgerBound = true
+            watcher.inspectPackageNotifications(pkg)
+            committedAmounts shouldBe listOf(2850L)
+            dumpCalls shouldBe 2
+        }
 }

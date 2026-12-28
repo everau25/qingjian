@@ -310,10 +310,10 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
     }
 
     override fun settingsSnapshot(): CaptureSettingsSnapshot =
-        if (!isDatabaseAvailable) CaptureSettingsSnapshot() else buildSettingsSnapshot()
+        if (!isDatabaseAvailable) CaptureSettingsSnapshot.DISABLED else buildSettingsSnapshot()
 
     override fun bootPreferencesSnapshot(): CaptureSettingsSnapshot =
-        if (isDatabaseStartupBlocked) CaptureSettingsSnapshot(bankNotifyEnabled = false) else buildSettingsSnapshot()
+        if (isDatabaseStartupBlocked) CaptureSettingsSnapshot.DISABLED else buildSettingsSnapshot()
 
     private fun buildSettingsSnapshot(): CaptureSettingsSnapshot {
         val prefs = preferencesRepository.current

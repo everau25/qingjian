@@ -74,6 +74,7 @@ class CaptureProcessor(
     private val onStateChanged: () -> Unit = {},
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val zoneId: () -> ZoneId = { ZoneId.systemDefault() },
+    private val isDatabaseAvailable: () -> Boolean = { true },
 ) {
     constructor(host: CaptureRuntimeHost) : this(
         ledger = host.captureLedger,
@@ -84,6 +85,7 @@ class CaptureProcessor(
         runtimeScope = host.applicationScope,
         diagnostics = host.diagnostics,
         onStateChanged = host::onCaptureStateChanged,
+        isDatabaseAvailable = { host.isDatabaseAvailable },
     )
 
     /**
@@ -95,7 +97,8 @@ class CaptureProcessor(
         parsed: ParsedBankNotification,
         allowed: () -> Boolean = { true },
     ): CaptureProcessOutcome {
-        if (!allowed()) return CaptureProcessOutcome.Skipped("通知监听已关闭")
+        if (!isDatabaseAvailable()) return CaptureProcessOutcome.Skipped(DATABASE_UNAVAILABLE_MESSAGE)
+        if (!allowed()) return CaptureProcessOutcome.Skipped(NOTIFY_DISABLED_MESSAGE)
         val now = nowMs()
         val identity = parsed.eventIdentity
         if (ledger.hasCaptureEvent(identity)) {
@@ -406,6 +409,8 @@ class CaptureProcessor(
         const val NO_BILL_MESSAGE = CaptureNoticeFormatter.NO_BILL_MESSAGE
         const val COMMIT_FAILED_MESSAGE = CaptureNoticeFormatter.COMMIT_FAILED_MESSAGE
         const val DISMISS_FAILED_MESSAGE = CaptureNoticeFormatter.DISMISS_FAILED_MESSAGE
+        const val DATABASE_UNAVAILABLE_MESSAGE = "数据库不可用"
+        const val NOTIFY_DISABLED_MESSAGE = "通知监听已关闭"
 
         fun isStaleDuplicateRecord(
             receivedAtMs: Long,

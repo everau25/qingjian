@@ -7,6 +7,7 @@
 package com.evenau25.qingjian
 
 import com.evenau25.qingjian.capture.CaptureDiagnosticSink
+import com.evenau25.qingjian.capture.CaptureProcessor
 import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.Source
@@ -307,7 +308,7 @@ internal class LiveRecognitionTaskPort(
 }
 
 internal object DisabledCaptureLedgerPort : CaptureLedgerPort {
-    override suspend fun hasCaptureEvent(eventKey: String): Boolean = true
+    override suspend fun hasCaptureEvent(eventKey: String): Boolean = false
     override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long) = Unit
     override suspend fun findSummary(transactionId: Long): CapturedTxSummary? = null
     override suspend fun prepareCandidate(
@@ -315,11 +316,11 @@ internal object DisabledCaptureLedgerPort : CaptureLedgerPort {
         bill: ParsedBill,
         eventKey: String?,
         requireReview: Boolean,
-    ): CapturePrepOutcome = CapturePrepOutcome.Ignored
+    ): CapturePrepOutcome = CapturePrepOutcome.Skipped(CaptureProcessor.DATABASE_UNAVAILABLE_MESSAGE)
     override suspend fun commitCandidate(
         candidate: PendingCaptureCandidate,
         overrides: CaptureUserOverrides?,
-    ): CaptureIngestResult = CaptureIngestResult.Skipped("数据库不可用")
+    ): CaptureIngestResult = CaptureIngestResult.Skipped(CaptureProcessor.DATABASE_UNAVAILABLE_MESSAGE)
     override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long) = Unit
     override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean = false
 }

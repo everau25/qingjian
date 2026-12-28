@@ -7,6 +7,7 @@
 package com.evenau25.qingjian.root
 
 import com.evenau25.qingjian.capture.CaptureDiagnosticSink
+import com.evenau25.qingjian.capture.CaptureProcessOutcome
 import com.evenau25.qingjian.capture.CaptureProcessor
 import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
@@ -44,19 +45,51 @@ import java.util.concurrent.ConcurrentHashMap
  *   notification arrives; marks the package dirty and runs a follow-up scan after completion.
  * - Commits `seenKeys` strictly after confirming a body is non-matching or ingestion succeeds.
  */
-internal class RootBankNotificationWatcher(
+internal class RootBankNotificationWatcher private constructor(
     private val settingsProvider: () -> CaptureSettingsSnapshot,
     private val diagnostics: CaptureDiagnosticSink,
     private val manualDebugRecorderProvider: () -> ManualDebugRecorder?,
     private val scope: CoroutineScope,
     private val shouldStayActive: () -> Boolean,
-    private val ingestNotification: suspend (ParsedBankNotification, () -> Boolean) -> Unit,
+    private val isDatabaseAvailable: () -> Boolean,
+    private val ingestNotificationWithAck: suspend (ParsedBankNotification, () -> Boolean) -> Boolean,
     private val shell: ShellRunner = SuShellRunner,
     private val nowWallMs: () -> Long = System::currentTimeMillis,
     private val debounceMs: Long = DEBOUNCE_MS,
     private val wechatDebounceMs: Long = WECHAT_DEBOUNCE_MS,
     private val wechatCooldownMs: Long = WECHAT_COOLDOWN_MS,
 ) {
+    constructor(
+        settingsProvider: () -> CaptureSettingsSnapshot,
+        diagnostics: CaptureDiagnosticSink,
+        manualDebugRecorderProvider: () -> ManualDebugRecorder?,
+        scope: CoroutineScope,
+        shouldStayActive: () -> Boolean,
+        ingestNotification: suspend (ParsedBankNotification, () -> Boolean) -> Unit,
+        shell: ShellRunner = SuShellRunner,
+        nowWallMs: () -> Long = System::currentTimeMillis,
+        debounceMs: Long = DEBOUNCE_MS,
+        wechatDebounceMs: Long = WECHAT_DEBOUNCE_MS,
+        wechatCooldownMs: Long = WECHAT_COOLDOWN_MS,
+        isDatabaseAvailable: () -> Boolean = { true },
+    ) : this(
+        settingsProvider = settingsProvider,
+        diagnostics = diagnostics,
+        manualDebugRecorderProvider = manualDebugRecorderProvider,
+        scope = scope,
+        shouldStayActive = shouldStayActive,
+        isDatabaseAvailable = isDatabaseAvailable,
+        ingestNotificationWithAck = { parsed, allowed ->
+            ingestNotification(parsed, allowed)
+            true
+        },
+        shell = shell,
+        nowWallMs = nowWallMs,
+        debounceMs = debounceMs,
+        wechatDebounceMs = wechatDebounceMs,
+        wechatCooldownMs = wechatCooldownMs,
+    )
+
     constructor(
         host: CaptureRuntimeHost,
         scope: CoroutineScope,
@@ -73,7 +106,12 @@ internal class RootBankNotificationWatcher(
         manualDebugRecorderProvider = { host.manualDebugRecorder },
         scope = scope,
         shouldStayActive = shouldStayActive,
-        ingestNotification = ingestNotification ?: defaultIngest(host),
+        isDatabaseAvailable = { host.isDatabaseAvailable },
+        ingestNotificationWithAck = if (ingestNotification != null) {
+            { parsed, allowed -> ingestNotification(parsed, allowed); true }
+        } else {
+            defaultIngestWithAck(host)
+        },
         shell = shell,
         nowWallMs = nowWallMs,
         debounceMs = debounceMs,
@@ -224,6 +262,7 @@ internal class RootBankNotificationWatcher(
     }
 
     private suspend fun inspectPackageNotificationsLocked(packageName: String) {
+        if (!isDatabaseAvailable()) return
         val isWechat = packageName == PaymentApps.WECHAT
         val isEcommerce = BankNotificationApp.byPackage(packageName)?.isEcommerceNotify == true
         val startMs = nowWallMs()
@@ -317,8 +356,7 @@ internal class RootBankNotificationWatcher(
                 )
 
                 val ingested = try {
-                    ingestNotification(parsed) { isPackageAllowed(packageName) }
-                    true
+                    ingestNotificationWithAck(parsed) { isPackageAllowed(packageName) }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (error: Exception) {
@@ -332,7 +370,7 @@ internal class RootBankNotificationWatcher(
                     )
                     false
                 }
-                if (ingested) {
+                if (ingested && isDatabaseAvailable()) {
                     markSeen(seenFingerprint, now)
                 }
             }
@@ -340,7 +378,7 @@ internal class RootBankNotificationWatcher(
     }
 
     private fun isPackageAllowed(packageName: String): Boolean =
-        shouldStayActive() && packageName in settingsProvider().enabledBankNotifyPackages()
+        isDatabaseAvailable() && shouldStayActive() && packageName in settingsProvider().enabledBankNotifyPackages()
 
     private fun computeDelayMs(packageName: String, isWechat: Boolean): Long {
         if (isWechat) {
@@ -378,12 +416,21 @@ internal class RootBankNotificationWatcher(
         private const val FRESH_NOTIFICATION_WINDOW_MS = 5 * 60_000L
         private const val MAX_SEEN_KEYS = 256
 
-        private fun defaultIngest(
+        private fun defaultIngestWithAck(
             host: CaptureRuntimeHost,
-        ): suspend (ParsedBankNotification, () -> Boolean) -> Unit {
+        ): suspend (ParsedBankNotification, () -> Boolean) -> Boolean {
             val processor = CaptureProcessor(host)
             return { parsed, allowed ->
-                processor.processBankNotification(parsed = parsed, allowed = allowed)
+                if (!host.isDatabaseAvailable) {
+                    false
+                } else {
+                    when (val outcome = processor.processBankNotification(parsed = parsed, allowed = allowed)) {
+                        is CaptureProcessOutcome.Skipped ->
+                            outcome.reason != CaptureProcessor.DATABASE_UNAVAILABLE_MESSAGE &&
+                                outcome.reason != CaptureProcessor.NOTIFY_DISABLED_MESSAGE
+                        else -> host.isDatabaseAvailable
+                    }
+                }
             }
         }
 

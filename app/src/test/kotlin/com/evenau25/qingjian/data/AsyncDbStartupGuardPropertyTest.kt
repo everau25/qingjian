@@ -457,6 +457,56 @@ class AsyncDbStartupGuardPropertyTest {
             rootCenterSrc shouldNotContain "app.syncRootService()"
         }
 
+    @Test
+    fun `P0-4 cold-start settingsSnapshot stays disabled before DB ready and DisabledCaptureLedgerPort never fakes duplicates`(): Unit =
+        runBlocking {
+            val repoRoot = locateRepoRoot()
+            val appSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/QingJianApp.kt").readText()
+            val settingsStart = appSrc.indexOf("override fun settingsSnapshot()")
+            val settingsEnd = appSrc.indexOf("override fun bootPreferencesSnapshot()", startIndex = settingsStart)
+            val settingsBody = appSrc.substring(settingsStart, settingsEnd)
+            // Must NOT fall back to bare CaptureSettingsSnapshot() whose bankNotifyEnabled defaults to true!
+            settingsBody shouldNotContain "CaptureSettingsSnapshot()"
+            settingsBody shouldContain "CaptureSettingsSnapshot.DISABLED"
+
+            // CaptureSettingsSnapshot.DISABLED keeps every capture trigger off and sends RootCaptureService into WAIT_FOR_PREFS.
+            com.evenau25.qingjian.capture.CaptureSettingsSnapshot.DISABLED.anyCaptureEnabled.shouldBeFalse()
+            com.evenau25.qingjian.capture.CaptureSettingsSnapshot.DISABLED.enabledBankNotifyPackages().shouldBeEmpty()
+            val guard = com.evenau25.qingjian.root.RootCaptureServiceLifecycleGuard()
+            guard.markReady().shouldBeTrue()
+            val decision = guard.evaluateStartCommand(
+                action = "sync",
+                stopAction = "stop",
+                wakeAction = "wake",
+                hasHost = true,
+                preferencesLoaded = false,
+                shouldStayActive = com.evenau25.qingjian.capture.CaptureSettingsSnapshot.DISABLED.anyCaptureEnabled,
+                startForeground = { true },
+                onDeactivateAndStop = { error("must not stop while waiting for prefs") },
+            )
+            decision shouldBe com.evenau25.qingjian.root.StartCommandDecision.WAIT_FOR_PREFS
+
+            // Placeholder port before DB opens must NEVER return true from hasCaptureEvent() (which tricks
+            // CaptureProcessor into DuplicateBeforeModel and permanently marks notifications seen).
+            DisabledCaptureLedgerPort.hasCaptureEvent("bank:cmb:cold-start-1").shouldBeFalse()
+            val prep = DisabledCaptureLedgerPort.prepareCandidate(
+                capture = Capture(com.evenau25.qingjian.core.Source.NOTIFICATION, "bank_notify:cmb.pb", "支出28.50元", 1_760_000_000_000L),
+                bill = ParsedBill(
+                    amountCents = 2850L,
+                    direction = com.evenau25.qingjian.core.Direction.EXPENSE,
+                    merchant = "招商银行",
+                    category = "其他",
+                    occurredAt = 1_760_000_000_000L,
+                    transactionId = null,
+                    reliable = true,
+                    reason = "ok",
+                ),
+                eventKey = "bank:cmb:cold-start-1",
+                requireReview = false,
+            )
+            prep.shouldBeInstanceOf<CapturePrepOutcome.Skipped>()
+        }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {
