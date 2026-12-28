@@ -416,7 +416,7 @@ fun SecurityPrefsScreen(
                     scope.launch {
                         val err = withContext(Dispatchers.IO) {
                             if (prefs.biometricLockEnabled && lockUseCase != null) {
-                                when (val res = lockUseCase.verifyPin(entered)) {
+                                when (val res = lockUseCase.verifyPin(entered, relockOnFailure = false)) {
                                     is PinVerifyResult.Unlocked -> null
                                     is PinVerifyResult.WrongPin -> "PIN 码错误，还可重试 ${res.remainingAttempts} 次"
                                     is PinVerifyResult.LockedOut -> {

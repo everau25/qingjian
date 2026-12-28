@@ -195,7 +195,10 @@ class AppLockUseCase(
         )
     }
 
-    suspend fun verifyPin(pin: String): PinVerifyResult = verifyMutex.withLock {
+    suspend fun verifyPin(
+        pin: String,
+        relockOnFailure: Boolean = true,
+    ): PinVerifyResult = verifyMutex.withLock {
         val enabled = repo.isLockEnabled()
         if (!enabled) {
             monotonicLockoutUntilMs = 0L
@@ -266,11 +269,13 @@ class AppLockUseCase(
             else -> {
                 monotonicLockoutUntilMs = 0L
                 repo.saveFailureState(transition.nextFailedAttempts, 0L, 0L)
-                sessionUnlocked = false
+                if (relockOnFailure) {
+                    sessionUnlocked = false
+                }
                 PinVerifyResult.WrongPin(
                     state = AppLockState(
                         isEnabled = true,
-                        isLocked = true,
+                        isLocked = !sessionUnlocked,
                         failedAttempts = transition.nextFailedAttempts,
                         lockoutUntilMs = 0L,
                         remainingLockoutMs = 0L,

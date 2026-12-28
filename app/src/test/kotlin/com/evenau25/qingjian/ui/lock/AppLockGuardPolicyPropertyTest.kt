@@ -1119,6 +1119,68 @@ class AppLockGuardPolicyPropertyTest {
         error("Unable to locate repository root")
     }
 
+    @Test
+    fun `P1-15 SecurityPrefsScreen secondary PIN verification passes relockOnFailure false while AppRoot keeps default relock`() =
+        runBugProperty(
+            bugId = "P1-15",
+            testName = "security_prefs_reauth_wrong_pin_survives_theme_or_rotation_recreation",
+            iterations = 1,
+        ) { _ ->
+            val repoRoot = locateRepoRoot()
+            val securityPrefs = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/mine/SecurityPrefsScreen.kt",
+            ).readText(Charsets.UTF_8)
+            val appRoot = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/nav/AppRoot.kt",
+            ).readText(Charsets.UTF_8)
+
+            securityPrefs shouldContain "lockUseCase.verifyPin(entered, relockOnFailure = false)"
+            appRoot shouldContain "uc.verifyPin(entered)"
+
+            // Simulate unlocked user mistyping PIN once in settings, cancelling, then toggling theme / rotating screen.
+            val clock = MutableRelockClock(initialElapsedMs = 50_000L)
+            val useCase = createUnlockedAppLockUseCase(clock)
+            val tracker = BackgroundRelockTracker()
+
+            val wrong = useCase.verifyPin("9999", relockOnFailure = false)
+            (wrong is PinVerifyResult.WrongPin).shouldBeTrue()
+            useCase.currentState().isLocked.shouldBeFalse()
+
+            // Activity recreates due to theme switch / rotation (isChangingConfigurations = true).
+            tracker.onActivityStop(
+                elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                isChangingConfigurations = true,
+                isBiometricPromptActive = false,
+                isScreenInteractive = true,
+                isFinishing = false,
+                lockUseCase = useCase,
+                instanceId = 1L,
+            ).shouldBeFalse()
+            tracker.onActivityDestroy(
+                isFinishing = false,
+                isChangingConfigurations = true,
+                lockUseCase = useCase,
+                instanceId = 1L,
+            ).shouldBeFalse()
+            tracker.onActivityStart(
+                elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                lockUseCase = useCase,
+                instanceId = 2L,
+            ).shouldBeFalse()
+
+            // Recreated AppRoot queries lockUseCase.currentState() -> stays UNLOCKED instead of flashing lock screen.
+            val stateAfterRecreate = useCase.currentState()
+            stateAfterRecreate.isLocked.shouldBeFalse()
+            resolveAppLockUiGate(
+                lockState = stateAfterRecreate,
+                hasLockUseCase = true,
+                relockPending = false,
+                lockSettingEnabled = true,
+            ) shouldBe AppLockUiGate.UNLOCKED
+        }
+
     private suspend fun createUnlockedAppLockUseCase(clock: ClockPort): AppLockUseCase {
         val useCase = AppLockUseCase(repo = InMemoryAppLockRepo(correctPin = "1234"), clock = clock)
         (useCase.verifyPin("1234") is PinVerifyResult.Unlocked).shouldBeTrue()

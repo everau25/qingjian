@@ -410,6 +410,60 @@ class AppLockAndRootHealthPropertyTest {
             }
         }
 
+    @Test
+    fun `P1-15 verifyPin with relockOnFailure false preserves unlocked session on 1 to 4 failures, locks on 5th, and never unlocks locked session`() =
+        runBugProperty(
+            bugId = "P1-15",
+            testName = "settings_reauth_wrong_pin_preserves_unlocked_session_until_lockout",
+        ) { config ->
+            checkAll(config, Arb.long(1_000_000L..1_000_000_000L), Arb.int(1..4)) { t0, wrongCount ->
+                val clock = TestClockPort(initialEpochMs = t0, initialElapsedMs = 50_000L)
+                val repo = FakeAppLockRepository(enabled = true, correctPin = "2468", pinPresent = true)
+                val useCase = AppLockUseCase(repo = repo, clock = clock)
+
+                // Unlock foreground session normally first.
+                useCase.verifyPin("2468").shouldBeInstanceOf<PinVerifyResult.Unlocked>()
+                useCase.currentState().isLocked.shouldBeFalse()
+
+                // 1..4 wrong attempts during settings secondary verification must NOT relock the foreground session.
+                for (attempt in 1..wrongCount) {
+                    val wrong = useCase.verifyPin("0000", relockOnFailure = false)
+                        .shouldBeInstanceOf<PinVerifyResult.WrongPin>()
+                    wrong.remainingAttempts shouldBe (AppLockPolicy.MAX_FAILED_ATTEMPTS - attempt)
+                    wrong.state.failedAttempts shouldBe attempt
+                    wrong.state.isLocked.shouldBeFalse()
+                    useCase.currentState().isLocked.shouldBeFalse()
+                    useCase.currentState().failedAttempts shouldBe attempt
+                }
+
+                // Remaining wrong attempts up to the 5th MUST still trigger 30s lockout and force lock.
+                for (attempt in (wrongCount + 1) until AppLockPolicy.MAX_FAILED_ATTEMPTS) {
+                    val wrong = useCase.verifyPin("0000", relockOnFailure = false)
+                        .shouldBeInstanceOf<PinVerifyResult.WrongPin>()
+                    wrong.remainingAttempts shouldBe (AppLockPolicy.MAX_FAILED_ATTEMPTS - attempt)
+                    useCase.currentState().isLocked.shouldBeFalse()
+                }
+                val lockedOut = useCase.verifyPin("0000", relockOnFailure = false)
+                    .shouldBeInstanceOf<PinVerifyResult.LockedOut>()
+                lockedOut.state.isLocked.shouldBeTrue()
+                lockedOut.state.remainingLockoutMs shouldBe AppLockPolicy.LOCKOUT_DURATION_MS
+                useCase.currentState().isLocked.shouldBeTrue()
+
+                // After lockout expires, session is still locked; wrong attempt with relockOnFailure=false stays locked.
+                clock.advanceMillis(AppLockPolicy.LOCKOUT_DURATION_MS)
+                val stillLockedWrong = useCase.verifyPin("0000", relockOnFailure = false)
+                    .shouldBeInstanceOf<PinVerifyResult.WrongPin>()
+                stillLockedWrong.state.isLocked.shouldBeTrue()
+                useCase.currentState().isLocked.shouldBeTrue()
+
+                // Valid PIN unlocks and resets failure counter cleanly.
+                val ok = useCase.verifyPin("2468", relockOnFailure = false)
+                    .shouldBeInstanceOf<PinVerifyResult.Unlocked>()
+                ok.state.isLocked.shouldBeFalse()
+                ok.state.failedAttempts shouldBe 0
+            }
+        }
+
     private sealed class HealthStep {
         data class Fail(val kind: Int, val dtMs: Long) : HealthStep()
         data class Heartbeat(val dtMs: Long) : HealthStep()
