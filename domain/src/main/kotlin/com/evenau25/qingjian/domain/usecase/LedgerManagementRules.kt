@@ -11,6 +11,7 @@ import com.evenau25.qingjian.core.MerchantMatchMode
 import com.evenau25.qingjian.core.MerchantRuleMatcher
 import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
+import com.evenau25.qingjian.core.bookkeeping.RecurringSchedule
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
@@ -20,9 +21,12 @@ import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.normalizeAccountName
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
+import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
+import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
+import java.time.LocalDate
 import java.util.UUID
 
 /**
@@ -238,4 +242,37 @@ suspend fun saveMerchantRuleValidated(
             ),
         )
     }
+}
+
+/**
+ * Atomically toggles a recurring rule. When re-enabling a previously disabled rule whose
+ * `nextDueEpochDay` fell behind `today`, advances `nextDueEpochDay` along its original anchor
+ * schedule to the earliest due date `>= today` so paused periods are never backfilled in bulk.
+ */
+suspend fun toggleRecurringRuleValidated(
+    ruleId: Long,
+    enabled: Boolean,
+    txRunner: TransactionRunner,
+    recurringRepository: RecurringRepositoryPort,
+    clock: ClockPort,
+) = txRunner.inTransaction {
+    val existing = recurringRepository.getById(ruleId)
+        ?: throw DomainValidationException("周期规则不存在")
+    val today = clock.today(clock.zoneId())
+    val todayEpochDay = today.toEpochDay()
+    val resolvedNextDue = if (!existing.isEnabled && enabled && existing.nextDueEpochDay < todayEpochDay) {
+        val anchorDay = (existing.dayOfMonth ?: LocalDate.ofEpochDay(existing.startEpochDay).dayOfMonth)
+            .coerceIn(1, 31)
+        RecurringSchedule.nextDueOnOrAfter(
+            anchorDay = anchorDay,
+            currentDue = LocalDate.ofEpochDay(existing.nextDueEpochDay),
+            freq = existing.frequency,
+            interval = existing.intervalCount.coerceAtLeast(1),
+            minDate = today,
+        ).toEpochDay()
+    } else {
+        existing.nextDueEpochDay
+    }
+    recurringRepository.upsert(existing.copy(isEnabled = enabled, nextDueEpochDay = resolvedNextDue))
+    Unit
 }

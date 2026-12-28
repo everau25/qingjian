@@ -437,9 +437,13 @@ class LedgerManagementUseCase(
     }
 
     suspend fun toggleRecurringRule(ruleId: Long, enabled: Boolean) {
-        val existing = recurringRepo.getById(ruleId)
-            ?: throw DomainValidationException("周期规则不存在")
-        recurringRepo.upsert(existing.copy(isEnabled = enabled))
+        toggleRecurringRuleValidated(
+            ruleId = ruleId,
+            enabled = enabled,
+            txRunner = txRunner,
+            recurringRepository = recurringRepo,
+            clock = clock,
+        )
     }
 
     suspend fun saveMerchantRule(

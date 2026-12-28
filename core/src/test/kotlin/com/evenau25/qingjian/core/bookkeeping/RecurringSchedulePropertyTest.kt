@@ -143,4 +143,52 @@ class RecurringSchedulePropertyTest {
         dstTrigger shouldBeGreaterThan dstFallBack.toInstant().toEpochMilli()
         dstTrigger shouldBeLessThanOrEqual (dstFallBack.toInstant().toEpochMilli() + RecurringSchedule.ONE_DAY_MS)
     }
+
+    @Test
+    fun `P0-2 nextDueOnOrAfter matches iterative advanceDueDate across all frequencies, anchors, leap years, and multi-decade spans`() =
+        runBugProperty(
+            bugId = "P0-2",
+            testName = "next_due_on_or_after_matches_iterative_schedule",
+        ) { config ->
+            val anchorArb = Arb.int(1..31).withEdgecases(1, 28, 29, 30, 31)
+            val intervalArb = Arb.int(1..6).withEdgecases(1, 2, 3)
+            val offsetDaysArb = Arb.int(-10..1_500).withEdgecases(-5, 0, 1, 28, 29, 31, 60, 365, 366, 1_461)
+
+            checkAll(
+                config,
+                SyntheticArbs.localDate(2000, 2060),
+                Arb.enum<RecurrenceFrequency>(),
+                anchorArb,
+                intervalArb,
+                offsetDaysArb,
+            ) { currentDue, freq, anchor, interval, offsetDays ->
+                val minDate = currentDue.plusDays(offsetDays.toLong())
+                val fast = RecurringSchedule.nextDueOnOrAfter(anchor, currentDue, freq, interval, minDate)
+
+                var expected = currentDue
+                while (expected.isBefore(minDate)) {
+                    expected = RecurringSchedule.advanceDueDate(anchor, expected, freq, interval)
+                }
+                fast shouldBe expected
+                (!fast.isBefore(minDate)).shouldBeTrue()
+            }
+
+            // Multi-decade O(1) leap check (56 years daily -> instant).
+            RecurringSchedule.nextDueOnOrAfter(
+                anchorDay = 1,
+                currentDue = LocalDate.of(1970, 1, 1),
+                freq = RecurrenceFrequency.DAILY,
+                interval = 1,
+                minDate = LocalDate.of(2026, 12, 28),
+            ) shouldBe LocalDate.of(2026, 12, 28)
+
+            // Monthly anchorDay=31 preserved across Feb 28/29.
+            RecurringSchedule.nextDueOnOrAfter(
+                anchorDay = 31,
+                currentDue = LocalDate.of(2024, 1, 31),
+                freq = RecurrenceFrequency.MONTHLY,
+                interval = 1,
+                minDate = LocalDate.of(2024, 3, 15),
+            ) shouldBe LocalDate.of(2024, 3, 31)
+        }
 }

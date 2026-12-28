@@ -10,6 +10,7 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
 import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
 
 enum class RecurrenceFrequency { DAILY, WEEKLY, MONTHLY, YEARLY }
 
@@ -63,6 +64,66 @@ object RecurringSchedule {
             cursor = advanceDueDate(anchorDay, cursor, freq, interval)
         }
         return result
+    }
+
+    /**
+     * Advances [currentDue] along the exact [advanceDueDate] schedule in O(1) time to the earliest
+     * occurrence on or after [minDate], preserving [anchorDay] and [interval] phase without drift.
+     */
+    fun nextDueOnOrAfter(
+        anchorDay: Int,
+        currentDue: LocalDate,
+        freq: RecurrenceFrequency,
+        interval: Int = 1,
+        minDate: LocalDate,
+    ): LocalDate {
+        require(anchorDay in 1..31) { "锚定日期必须在 1..31 之间：$anchorDay" }
+        require(interval >= 1) { "重复间隔必须大于等于 1：$interval" }
+        if (!currentDue.isBefore(minDate)) return currentDue
+        val intervalLong = interval.toLong()
+        return when (freq) {
+            RecurrenceFrequency.DAILY -> {
+                val days = ChronoUnit.DAYS.between(currentDue, minDate)
+                val steps = (days + intervalLong - 1L) / intervalLong
+                currentDue.plusDays(steps * intervalLong)
+            }
+            RecurrenceFrequency.WEEKLY -> {
+                val stepDays = 7L * intervalLong
+                val days = ChronoUnit.DAYS.between(currentDue, minDate)
+                val steps = (days + stepDays - 1L) / stepDays
+                currentDue.plusDays(steps * stepDays)
+            }
+            RecurrenceFrequency.MONTHLY -> {
+                val startYm = YearMonth.from(currentDue)
+                val monthsDiff = ChronoUnit.MONTHS.between(startYm, YearMonth.from(minDate)).coerceAtLeast(0L)
+                val steps = monthsDiff / intervalLong
+                var cursor = if (steps > 0L) {
+                    val ym = startYm.plusMonths(steps * intervalLong)
+                    ym.atDay(anchorDay.coerceAtMost(ym.lengthOfMonth()))
+                } else {
+                    currentDue
+                }
+                while (cursor.isBefore(minDate)) {
+                    cursor = advanceDueDate(anchorDay, cursor, freq, interval)
+                }
+                cursor
+            }
+            RecurrenceFrequency.YEARLY -> {
+                val startYm = YearMonth.from(currentDue)
+                val yearsDiff = (minDate.year - currentDue.year).toLong().coerceAtLeast(0L)
+                val steps = yearsDiff / intervalLong
+                var cursor = if (steps > 0L) {
+                    val ym = startYm.plusYears(steps * intervalLong)
+                    ym.atDay(anchorDay.coerceAtMost(ym.lengthOfMonth()))
+                } else {
+                    currentDue
+                }
+                while (cursor.isBefore(minDate)) {
+                    cursor = advanceDueDate(anchorDay, cursor, freq, interval)
+                }
+                cursor
+            }
+        }
     }
 
     /**

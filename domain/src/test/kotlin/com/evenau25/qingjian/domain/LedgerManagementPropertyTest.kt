@@ -37,12 +37,15 @@ import io.kotest.property.Arb
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.element
 import io.kotest.property.arbitrary.enum
+import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.long
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -979,6 +982,137 @@ class LedgerManagementPropertyTest {
                 shouldThrow<DomainValidationException> {
                     fixture.manage.updateTransactionReviewState(reviewExpense.id, TransactionReviewState.REVIEW)
                 }.message.shouldNotBeNull().shouldContain("关联退款")
+            }
+        }
+
+    @Test
+    fun `P0-2 re-enabling a paused recurring rule advances stale nextDueEpochDay to today or next phase and never backfills paused periods`() =
+        runBugProperty(
+            bugId = "P0-2",
+            testName = "toggle_recurring_rule_reenable_advances_stale_due_without_backfill",
+            iterations = 80,
+        ) { config ->
+            val shanghai = ZoneId.of("Asia/Shanghai")
+            val startDates = listOf(
+                LocalDate.of(2026, 1, 10),
+                LocalDate.of(2024, 1, 31),
+                LocalDate.of(2024, 2, 29),
+                LocalDate.of(2026, 3, 1),
+            )
+            checkAll(
+                config,
+                Arb.element(startDates),
+                Arb.enum<RecurrenceFrequency>(),
+                Arb.int(1..3).withEdgecases(1, 2),
+                Arb.int(1..400).withEdgecases(1, 7, 30, 60, 120, 366),
+            ) { startDate, freq, interval, pauseDays ->
+                val resumeDate = startDate.plusDays(pauseDays.toLong())
+                val resumeMs = resumeDate.atTime(23, 0).atZone(shanghai).toInstant().toEpochMilli()
+                val clock = TestClockPort(resumeMs, shanghai)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val initialBalance = 1_000_000L
+                val amountCents = 1_500L
+                val acc = db.seedAccount("acc_rec", "日常卡", AccountType.ASSET, initialBalance)
+
+                val ruleId = fixture.manage.saveRecurringRule(
+                    RecurringRule(
+                        uid = "",
+                        name = "定时支出",
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = amountCents,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc.id,
+                        frequency = freq,
+                        intervalCount = interval,
+                        dayOfMonth = startDate.dayOfMonth,
+                        timeOfDayMinutes = 9 * 60,
+                        startEpochDay = startDate.toEpochDay(),
+                        nextDueEpochDay = startDate.toEpochDay(),
+                        isEnabled = false,
+                    ),
+                )
+
+                // Re-enable rule after being disabled for pauseDays.
+                fixture.manage.toggleRecurringRule(ruleId, true)
+                val updated = db.recurringRepo.getById(ruleId).shouldNotBeNull()
+                updated.isEnabled.shouldBeTrue()
+
+                // Compute exact expected next due date by iterative RecurringSchedule.advanceDueDate.
+                var expectedNext = startDate
+                while (expectedNext.isBefore(resumeDate)) {
+                    expectedNext = com.evenau25.qingjian.core.bookkeeping.RecurringSchedule.advanceDueDate(
+                        anchorDay = startDate.dayOfMonth,
+                        currentDue = expectedNext,
+                        freq = freq,
+                        interval = interval,
+                    )
+                }
+                updated.nextDueEpochDay shouldBe expectedNext.toEpochDay()
+
+                // Triggering runDue() MUST NEVER backfill any paused date before resumeDate!
+                val summary = fixture.recurring.runDue()
+                val expectedCreated = if (expectedNext == resumeDate) 1 else 0
+                summary.createdCount shouldBe expectedCreated
+                val createdTxs = db.txRepo.getAll()
+                createdTxs.size shouldBe expectedCreated
+                createdTxs.forEach { tx ->
+                    (tx.recurringDueDay!! >= resumeDate.toEpochDay()).shouldBeTrue()
+                }
+                db.accountRepo.getById(acc.id)!!.balanceCents shouldBe (initialBalance - expectedCreated * amountCents)
+            }
+
+            // Edge invariants: already-enabled idempotent toggle, future nextDue preserved, and expired endEpochDay creates 0.
+            run {
+                val today = LocalDate.of(2026, 3, 11)
+                val todayMs = today.atTime(23, 0).atZone(shanghai).toInstant().toEpochMilli()
+                val clock = TestClockPort(todayMs, shanghai)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val acc = db.seedAccount("acc_edge", "招行卡", AccountType.ASSET, 500_000L)
+
+                // 1. Already-enabled rule with overdue nextDue MUST NOT be skipped by idempotent toggle(true).
+                val activeOverdueId = fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, acc.id, basics.foodCategoryId).copy(
+                        frequency = RecurrenceFrequency.DAILY,
+                        startEpochDay = today.minusDays(2).toEpochDay(),
+                        nextDueEpochDay = today.minusDays(2).toEpochDay(),
+                        isEnabled = true,
+                    ),
+                )
+                fixture.manage.toggleRecurringRule(activeOverdueId, true)
+                db.recurringRepo.getById(activeOverdueId)!!.nextDueEpochDay shouldBe today.minusDays(2).toEpochDay()
+
+                // 2. Disabled rule with future nextDue keeps its exact future date on re-enable.
+                val futureId = fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, acc.id, basics.foodCategoryId).copy(
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        startEpochDay = today.plusDays(10).toEpochDay(),
+                        nextDueEpochDay = today.plusDays(10).toEpochDay(),
+                        isEnabled = false,
+                    ),
+                )
+                fixture.manage.toggleRecurringRule(futureId, true)
+                db.recurringRepo.getById(futureId)!!.nextDueEpochDay shouldBe today.plusDays(10).toEpochDay()
+
+                // 3. Disabled rule whose endEpochDay already passed advances past endEpochDay and creates 0 bills.
+                val endedId = fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, acc.id, basics.foodCategoryId).copy(
+                        frequency = RecurrenceFrequency.DAILY,
+                        startEpochDay = today.minusDays(30).toEpochDay(),
+                        endEpochDay = today.minusDays(5).toEpochDay(),
+                        nextDueEpochDay = today.minusDays(30).toEpochDay(),
+                        isEnabled = false,
+                    ),
+                )
+                fixture.manage.toggleRecurringRule(endedId, true)
+                (db.recurringRepo.getById(endedId)!!.nextDueEpochDay > today.minusDays(5).toEpochDay()).shouldBeTrue()
+                // Disable activeOverdueId so runDue only inspects futureId & endedId.
+                fixture.manage.toggleRecurringRule(activeOverdueId, false)
+                fixture.recurring.runDue().createdCount shouldBe 0
             }
         }
 }
