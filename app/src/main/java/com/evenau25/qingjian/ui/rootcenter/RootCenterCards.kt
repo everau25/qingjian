@@ -121,7 +121,7 @@ internal fun TelemetryStatusCard(
             healthy = streamOk,
             warn = snapshot?.rootServiceRunning == true && !streamOk,
         )
-        TelemetryRow("ColorOS 16 保活与 Doze 白名单", if (dozeOk) "白名单就绪" else "待配置", dozeOk, warn = !dozeOk)
+        TelemetryRow("后台保活与 Doze 白名单", if (dozeOk) "白名单就绪" else "待配置", dozeOk, warn = !dozeOk)
         TelemetryRow(
             label = "悬浮确认窗 (SYSTEM_ALERT_WINDOW)",
             pill = if (overlayOk) "已授权" else "去授权",
@@ -332,8 +332,7 @@ internal fun DiagnosticsAndBlackboxCard(
             Spacer(Modifier.height(4.dp))
             recentTasks.forEachIndexed { idx, task ->
                 if (idx > 0) PaperHairlineDivider()
-                val pkg = task.origin.substringAfter(':', task.origin)
-                val appLabel = PaymentApps.byPackage(pkg)?.label ?: "手动"
+                val appLabel = resolveRecognitionTaskOriginLabel(task)
                 val ts = LocalDateTime.ofInstant(Instant.ofEpochMilli(task.updatedAtMs), zoneId).format(TIME_FMT)
                 val (statusLabel, statusTint) = taskStatusBadge(task.status, jade.statusHealthy, jade.statusWarn, jade.statusError)
                 Row(

@@ -163,9 +163,29 @@ class CaptureProcessorOverlayModePropertyTest {
         override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean = true
     }
 
-    private class RecordingTaskPort : RecognitionTaskPort {
+    private class RecordingTaskPort(
+        private val throwOnCreate: Boolean = false,
+    ) : RecognitionTaskPort {
+        data class CreatedRecord(
+            val taskId: Long,
+            val source: Source,
+            val origin: String,
+            val allowIncome: Boolean,
+            val paymentIdentity: String?,
+        )
+
+        data class TerminalRecord(
+            val taskId: Long,
+            val status: RecognitionTaskStatus,
+            val message: String,
+            val transactionId: Long?,
+        )
+
+        private val nextTaskId = AtomicInteger(100)
+        val createdRecords = CopyOnWriteArrayList<CreatedRecord>()
         val pendingOverlayTaskIds = CopyOnWriteArrayList<Long>()
         val terminalStatuses = CopyOnWriteArrayList<Pair<Long, RecognitionTaskStatus>>()
+        val terminalRecords = CopyOnWriteArrayList<TerminalRecord>()
         val terminalSignal = CompletableDeferred<Pair<Long, RecognitionTaskStatus>>()
 
         override suspend fun create(
@@ -174,7 +194,12 @@ class CaptureProcessorOverlayModePropertyTest {
             allowIncome: Boolean,
             paymentIdentity: String?,
             livePaymentAtMs: Long?,
-        ): Long = 100L
+        ): Long {
+            if (throwOnCreate) error("simulated task log write failure")
+            val id = nextTaskId.getAndIncrement().toLong()
+            createdRecords += CreatedRecord(id, source, origin, allowIncome, paymentIdentity)
+            return id
+        }
 
         override suspend fun markQueued(taskId: Long, jpegBytes: ByteArray): Boolean = true
         override suspend fun markRecognizing(taskId: Long) = Unit
@@ -191,6 +216,7 @@ class CaptureProcessorOverlayModePropertyTest {
         ) {
             val entry = taskId to status
             terminalStatuses += entry
+            terminalRecords += TerminalRecord(taskId, status, message, transactionId)
             terminalSignal.complete(entry)
         }
 
@@ -546,6 +572,172 @@ class CaptureProcessorOverlayModePropertyTest {
             dupResult.silentMerge.shouldBeTrue()
             feedback.overlayCalls.size shouldBe 1
             feedback.terminalNotices.isEmpty().shouldBeTrue()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `P2-7 processBankNotification records terminal Source NOTIFICATION tasks on save and merge without breaking on dismiss or log error`() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            // 1. Direct commit (overlay disabled) -> records Source.NOTIFICATION SUCCEEDED task.
+            val directTasks = RecordingTaskPort()
+            val directProcessor = CaptureProcessor(
+                ledger = RecordingLedgerPort(),
+                tasks = directTasks,
+                feedback = RecordingOverlayFeedback(),
+                client = stubOcrClient(),
+                settingsProvider = { CaptureSettingsSnapshot(autoBookkeepingEnabled = false, bankNotifyEnabled = true, overlayEnabled = false) },
+                runtimeScope = scope,
+                nowMs = { 1_760_000_000_000L },
+            )
+            kotlinx.coroutines.runBlocking { directProcessor.processBankNotification(sampleBankNotification(1)) }
+                .shouldBeInstanceOf<CaptureProcessOutcome.Finalized>()
+            directTasks.createdRecords.size shouldBe 1
+            directTasks.createdRecords.single().source shouldBe Source.NOTIFICATION
+            directTasks.createdRecords.single().origin shouldBe "bank_notify:cmb.pb"
+            directTasks.terminalRecords.size shouldBe 1
+            directTasks.terminalRecords.single().status shouldBe RecognitionTaskStatus.SUCCEEDED
+            directTasks.terminalRecords.single().transactionId shouldBe 42L
+
+            // 2. Overlay enabled: confirm records terminal task; dismiss does NOT create a task row.
+            val overlayFeedback = RecordingOverlayFeedback()
+            val overlayTasks = RecordingTaskPort()
+            val stateDone = AtomicReference<CompletableDeferred<Unit>?>(null)
+            val overlayProcessor = CaptureProcessor(
+                ledger = RecordingLedgerPort(),
+                tasks = overlayTasks,
+                feedback = overlayFeedback,
+                client = stubOcrClient(),
+                settingsProvider = { CaptureSettingsSnapshot(autoBookkeepingEnabled = false, bankNotifyEnabled = true, overlayEnabled = true, overlayCountdownSec = 0) },
+                runtimeScope = scope,
+                onStateChanged = { stateDone.get()?.complete(Unit) },
+                nowMs = { 1_760_000_000_000L },
+            )
+            kotlinx.coroutines.runBlocking {
+                overlayProcessor.processBankNotification(sampleBankNotification(2))
+                    .shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                overlayTasks.createdRecords.isEmpty().shouldBeTrue()
+                val dismissWait = CompletableDeferred<Unit>()
+                stateDone.set(dismissWait)
+                overlayFeedback.overlayCalls.last().onDismiss()
+                withTimeout(3_000L) { dismissWait.await() }
+                overlayTasks.createdRecords.isEmpty().shouldBeTrue()
+
+                overlayProcessor.processBankNotification(sampleBankNotification(3).copy(amountCents = 5100L))
+                    .shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                val commitWait = CompletableDeferred<Unit>()
+                stateDone.set(commitWait)
+                overlayFeedback.overlayCalls.last().onCommit(null)
+                withTimeout(3_000L) { commitWait.await() }
+            }
+            overlayTasks.createdRecords.size shouldBe 1
+            overlayTasks.createdRecords.single().source shouldBe Source.NOTIFICATION
+            overlayTasks.terminalRecords.size shouldBe 1
+            overlayTasks.terminalRecords.single().status shouldBe RecognitionTaskStatus.SUCCEEDED
+
+            // 3. Immediate cross-source DuplicateSkipped merge records DUPLICATE Source.NOTIFICATION task.
+            val mergeTasks = RecordingTaskPort()
+            val mergeLedger = object : CaptureLedgerPort {
+                override suspend fun hasCaptureEvent(eventKey: String): Boolean = false
+                override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long) = Unit
+                override suspend fun findSummary(transactionId: Long): CapturedTxSummary? = null
+                override suspend fun prepareCandidate(
+                    capture: Capture,
+                    bill: ParsedBill,
+                    eventKey: String?,
+                    requireReview: Boolean,
+                ): CapturePrepOutcome = CapturePrepOutcome.DuplicateSkipped(
+                    existing = CapturedTxSummary(
+                        transactionId = 77L,
+                        uid = "tx-77",
+                        type = TransactionKind.EXPENSE,
+                        amountCents = bill.amountCents ?: 2850L,
+                        merchant = "瑞幸咖啡",
+                        categoryName = "餐饮美食",
+                        accountName = "招商银行 1234",
+                        occurredAtMs = bill.occurredAt,
+                        reviewState = TransactionReviewState.POSTED,
+                        createdAtMs = bill.occurredAt,
+                        origin = "payment_auto:${PaymentApps.WECHAT}",
+                    ),
+                    silentMerge = true,
+                    upgradedAccountName = "招商银行 1234",
+                )
+                override suspend fun commitCandidate(candidate: PendingCaptureCandidate, overrides: CaptureUserOverrides?) =
+                    CaptureIngestResult.Skipped("unused")
+                override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long) = Unit
+                override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean = false
+            }
+            val mergeProcessor = CaptureProcessor(
+                ledger = mergeLedger,
+                tasks = mergeTasks,
+                feedback = RecordingOverlayFeedback(),
+                client = stubOcrClient(),
+                settingsProvider = { CaptureSettingsSnapshot(autoBookkeepingEnabled = true, bankNotifyEnabled = true, overlayEnabled = true) },
+                runtimeScope = scope,
+                nowMs = { 1_760_000_000_000L },
+            )
+            kotlinx.coroutines.runBlocking { mergeProcessor.processBankNotification(sampleBankNotification(4)) }
+                .shouldBeInstanceOf<CaptureProcessOutcome.Finalized>()
+            mergeTasks.createdRecords.size shouldBe 1
+            mergeTasks.createdRecords.single().source shouldBe Source.NOTIFICATION
+            mergeTasks.createdRecords.single().origin shouldBe "bank_notify:cmb.pb"
+            mergeTasks.terminalRecords.size shouldBe 1
+            mergeTasks.terminalRecords.single().status shouldBe RecognitionTaskStatus.DUPLICATE
+            mergeTasks.terminalRecords.single().transactionId shouldBe 77L
+
+            // 3b. Deferred follow-up notification replay merging into a committed bill also records DUPLICATE task.
+            val deferredTasks = RecordingTaskPort()
+            val coordinator = PendingOverlayDedupCoordinator()
+            val deferredNotif = sampleBankNotification(6)
+            val deferredCapture = deferredNotif.toCapture(1_760_000_001_000L)
+            val deferredBill = deferredNotif.toParsedBill()
+            kotlinx.coroutines.runBlocking {
+                coordinator.replayFollowUp(
+                    fu = DeferredOverlayFollowUp(
+                        taskId = null,
+                        capture = deferredCapture,
+                        bill = deferredBill,
+                        eventKey = deferredNotif.eventIdentity,
+                        requireReview = false,
+                        decisionMeta = "{}",
+                    ),
+                    ledger = mergeLedger,
+                    tasks = deferredTasks,
+                    feedback = RecordingOverlayFeedback(),
+                    nowMs = 1_760_000_002_000L,
+                    zone = java.time.ZoneId.of("Asia/Shanghai"),
+                    parentSaved = true,
+                    onReadyFallback = { CaptureProcessOutcome.Ignored },
+                )
+            }.shouldBeInstanceOf<CaptureProcessOutcome.Finalized>()
+            deferredTasks.createdRecords.size shouldBe 1
+            deferredTasks.createdRecords.single().source shouldBe Source.NOTIFICATION
+            deferredTasks.createdRecords.single().origin shouldBe "bank_notify:cmb.pb"
+            deferredTasks.terminalRecords.size shouldBe 1
+            deferredTasks.terminalRecords.single().status shouldBe RecognitionTaskStatus.DUPLICATE
+            deferredTasks.terminalRecords.single().transactionId shouldBe 77L
+
+            // 4. Secondary task-port failure during notification logging MUST NOT fail the committed bill.
+            val failingTaskPort = RecordingTaskPort(throwOnCreate = true)
+            val resilientFeedback = RecordingOverlayFeedback()
+            val resilientProcessor = CaptureProcessor(
+                ledger = RecordingLedgerPort(),
+                tasks = failingTaskPort,
+                feedback = resilientFeedback,
+                client = stubOcrClient(),
+                settingsProvider = { CaptureSettingsSnapshot(autoBookkeepingEnabled = false, bankNotifyEnabled = true, overlayEnabled = false) },
+                runtimeScope = scope,
+                nowMs = { 1_760_000_000_000L },
+            )
+            val savedOutcome = kotlinx.coroutines.runBlocking {
+                resilientProcessor.processBankNotification(sampleBankNotification(5))
+            }
+            savedOutcome.shouldBeInstanceOf<CaptureProcessOutcome.Finalized>()
+                .result.shouldBeInstanceOf<CaptureIngestResult.Saved>()
+            resilientFeedback.savedFeedbacks.size shouldBe 1
         } finally {
             scope.cancel()
         }

@@ -12,9 +12,13 @@ import android.content.Intent
 import android.provider.Settings
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
+import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.bank.BankNotificationApp
+import com.evenau25.qingjian.core.bank.ParsedBankNotification
 import com.evenau25.qingjian.data.prefs.FeedbackStyle
 import com.evenau25.qingjian.domain.model.Ledger
+import com.evenau25.qingjian.domain.model.RecognitionTask
 
 /**
  * Toggles standard bank/Alipay/SMS notification sources (`BankNotificationApp.defaultEnabledIds`)
@@ -99,6 +103,30 @@ internal fun shouldProbeRootLiveOnRefresh(
     if (!initialLiveChecked) return true
     if (resumeRefreshTick == lastLiveProbeResumeTick) return false
     return lastSnapshotRootGranted != true
+}
+
+/**
+ * Single source of truth resolving a user-facing channel label for [RecognitionTask] rows across
+ * Root Center and Mine Hub: notification tasks prioritize [BankNotificationApp.byPackage] so bank,
+ * wallet, e-commerce, and SMS notifications never fall back to `"手动"`.
+ */
+internal fun resolveRecognitionTaskOriginLabel(task: RecognitionTask): String =
+    resolveRecognitionTaskOriginLabel(task.source, task.origin)
+
+internal fun resolveRecognitionTaskOriginLabel(source: Source, origin: String): String {
+    val pkg = origin.substringAfter(':', origin)
+    val isNotify = source == Source.NOTIFICATION ||
+        source == Source.SMS ||
+        origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX)
+    return if (isNotify) {
+        BankNotificationApp.byPackage(pkg)?.label
+            ?: PaymentApps.byPackage(pkg)?.label
+            ?: "动账通知"
+    } else {
+        PaymentApps.byPackage(pkg)?.label
+            ?: BankNotificationApp.byPackage(pkg)?.label
+            ?: "手动"
+    }
 }
 
 internal fun readOverlayPermissionAllowed(context: Context): Boolean =

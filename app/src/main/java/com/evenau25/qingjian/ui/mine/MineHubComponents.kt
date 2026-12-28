@@ -49,9 +49,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.R
-import com.evenau25.qingjian.core.PaymentApps
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.RecognitionTask
+import com.evenau25.qingjian.ui.rootcenter.resolveRecognitionTaskOriginLabel
 import com.evenau25.qingjian.ui.components.GlyphBadge
 import com.evenau25.qingjian.ui.components.LedgerCoverBadge
 import com.evenau25.qingjian.ui.components.PaperCard
@@ -240,8 +240,7 @@ internal fun MineRootHeroCard(
                             color = subColor,
                         )
                         lastTask?.let { task ->
-                            val pkg = task.origin.substringAfter(':', task.origin)
-                            val label = PaymentApps.byPackage(pkg)?.label ?: "手动"
+                            val label = resolveRecognitionTaskOriginLabel(task)
                             val ts = LocalDateTime.ofInstant(Instant.ofEpochMilli(task.updatedAtMs), zoneId)
                                 .format(MINE_LAST_TASK_FMT)
                             Text(

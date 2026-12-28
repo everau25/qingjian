@@ -186,7 +186,18 @@ class PendingOverlayDedupCoordinator {
         }
         is CapturePrepOutcome.DuplicateSkipped -> {
             val msg = CaptureNoticeFormatter.formatPrepDuplicateMessage(prep, nowMs, zone)
-            fu.taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DUPLICATE, msg, prep.existing.transactionId, fu.decisionMeta) }
+            CaptureNoticeFormatter.recordOrMarkTerminalTask(
+                tasks = tasks,
+                taskId = fu.taskId,
+                capture = fu.capture,
+                allowIncome = fu.bill.direction == Direction.INCOME,
+                paymentIdentity = fu.eventKey,
+                occurredAtMs = fu.bill.occurredAt,
+                status = RecognitionTaskStatus.DUPLICATE,
+                message = msg,
+                transactionId = prep.existing.transactionId,
+                decisionJson = fu.decisionMeta,
+            )
             val enriched = prep.upgradedAccountName != null || prep.enrichedMerchant != null ||
                 prep.correctedAmountCents != null || prep.mergedAsTransfer
             if (parentSaved && enriched) {

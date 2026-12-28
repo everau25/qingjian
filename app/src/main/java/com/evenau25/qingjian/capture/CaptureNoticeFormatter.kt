@@ -6,10 +6,15 @@
  */
 package com.evenau25.qingjian.capture
 
+import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.Money
+import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
+import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.time.Instant
@@ -137,4 +142,70 @@ internal object CaptureNoticeFormatter {
         put("hasDirection", hasDirection)
         put("timeExplicit", timeExplicit)
     }.toString()
+
+    /**
+     * Marks an existing queued task terminal, or writes a lightweight terminal `Source.NOTIFICATION`
+     * task when [taskId] is `null` and [capture] came from direct bank/wallet notification ingestion.
+     */
+    suspend fun recordOrMarkTerminalTask(
+        tasks: RecognitionTaskPort,
+        taskId: Long?,
+        capture: Capture,
+        allowIncome: Boolean,
+        paymentIdentity: String?,
+        occurredAtMs: Long,
+        status: RecognitionTaskStatus,
+        message: String,
+        transactionId: Long?,
+        decisionJson: String?,
+    ) {
+        if (taskId != null) {
+            tasks.markTerminal(taskId, status, message, transactionId, decisionJson)
+        } else if (capture.source == Source.NOTIFICATION) {
+            recordNotificationTerminalTask(
+                tasks = tasks,
+                origin = capture.origin,
+                allowIncome = allowIncome,
+                paymentIdentity = paymentIdentity,
+                occurredAtMs = occurredAtMs,
+                status = status,
+                message = message,
+                transactionId = transactionId,
+                decisionJson = decisionJson,
+            )
+        }
+    }
+
+    /**
+     * Persists a lightweight terminal `Source.NOTIFICATION` row after a real save or merge so
+     * Root Center's recent-5 list reflects notification captures. Isolated from primary ledger IO.
+     */
+    suspend fun recordNotificationTerminalTask(
+        tasks: RecognitionTaskPort,
+        origin: String,
+        allowIncome: Boolean,
+        paymentIdentity: String?,
+        occurredAtMs: Long,
+        status: RecognitionTaskStatus,
+        message: String,
+        transactionId: Long?,
+        decisionJson: String?,
+    ) {
+        try {
+            val recordedId = tasks.create(
+                source = Source.NOTIFICATION,
+                origin = origin,
+                allowIncome = allowIncome,
+                paymentIdentity = paymentIdentity,
+                livePaymentAtMs = occurredAtMs,
+            )
+            if (recordedId > 0L) {
+                tasks.markTerminal(recordedId, status, message, transactionId, decisionJson)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Secondary recent-task telemetry must never fail a committed notification bill.
+        }
+    }
 }

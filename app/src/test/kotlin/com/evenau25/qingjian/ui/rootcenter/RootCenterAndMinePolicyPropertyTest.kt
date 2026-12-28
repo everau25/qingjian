@@ -417,6 +417,58 @@ class RootCenterAndMinePolicyPropertyTest {
             rootCenter shouldContain "lastLiveProbeResumeTick"
         }
 
+    @Test
+    fun `P2-7 recognition task origin labels cover all bank notifications and generic non-ROM copy holds`() {
+        // Every BankNotificationApp package under Source.NOTIFICATION resolves to its real bank/channel label (never "手动").
+        for (app in BankNotificationApp.entries) {
+            for (pkg in app.packageNames) {
+                val label = resolveRecognitionTaskOriginLabel(
+                    source = com.evenau25.qingjian.core.Source.NOTIFICATION,
+                    origin = "${com.evenau25.qingjian.core.bank.ParsedBankNotification.ORIGIN_PREFIX}$pkg",
+                )
+                label shouldBe app.label
+                label shouldNotContain "手动"
+            }
+        }
+        // Unknown notification source falls back to "动账通知", never "手动".
+        resolveRecognitionTaskOriginLabel(
+            source = com.evenau25.qingjian.core.Source.NOTIFICATION,
+            origin = "bank_notify:com.unknown.bank",
+        ) shouldBe "动账通知"
+
+        // Screen OCR sources resolve to PaymentApps labels; manual/unknown falls back to "手动".
+        for (payApp in com.evenau25.qingjian.core.PaymentApps.entries) {
+            resolveRecognitionTaskOriginLabel(
+                source = com.evenau25.qingjian.core.Source.OCR,
+                origin = "payment_auto:${payApp.packageName}",
+            ) shouldBe payApp.label
+        }
+        resolveRecognitionTaskOriginLabel(
+            source = com.evenau25.qingjian.core.Source.IMAGE,
+            origin = "manual",
+        ) shouldBe "手动"
+
+        // Generic multi-ROM / multi-Root-manager copy checks + SSOT wiring across RootCenterCards & MineHubComponents.
+        val repoRoot = locateRepoRoot()
+        val rootCards = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/rootcenter/RootCenterCards.kt",
+        ).readText(Charsets.UTF_8)
+        val mineComponents = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/mine/MineHubComponents.kt",
+        ).readText(Charsets.UTF_8)
+
+        rootCards shouldContain "resolveRecognitionTaskOriginLabel("
+        rootCards shouldContain "后台保活与 Doze 白名单"
+        rootCards shouldNotContain "ColorOS 16"
+
+        mineComponents shouldContain "resolveRecognitionTaskOriginLabel("
+
+        com.evenau25.qingjian.root.RootPrivilegeManager.ROOT_DENIED_MESSAGE shouldNotContain "SukiSU-Ultra"
+        com.evenau25.qingjian.root.RootPrivilegeManager.ROOT_DENIED_MESSAGE shouldContain "Root 管理器"
+    }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {

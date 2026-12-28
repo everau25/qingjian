@@ -390,7 +390,7 @@ class RootPrivilegeManager internal constructor(
         result.stderr.ifBlank { if (result.timedOut) "命令执行超时" else "退出码 ${result.exitCode}" }
 
     companion object {
-        const val ROOT_DENIED_MESSAGE = "未获得 Root 授权，请在 SukiSU-Ultra 超级用户中允许「青笺记」"
+        const val ROOT_DENIED_MESSAGE = "未获得 Root 授权，请在 Root 管理器（Magisk / KernelSU / SukiSU 等）中允许「青笺记」"
         const val AUTO_HEAL_COOLDOWN_MS = 15_000L
         const val PREFS_NAME = "qingjian_root_state"
         const val KEY_ROOT_EVER_AUTHORIZED = "root_ever_authorized"

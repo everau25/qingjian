@@ -12,6 +12,7 @@ package com.evenau25.qingjian.capture
 
 import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.CapturePrivacy
+import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.PaymentPage
 import com.evenau25.qingjian.core.Source
@@ -115,9 +116,12 @@ class CaptureProcessor(
             CapturePrepOutcome.Ignored -> CaptureProcessOutcome.Ignored
             is CapturePrepOutcome.Skipped -> CaptureProcessOutcome.Skipped(prep.reason)
             is CapturePrepOutcome.DuplicateSkipped -> {
-                if (!prep.silentMerge) {
-                    feedback.showTerminalNotice(CaptureNoticeFormatter.formatPrepDuplicateMessage(prep, now, zoneId()))
-                }
+                val msg = CaptureNoticeFormatter.formatPrepDuplicateMessage(prep, now, zoneId())
+                CaptureNoticeFormatter.recordNotificationTerminalTask(
+                    tasks, capture.origin, parsed.direction == Direction.INCOME, identity, bill.occurredAt,
+                    RecognitionTaskStatus.DUPLICATE, msg, prep.existing.transactionId, decisionMeta,
+                )
+                if (!prep.silentMerge) feedback.showTerminalNotice(msg)
                 onStateChanged()
                 CaptureProcessOutcome.Finalized(CaptureNoticeFormatter.toDuplicateIngestResult(prep))
             }
@@ -422,15 +426,20 @@ class CaptureProcessor(
                 } else {
                     "已记账 ¥${Money.display(summary.amountCents)}"
                 }
-                taskId?.let { tasks.markTerminal(it, status, msg, summary.transactionId, decisionMeta) }
+                CaptureNoticeFormatter.recordOrMarkTerminalTask(
+                    tasks, taskId, candidate.capture, candidate.bill.direction == Direction.INCOME,
+                    candidate.eventKey, candidate.occurredAtMs, status, msg, summary.transactionId, decisionMeta,
+                )
                 feedback.showSavedFeedback(result)
             }
 
             is CaptureIngestResult.DuplicateSkipped -> {
                 val msg = CaptureNoticeFormatter.formatIngestDuplicateMessage(result, now, zoneId())
-                taskId?.let {
-                    tasks.markTerminal(it, RecognitionTaskStatus.DUPLICATE, msg, result.existing.transactionId, decisionMeta)
-                }
+                CaptureNoticeFormatter.recordOrMarkTerminalTask(
+                    tasks, taskId, candidate.capture, candidate.bill.direction == Direction.INCOME,
+                    candidate.eventKey, candidate.occurredAtMs,
+                    RecognitionTaskStatus.DUPLICATE, msg, result.existing.transactionId, decisionMeta,
+                )
                 if (!result.silentMerge) {
                     feedback.showTerminalNotice(msg)
                 }
