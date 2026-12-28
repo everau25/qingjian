@@ -1115,4 +1115,103 @@ class LedgerManagementPropertyTest {
                 fixture.recurring.runDue().createdCount shouldBe 0
             }
         }
+
+    @Test
+    fun `P1-12 hard-deleting unreferenced category or account prunes empty-shell merchant rules atomically`() =
+        runBugProperty(
+            bugId = "P1-12",
+            testName = "hardDeletePrunesOrphanedEmptyShellMerchantRules",
+            iterations = 50,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<Direction>(),
+                Arb.enum<MerchantMatchMode>(),
+            ) { dir, mode ->
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+
+                val freeCatId = fixture.manage.saveCategory(
+                    Category(uid = "", name = "临时手冲", direction = dir),
+                )
+                val refCatId = fixture.manage.saveCategory(
+                    Category(uid = "", name = "常用历史分类", direction = dir),
+                )
+                val freeAccA = db.seedAccount("acc_free_a", "临时副卡A", AccountType.ASSET, 0L)
+                val freeAccB = db.seedAccount("acc_free_b", "临时副卡B", AccountType.ASSET, 0L)
+                val refAcc = db.seedAccount("acc_ref", "常用主卡", AccountType.ASSET, 50_000L)
+
+                fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = if (dir == Direction.INCOME) TransactionKind.INCOME else TransactionKind.EXPENSE,
+                        amountCents = 2_000L,
+                        categoryId = refCatId,
+                        accountId = refAcc.id,
+                        occurredAtMs = baseMs,
+                    ),
+                )
+
+                val catOnlyRuleId = fixture.manage.saveMerchantRule(
+                    id = 0L,
+                    direction = dir,
+                    matchMode = mode,
+                    pattern = "仅绑分类店",
+                    categoryId = freeCatId,
+                    accountId = null,
+                )
+                val accOnlyRuleId = fixture.manage.saveMerchantRule(
+                    id = 0L,
+                    direction = dir,
+                    matchMode = mode,
+                    pattern = "仅绑账户店",
+                    categoryId = null,
+                    accountId = freeAccA.id,
+                )
+                val bothRuleId = fixture.manage.saveMerchantRule(
+                    id = 0L,
+                    direction = dir,
+                    matchMode = mode,
+                    pattern = "双目标商户",
+                    categoryId = freeCatId,
+                    accountId = freeAccB.id,
+                )
+                val archivedRefRuleId = fixture.manage.saveMerchantRule(
+                    id = 0L,
+                    direction = dir,
+                    matchMode = mode,
+                    pattern = "历史归档商户",
+                    categoryId = refCatId,
+                    accountId = refAcc.id,
+                )
+
+                // 1. Hard-deleting freeCatId prunes catOnlyRule, preserves bothRule (account still valid).
+                fixture.manage.deleteCategory(freeCatId).shouldBeTrue()
+                db.merchantRuleRepo.getAll().none { it.id == catOnlyRuleId }.shouldBeTrue()
+                val bothAfterCatDelete = db.merchantRuleRepo.getAll().firstOrNull { it.id == bothRuleId }
+                bothAfterCatDelete.shouldNotBeNull()
+                bothAfterCatDelete.categoryId.shouldBeNull()
+                bothAfterCatDelete.accountId shouldBe freeAccB.id
+                db.merchantRuleRepo.getAll().any { it.id == accOnlyRuleId }.shouldBeTrue()
+
+                // 2. Hard-deleting freeAccA prunes accOnlyRule.
+                fixture.manage.deleteOrArchiveAccount(freeAccA.id).shouldBeTrue()
+                db.merchantRuleRepo.getAll().none { it.id == accOnlyRuleId }.shouldBeTrue()
+                db.merchantRuleRepo.getAll().any { it.id == bothRuleId }.shouldBeTrue()
+
+                // 3. Hard-deleting freeAccB makes bothRule empty-shell -> pruned atomically!
+                fixture.manage.deleteOrArchiveAccount(freeAccB.id).shouldBeTrue()
+                db.merchantRuleRepo.getAll().none { it.id == bothRuleId }.shouldBeTrue()
+
+                // 4. Archiving referenced category & account keeps archivedRefRule intact for user reassignment.
+                fixture.manage.deleteCategory(refCatId).shouldBeFalse()
+                fixture.manage.deleteOrArchiveAccount(refAcc.id).shouldBeFalse()
+                val keptArchived = db.merchantRuleRepo.getAll().firstOrNull { it.id == archivedRefRuleId }
+                keptArchived.shouldNotBeNull()
+                keptArchived.categoryId shouldBe refCatId
+                keptArchived.accountId shouldBe refAcc.id
+            }
+        }
 }

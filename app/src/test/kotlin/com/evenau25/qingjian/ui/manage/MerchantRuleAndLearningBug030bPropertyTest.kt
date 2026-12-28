@@ -9,11 +9,15 @@ package com.evenau25.qingjian.ui.manage
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.MerchantMatchMode
 import com.evenau25.qingjian.core.MerchantRuleMatcher
+import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Account
+import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.MerchantRule
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.model.normalizeAccountName
 import com.evenau25.qingjian.domain.port.MerchantRuleRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
@@ -485,4 +489,129 @@ class MerchantRuleAndLearningBug030bPropertyTest {
                 shouldLearnMerchantCategoryOnSave(original, toRefund, original.id).shouldBeFalse()
             }
         }
+
+    @Test
+    fun `P1-12 MerchantRuleManageScreen passes full archived-aware categories and accounts into edit dialog`() =
+        runBugProperty(
+            bugId = "P1-12",
+            testName = "merchantRuleArchivedSelectionLabelAndHintInvariants",
+            iterations = 50,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<Direction>(),
+                Arb.boolean(),
+                Arb.boolean(),
+            ) { dir, catArchived, accArchived ->
+                val activeCat = Category(id = 1L, uid = "c1", name = "餐饮", direction = dir, isArchived = false)
+                val targetCat = Category(id = 2L, uid = "c2", name = "咖啡", direction = dir, isArchived = catArchived)
+                val otherArchivedCat = Category(id = 3L, uid = "c3", name = "旧分类", direction = dir, isArchived = true)
+                val activeAcc = Account(
+                    id = 10L,
+                    uid = "a10",
+                    name = "微信",
+                    nameNormalized = normalizeAccountName("微信"),
+                    accountType = AccountType.ASSET,
+                    isArchived = false,
+                )
+                val targetAcc = Account(
+                    id = 11L,
+                    uid = "a11",
+                    name = "旧招行卡",
+                    nameNormalized = normalizeAccountName("旧招行卡"),
+                    accountType = AccountType.ASSET,
+                    isArchived = accArchived,
+                )
+                val otherArchivedAcc = Account(
+                    id = 12L,
+                    uid = "a12",
+                    name = "已销卡",
+                    nameNormalized = normalizeAccountName("已销卡"),
+                    accountType = AccountType.ASSET,
+                    isArchived = true,
+                )
+
+                val allCats = listOf(activeCat, targetCat, otherArchivedCat)
+                val allAccs = listOf(activeAcc, targetAcc, otherArchivedAcc)
+
+                // Selected archived item MUST be visible and prepended; unrelated archived items remain hidden.
+                val visibleCats = selectableMerchantRuleCategories(allCats, dir, targetCat.id)
+                visibleCats.any { it.id == targetCat.id }.shouldBeTrue()
+                visibleCats.any { it.id == activeCat.id }.shouldBeTrue()
+                visibleCats.none { it.id == otherArchivedCat.id }.shouldBeTrue()
+                if (catArchived) {
+                    visibleCats.first().id shouldBe targetCat.id
+                    formatMerchantRuleCategoryLabel(targetCat) shouldBe "咖啡（已归档）"
+                } else {
+                    formatMerchantRuleCategoryLabel(targetCat) shouldBe "咖啡"
+                }
+
+                val visibleAccs = selectableMerchantRuleAccounts(allAccs, targetAcc.id)
+                visibleAccs.any { it.id == targetAcc.id }.shouldBeTrue()
+                visibleAccs.any { it.id == activeAcc.id }.shouldBeTrue()
+                visibleAccs.none { it.id == otherArchivedAcc.id }.shouldBeTrue()
+                if (accArchived) {
+                    visibleAccs.first().id shouldBe targetAcc.id
+                    formatMerchantRuleAccountLabel(targetAcc) shouldBe "旧招行卡（已归档）"
+                } else {
+                    formatMerchantRuleAccountLabel(targetAcc) shouldBe "旧招行卡"
+                }
+
+                // Card & dialog archived hints accurately distinguish active, partially archived, and fully archived targets.
+                val cardHint = formatMerchantRuleArchivedHint(targetCat, targetAcc)
+                val dialogHint = formatMerchantRuleDialogArchivedHint(targetCat, targetAcc)
+                when {
+                    catArchived && accArchived -> {
+                        cardHint.shouldNotBeNull().shouldContain("请点击重选")
+                        dialogHint.shouldNotBeNull().shouldContain("不会生效")
+                    }
+                    catArchived || accArchived -> {
+                        cardHint.shouldNotBeNull().shouldContain("将被跳过")
+                        dialogHint.shouldNotBeNull().shouldContain("不会生效")
+                    }
+                    else -> {
+                        cardHint.shouldBeNull()
+                        dialogHint.shouldBeNull()
+                    }
+                }
+
+                // Single archived target with the other target null must also warn "请点击重选".
+                if (catArchived) {
+                    formatMerchantRuleArchivedHint(targetCat, null).shouldNotBeNull().shouldContain("请点击重选")
+                }
+                if (accArchived) {
+                    formatMerchantRuleArchivedHint(null, targetAcc).shouldNotBeNull().shouldContain("请点击重选")
+                }
+            }
+
+            val repoRoot = locateRepoRoot()
+            val screenFile = java.io.File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/manage/MerchantRuleManageScreen.kt",
+            )
+            val screenText = screenFile.readText(Charsets.UTF_8)
+            screenText shouldContain "allCategories = state.allCategories"
+            screenText shouldContain "allAccounts = state.allAccounts"
+            screenText shouldContain "selectableMerchantRuleCategories("
+            screenText shouldContain "selectableMerchantRuleAccounts("
+            screenText shouldContain "formatMerchantRuleCategoryLabel("
+            screenText shouldContain "formatMerchantRuleAccountLabel("
+            screenText shouldContain "formatMerchantRuleArchivedHint("
+            screenText shouldContain "formatMerchantRuleDialogArchivedHint("
+        }
+
+    private fun locateRepoRoot(): java.io.File {
+        var current: java.io.File? = java.io.File(System.getProperty("user.dir") ?: ".").canonicalFile
+        while (current != null) {
+            if (java.io.File(current, "settings.gradle.kts").isFile && java.io.File(current, "app/build.gradle.kts").isFile) {
+                return current
+            }
+            val child = java.io.File(current, "qingjian")
+            if (java.io.File(child, "settings.gradle.kts").isFile && java.io.File(child, "app/build.gradle.kts").isFile) {
+                return child
+            }
+            current = current.parentFile
+        }
+        error("Unable to locate QingJian repository root")
+    }
 }

@@ -60,7 +60,6 @@ import com.evenau25.qingjian.domain.model.MerchantRule
 import com.evenau25.qingjian.ui.components.AccountMiniIcon
 import com.evenau25.qingjian.ui.components.CleanTopBar
 import com.evenau25.qingjian.ui.components.ConfirmDeleteDialog
-import com.evenau25.qingjian.ui.components.DeleteConfirmSpec
 import com.evenau25.qingjian.ui.components.EmptyStateCard
 import com.evenau25.qingjian.ui.components.GlyphBadge
 import com.evenau25.qingjian.ui.components.PaperCard
@@ -216,10 +215,11 @@ fun MerchantRuleManageScreen(
                                 ) {
                                     if (cat != null) {
                                         Text(
-                                            text = "分类：${cat.name}",
+                                            text = "分类：${formatMerchantRuleCategoryLabel(cat)}",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (cat.isArchived) jade.statusWarn else MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                     if (cat != null && account != null) {
@@ -228,9 +228,9 @@ fun MerchantRuleManageScreen(
                                     if (account != null) {
                                         AccountMiniIcon(account = account, size = 14.dp)
                                         Text(
-                                            text = account.name,
+                                            text = formatMerchantRuleAccountLabel(account),
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (account.isArchived) jade.statusWarn else MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -238,6 +238,13 @@ fun MerchantRuleManageScreen(
                                     if (cat == null && account == null) {
                                         Text("未绑定目标", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
+                                }
+                                formatMerchantRuleArchivedHint(cat, account)?.let { archivedHint ->
+                                    Text(
+                                        text = archivedHint,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = jade.statusWarn,
+                                    )
                                 }
                                 Text(
                                     text = sourceTag,
@@ -265,8 +272,8 @@ fun MerchantRuleManageScreen(
         val current = editingRule
         MerchantRuleEditDialog(
             initial = current,
-            categories = state.categories,
-            accounts = state.accounts,
+            allCategories = state.allCategories,
+            allAccounts = state.allAccounts,
             errorMessage = dialogError,
             saving = dialogSaving,
             onClearError = { dialogError = null },
@@ -326,28 +333,12 @@ fun MerchantRuleManageScreen(
     }
 }
 
-internal fun merchantRuleDeleteConfirmSpec(pattern: String): DeleteConfirmSpec = DeleteConfirmSpec(
-    title = "删除商户规则",
-    message = "确定删除商户规则「$pattern」吗？删除后自动记账将不再按该规则匹配分类或账户。",
-)
-
-/**
- * Resolves initial target category for [MerchantRuleEditDialog]:
- * - Returns `null` for new rules so pure "merchant -> account" rules never force-select the 1st category.
- * - Preserves `initial.categoryId` (including `null`) when editing in the same direction, and resets
- *   to `null` when switching direction.
- */
-internal fun resolveInitialRuleCategoryId(
-    initial: MerchantRule?,
-    direction: Direction,
-): Long? = initial?.takeIf { it.direction == direction }?.categoryId
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MerchantRuleEditDialog(
     initial: MerchantRule?,
-    categories: List<Category>,
-    accounts: List<Account>,
+    allCategories: List<Category>,
+    allAccounts: List<Account>,
     errorMessage: String?,
     saving: Boolean,
     onClearError: () -> Unit,
@@ -355,16 +346,26 @@ private fun MerchantRuleEditDialog(
     onSave: (Direction, MerchantMatchMode, String, Long?, Long?) -> Unit,
 ) {
     if (LocalAppLocked.current) return
+    val jade = LocalJadeColors.current
     var direction by remember(initial) { mutableStateOf(initial?.direction ?: Direction.EXPENSE) }
     var matchMode by remember(initial) {
         mutableStateOf(initial?.matchMode ?: MerchantMatchMode.CONTAINS_KEYWORD)
     }
     var pattern by remember(initial) { mutableStateOf(initial?.pattern.orEmpty()) }
-    val dirCats = categories.filter { it.direction == direction }
     var selectedCatId by remember(initial, direction) {
         mutableStateOf(resolveInitialRuleCategoryId(initial, direction))
     }
     var selectedAccId by remember(initial) { mutableStateOf(initial?.accountId) }
+    val dirCats = remember(allCategories, direction, selectedCatId) {
+        selectableMerchantRuleCategories(allCategories, direction, selectedCatId)
+    }
+    val visibleAccounts = remember(allAccounts, selectedAccId) {
+        selectableMerchantRuleAccounts(allAccounts, selectedAccId)
+    }
+    val archivedDialogHint = formatMerchantRuleDialogArchivedHint(
+        selectedCategory = selectedCatId?.let { id -> allCategories.firstOrNull { it.id == id } },
+        selectedAccount = selectedAccId?.let { id -> allAccounts.firstOrNull { it.id == id } },
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -451,7 +452,7 @@ private fun MerchantRuleEditDialog(
                                 selectedCatId = if (selectedCatId == cat.id) null else cat.id
                                 onClearError()
                             },
-                            label = { Text(cat.name) },
+                            label = { Text(formatMerchantRuleCategoryLabel(cat)) },
                         )
                     }
                 }
@@ -465,16 +466,23 @@ private fun MerchantRuleEditDialog(
                         },
                         label = { Text("不指定") },
                     )
-                    accounts.forEach { acc ->
+                    visibleAccounts.forEach { acc ->
                         FilterChip(
                             selected = selectedAccId == acc.id,
                             onClick = {
                                 selectedAccId = acc.id
                                 onClearError()
                             },
-                            label = { Text(acc.name) },
+                            label = { Text(formatMerchantRuleAccountLabel(acc)) },
                         )
                     }
+                }
+                if (archivedDialogHint != null) {
+                    Text(
+                        text = archivedDialogHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = jade.statusWarn,
+                    )
                 }
             }
         },

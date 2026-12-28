@@ -264,7 +264,10 @@ class LedgerManagementUseCase(
         val existing = accountRepo.getById(accountId)
             ?: throw DomainValidationException("账户不存在")
         return try {
-            accountRepo.deleteById(accountId)
+            txRunner.inTransaction {
+                accountRepo.deleteById(accountId)
+                pruneOrphanedMerchantRules(merchantRuleRepo)
+            }
             true
         } catch (_: DomainConstraintException) {
             txRunner.inTransaction {
@@ -314,7 +317,10 @@ class LedgerManagementUseCase(
             ?: throw DomainValidationException("分类不存在")
         if (existing.isSystem) throw DomainValidationException("系统默认兜底分类不可删除")
         return try {
-            categoryRepo.deleteById(categoryId)
+            txRunner.inTransaction {
+                categoryRepo.deleteById(categoryId)
+                pruneOrphanedMerchantRules(merchantRuleRepo)
+            }
             true
         } catch (_: DomainConstraintException) {
             categoryRepo.upsert(existing.copy(isArchived = true))

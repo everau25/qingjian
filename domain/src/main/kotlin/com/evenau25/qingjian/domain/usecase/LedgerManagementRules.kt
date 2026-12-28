@@ -276,3 +276,19 @@ suspend fun toggleRecurringRuleValidated(
     recurringRepository.upsert(existing.copy(isEnabled = enabled, nextDueEpochDay = resolvedNextDue))
     Unit
 }
+
+/**
+ * Deletes any merchant rules left with neither a target category nor a target account
+ * (for example after SQLite `ON DELETE SET NULL` fires on hard-deleting an unreferenced
+ * category or account). Must be invoked inside the same DB transaction as the delete.
+ */
+internal suspend fun pruneOrphanedMerchantRules(
+    merchantRuleRepository: MerchantRuleRepositoryPort,
+): Int {
+    val orphaned = merchantRuleRepository.getAll()
+        .filter { it.categoryId == null && it.accountId == null }
+    for (rule in orphaned) {
+        merchantRuleRepository.deleteById(rule.id)
+    }
+    return orphaned.size
+}
