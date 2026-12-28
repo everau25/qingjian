@@ -6,6 +6,7 @@
  */
 package com.evenau25.qingjian.ui.state
 
+import com.evenau25.qingjian.core.bookkeeping.CalendarGrid
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.data.prefs.AppPreferences
 import com.evenau25.qingjian.domain.model.Account
@@ -87,6 +88,25 @@ internal fun resolvePendingReviewJumpMonth(
 } else {
     latestPendingReviewMonth ?: selectedMonth
 }
+
+/**
+ * Transitions Home controls into pending-review focus for [targetMonth], resetting all prior
+ * search/facet filters so pending `REVIEW` transactions are never hidden behind stale criteria.
+ */
+internal fun applyPendingReviewFocus(
+    current: UiControls,
+    targetMonth: YearMonth,
+): UiControls = current.copy(
+    selectedMonth = targetMonth,
+    selectedDate = CalendarGrid.clampSelectedDateForMonth(current.selectedDate, targetMonth),
+    searchQuery = "",
+    filterKind = null,
+    filterAccountId = null,
+    filterCategoryId = null,
+    filterMinCents = null,
+    filterMaxCents = null,
+    filterReviewState = TransactionReviewState.REVIEW,
+)
 
 /**
  * Wraps the upstream [MainUiState] pipeline inside `streamEpoch.flatMapLatest` so a transient

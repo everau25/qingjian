@@ -303,13 +303,7 @@ class LedgerViewModel(
             monthTransactions = monthTxs,
             latestPendingReviewMonth = snapshot.latestPendingReviewMonth,
         )
-        controls.update { current ->
-            current.copy(
-                selectedMonth = targetMonth,
-                selectedDate = CalendarGrid.clampSelectedDateForMonth(current.selectedDate, targetMonth),
-                filterReviewState = TransactionReviewState.REVIEW,
-            )
-        }
+        controls.update { current -> applyPendingReviewFocus(current, targetMonth) }
     }
 
     fun clearFilters() = controls.update {

@@ -36,8 +36,11 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.boolean
+import io.kotest.property.arbitrary.enum
 import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.long
+import io.kotest.property.arbitrary.orNull
+import io.kotest.property.arbitrary.string
 import io.kotest.property.checkAll
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -423,4 +426,110 @@ class LedgerViewModelStatePropertyTest {
         prefsRepo.current.activeLedgerId shouldBe 4L
         prefsRepo.current.autoCaptureLedgerId shouldBe 5L
     }
+
+    @Test
+    fun `P1-7 applyPendingReviewFocus resets all prior search and facet filters so pending review bills are never hidden`() =
+        runBugProperty(
+            bugId = "P1-7",
+            testName = "focus_pending_review_clears_existing_filters",
+            iterations = 80,
+        ) { config ->
+            val current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+            val repoRoot = generateSequence(current) { it.parentFile }.firstNotNullOfOrNull { dir ->
+                when {
+                    File(dir, "settings.gradle.kts").isFile && File(dir, "app/build.gradle.kts").isFile -> dir
+                    File(dir, "qingjian/settings.gradle.kts").isFile &&
+                        File(dir, "qingjian/app/build.gradle.kts").isFile -> File(dir, "qingjian")
+                    else -> null
+                }
+            } ?: error("Unable to locate qingjian repository root")
+
+            val vmSrc = File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/state/LedgerViewModel.kt",
+            ).readText(Charsets.UTF_8)
+            val focusFnSrc = vmSrc.substringAfter("fun focusPendingReview()").substringBefore("fun clearFilters()")
+            focusFnSrc shouldContain "applyPendingReviewFocus("
+
+            val ledger = sampleLedger(id = 1L, isDefault = true)
+            val feb2026 = YearMonth.of(2026, 2)
+            val feb15Ms = LocalDate.of(2026, 2, 15).atTime(9, 30).atZone(zone).toInstant().toEpochMilli()
+            val pendingReviewExpense = sampleExpense(id = 101L, ledgerId = 1L, cents = 2_800L).copy(
+                accountId = 2L,
+                categoryId = 3L,
+                merchant = "瑞幸咖啡",
+                occurredAtMs = feb15Ms,
+                reviewState = TransactionReviewState.REVIEW,
+            )
+            val global = GlobalSnapshot(
+                ledgers = listOf(ledger),
+                allAccounts = emptyList(),
+                allCategories = emptyList(),
+                recurringRules = emptyList(),
+                importBatches = emptyList(),
+                isLoaded = true,
+            )
+            val scoped = LedgerScopedSnapshot(
+                ledgerId = 1L,
+                transactions = listOf(pendingReviewExpense),
+                budgets = emptyList(),
+                isLoaded = true,
+            )
+
+            checkAll(
+                config,
+                Arb.string(0..12),
+                Arb.enum<TransactionKind>().orNull(),
+                Arb.long(1L..20L).orNull(),
+                Arb.long(1L..20L).orNull(),
+                Arb.long(100L..50_000L).orNull(),
+                Arb.long(50_000L..100_000L).orNull(),
+            ) { query, kind, accId, catId, minCents, maxCents ->
+                val dirtyCtrl = UiControls(
+                    selectedMonth = YearMonth.of(2026, 12),
+                    selectedDate = LocalDate.of(2026, 12, 31),
+                    searchQuery = query.ifEmpty { "星巴克" },
+                    filterKind = kind ?: TransactionKind.INCOME,
+                    filterAccountId = accId ?: 99L,
+                    filterCategoryId = catId ?: 88L,
+                    filterMinCents = minCents ?: 90_000L,
+                    filterMaxCents = maxCents ?: 99_000L,
+                    filterReviewState = null,
+                    statsPeriodType = StatsPeriodType.YEAR,
+                    statsIsIncome = true,
+                    statsAnchorDate = today,
+                )
+
+                val focused = applyPendingReviewFocus(dirtyCtrl, feb2026)
+
+                focused.selectedMonth shouldBe feb2026
+                focused.selectedDate shouldBe LocalDate.of(2026, 2, 28)
+                focused.searchQuery shouldBe ""
+                focused.filterKind.shouldBeNull()
+                focused.filterAccountId.shouldBeNull()
+                focused.filterCategoryId.shouldBeNull()
+                focused.filterMinCents.shouldBeNull()
+                focused.filterMaxCents.shouldBeNull()
+                focused.filterReviewState shouldBe TransactionReviewState.REVIEW
+                // Unrelated stats controls stay untouched.
+                focused.statsPeriodType shouldBe StatsPeriodType.YEAR
+                focused.statsIsIncome.shouldBeTrue()
+                focused.statsAnchorDate shouldBe today
+
+                val state = buildMainUiState(
+                    global = global,
+                    prefs = AppPreferences(activeLedgerId = 1L),
+                    prefsLoaded = true,
+                    scoped = scoped,
+                    ctrl = focused,
+                    rev = 1L,
+                    err = null,
+                    nowMs = nowMs,
+                    zone = zone,
+                    computeStatsUseCase = computeStats,
+                )
+                state.filteredMonthTransactions shouldHaveSize 1
+                state.filteredMonthTransactions.single().id shouldBe pendingReviewExpense.id
+            }
+        }
 }
