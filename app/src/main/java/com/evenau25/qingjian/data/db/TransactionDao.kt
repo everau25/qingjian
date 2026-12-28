@@ -6,12 +6,18 @@
  */
 package com.evenau25.qingjian.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
+
+data class RefundTotalRow(
+    @ColumnInfo(name = "refund_of_id") val originalTxId: Long,
+    @ColumnInfo(name = "total_refunded") val totalRefundedCents: Long,
+)
 
 @Dao
 interface TransactionDao {
@@ -69,6 +75,13 @@ interface TransactionDao {
 
     @Query("SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE refund_of_id = :originalTxId")
     suspend fun sumLinkedRefunds(originalTxId: Long): Long
+
+    @Query(
+        "SELECT refund_of_id, COALESCE(SUM(amount_cents), 0) AS total_refunded " +
+            "FROM transactions WHERE refund_of_id IN (:originalTxIds) " +
+            "GROUP BY refund_of_id",
+    )
+    suspend fun sumLinkedRefundsByOriginalIds(originalTxIds: List<Long>): List<RefundTotalRow>
 
     @Query(
         "SELECT EXISTS(SELECT 1 FROM transactions " +

@@ -9,6 +9,7 @@ package com.evenau25.qingjian.ui.state
 import com.evenau25.qingjian.core.bookkeeping.CalendarGrid
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.data.prefs.AppPreferences
+import com.evenau25.qingjian.data.prefs.WeekStartDay
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Budget
 import com.evenau25.qingjian.domain.model.Category
@@ -145,6 +146,232 @@ internal fun buildRecoverableUiStateFlow(
 }
 
 /**
+ * Stateful memoizing projector for [MainUiState] that isolates expensive cross-ledger/period
+ * aggregations (stats, home summary, budgets, net worth, calendar day totals) from cheap
+ * search/filter edits so typing in Home search never recomputes full stats.
+ */
+internal class MainUiStateProjector(
+    private val computeStatsUseCase: ComputeStatsUseCase,
+    private val onHeavyRecompute: () -> Unit = {},
+) {
+    private data class HeavyKey(
+        val global: GlobalSnapshot,
+        val activeLedgerIdPref: Long,
+        val weekStartDay: WeekStartDay,
+        val monthBudgetStartDay: Int,
+        val prefsLoaded: Boolean,
+        val scoped: LedgerScopedSnapshot,
+        val selectedMonth: YearMonth,
+        val selectedDate: LocalDate,
+        val statsPeriodType: StatsPeriodType,
+        val statsAnchorDate: LocalDate,
+        val today: LocalDate,
+        val zone: ZoneId,
+    )
+
+    private data class HeavyProjection(
+        val isLoaded: Boolean,
+        val activeLedger: Ledger?,
+        val activeLedgerId: Long,
+        val activeAccounts: List<Account>,
+        val activeCategories: List<Category>,
+        val accountsById: Map<Long, Account>,
+        val categoriesById: Map<Long, Category>,
+        val allTxs: List<Transaction>,
+        val ledgerBudgets: List<Budget>,
+        val monthTxs: List<Transaction>,
+        val pendingReviewCount: Int,
+        val latestPendingReviewMonth: YearMonth?,
+        val refundedByOriginalId: Map<Long, Long>,
+        val existingTxIds: Set<Long>,
+        val homeSummary: HomeSummary,
+        val netWorthSummary: NetWorthSummary,
+        val accountGroups: List<AccountGroup>,
+        val calendarDayTotals: Map<LocalDate, DayTotals>,
+        val selectedDayTransactions: List<Transaction>,
+        val statsSummary: com.evenau25.qingjian.domain.model.PeriodStatsSummary,
+    )
+
+    private var cachedKey: HeavyKey? = null
+    private var cachedHeavy: HeavyProjection? = null
+
+    fun project(
+        global: GlobalSnapshot,
+        prefs: AppPreferences,
+        prefsLoaded: Boolean,
+        scoped: LedgerScopedSnapshot,
+        ctrl: UiControls,
+        rev: Long,
+        err: String?,
+        nowMs: Long,
+        zone: ZoneId,
+    ): MainUiState {
+        val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        val key = HeavyKey(
+            global = global,
+            activeLedgerIdPref = prefs.activeLedgerId,
+            weekStartDay = prefs.weekStartDay,
+            monthBudgetStartDay = prefs.monthBudgetStartDay,
+            prefsLoaded = prefsLoaded,
+            scoped = scoped,
+            selectedMonth = ctrl.selectedMonth,
+            selectedDate = ctrl.selectedDate,
+            statsPeriodType = ctrl.statsPeriodType,
+            statsAnchorDate = ctrl.statsAnchorDate,
+            today = today,
+            zone = zone,
+        )
+        val heavy = if (cachedKey == key) {
+            cachedHeavy
+        } else {
+            null
+        } ?: computeHeavy(key).also {
+            cachedKey = key
+            cachedHeavy = it
+        }
+
+        val effectiveFilterAccountId = ctrl.filterAccountId?.takeIf { !global.isLoaded || it in heavy.accountsById }
+        val effectiveFilterCategoryId = ctrl.filterCategoryId?.takeIf { !global.isLoaded || it in heavy.categoriesById }
+        val filter = TransactionFilter(
+            searchQuery = ctrl.searchQuery,
+            kind = ctrl.filterKind,
+            accountId = effectiveFilterAccountId,
+            categoryId = effectiveFilterCategoryId,
+            minCents = ctrl.filterMinCents,
+            maxCents = ctrl.filterMaxCents,
+            reviewState = ctrl.filterReviewState,
+        )
+        val filtered = filterTransactions(heavy.monthTxs, filter, heavy.categoriesById, heavy.accountsById)
+
+        val viewKey = composeViewKey(
+            revision = rev + heavy.allTxs.size.toLong(),
+            monthKey = ctrl.selectedMonth.toString(),
+            search = ctrl.searchQuery,
+            filterType = ctrl.filterKind?.name,
+            ledgerId = heavy.activeLedgerId,
+            privacyMask = prefs.privacyMaskEnabled,
+            nowMs = nowMs,
+            zoneId = zone,
+        )
+
+        return MainUiState(
+            isLoaded = heavy.isLoaded,
+            ledgers = global.ledgers,
+            activeLedger = heavy.activeLedger,
+            accounts = heavy.activeAccounts,
+            allAccounts = global.allAccounts,
+            categories = heavy.activeCategories,
+            allCategories = global.allCategories,
+            budgets = heavy.ledgerBudgets,
+            recurringRules = global.recurringRules,
+            importBatches = global.importBatches,
+            selectedMonth = ctrl.selectedMonth,
+            selectedDate = ctrl.selectedDate,
+            searchQuery = ctrl.searchQuery,
+            filterKind = ctrl.filterKind,
+            filterAccountId = effectiveFilterAccountId,
+            filterCategoryId = effectiveFilterCategoryId,
+            filterMinCents = ctrl.filterMinCents,
+            filterMaxCents = ctrl.filterMaxCents,
+            filterReviewState = ctrl.filterReviewState,
+            pendingReviewCount = heavy.pendingReviewCount,
+            latestPendingReviewMonth = heavy.latestPendingReviewMonth,
+            allLedgerTransactions = heavy.allTxs,
+            filteredMonthTransactions = filtered,
+            homeDayGroups = groupTransactionsByDay(filtered, zone),
+            refundedByOriginalId = heavy.refundedByOriginalId,
+            existingTxIds = heavy.existingTxIds,
+            accountsById = heavy.accountsById,
+            categoriesById = heavy.categoriesById,
+            homeSummary = heavy.homeSummary,
+            netWorthSummary = heavy.netWorthSummary,
+            accountGroups = heavy.accountGroups,
+            calendarDayTotals = heavy.calendarDayTotals,
+            selectedDayTransactions = heavy.selectedDayTransactions,
+            statsSummary = heavy.statsSummary,
+            statsPeriodType = ctrl.statsPeriodType,
+            statsIsIncome = ctrl.statsIsIncome,
+            statsAnchorDate = ctrl.statsAnchorDate,
+            prefs = prefs,
+            viewKey = viewKey,
+            errorMessage = err,
+            today = today,
+        )
+    }
+
+    private fun computeHeavy(key: HeavyKey): HeavyProjection {
+        onHeavyRecompute()
+        val global = key.global
+        val activeLedger = resolveActiveLedger(global.ledgers, key.activeLedgerIdPref)
+        val activeLedgerId = activeLedger?.id ?: 0L
+        val scopedMatchesActive = key.scoped.isLoaded && key.scoped.ledgerId == activeLedgerId
+        val allTxs = if (scopedMatchesActive) key.scoped.transactions else emptyList()
+        val ledgerBudgets = if (scopedMatchesActive) key.scoped.budgets else emptyList()
+        val activeAccounts = global.allAccounts.filterNot { it.isArchived }
+        val activeCategories = global.allCategories.filterNot { it.isArchived }
+        val accountsById = global.allAccounts.associateBy { it.id }
+        val categoriesById = global.allCategories.associateBy { it.id }
+
+        val monthStartMs = key.selectedMonth.atDay(1).atStartOfDay(key.zone).toInstant().toEpochMilli()
+        val monthEndMs = key.selectedMonth.plusMonths(1).atDay(1).atStartOfDay(key.zone).toInstant().toEpochMilli()
+        val monthTxs = allTxs.filter { it.occurredAtMs in monthStartMs until monthEndMs }
+        val pendingReviewTxs = allTxs.filter { it.reviewState == TransactionReviewState.REVIEW }
+        val latestPendingReviewMonth = pendingReviewTxs
+            .maxByOrNull { it.occurredAtMs }
+            ?.let { YearMonth.from(Instant.ofEpochMilli(it.occurredAtMs).atZone(key.zone).toLocalDate()) }
+        val weekStart = key.weekStartDay.toDayOfWeek()
+        val selectedDayTxs = allTxs.filter {
+            Instant.ofEpochMilli(it.occurredAtMs).atZone(key.zone).toLocalDate() == key.selectedDate
+        }
+        val statsSummary = computeStatsUseCase.compute(
+            periodType = key.statsPeriodType,
+            anchorDate = key.statsAnchorDate,
+            currentTransactions = allTxs,
+            previousTransactions = allTxs,
+            categories = global.allCategories,
+            budgets = ledgerBudgets,
+            zoneId = key.zone,
+            weekStartsOn = weekStart,
+            monthBudgetStartDay = key.monthBudgetStartDay,
+            today = key.today,
+        )
+
+        return HeavyProjection(
+            isLoaded = key.prefsLoaded && global.isLoaded && scopedMatchesActive,
+            activeLedger = activeLedger,
+            activeLedgerId = activeLedgerId,
+            activeAccounts = activeAccounts,
+            activeCategories = activeCategories,
+            accountsById = accountsById,
+            categoriesById = categoriesById,
+            allTxs = allTxs,
+            ledgerBudgets = ledgerBudgets,
+            monthTxs = monthTxs,
+            pendingReviewCount = pendingReviewTxs.size,
+            latestPendingReviewMonth = latestPendingReviewMonth,
+            refundedByOriginalId = computeRefundedMap(allTxs),
+            existingTxIds = allTxs.mapTo(HashSet(allTxs.size)) { it.id },
+            homeSummary = computeHomeSummary(
+                monthTransactions = monthTxs,
+                budgets = ledgerBudgets,
+                selectedMonth = key.selectedMonth,
+                allTransactions = allTxs,
+                categories = global.allCategories,
+                today = key.today,
+                zoneId = key.zone,
+                monthBudgetStartDay = key.monthBudgetStartDay,
+                weekStartsOn = weekStart,
+            ),
+            netWorthSummary = computeNetWorthSummary(activeAccounts),
+            accountGroups = groupAccountsForDisplay(activeAccounts),
+            calendarDayTotals = computeCalendarDayTotals(allTxs, key.zone),
+            selectedDayTransactions = selectedDayTxs,
+            statsSummary = statsSummary,
+        )
+    }
+}
+
+/**
  * Pure projection assembling [MainUiState] from global Room tables, DataStore prefs, and
  * active-ledger scoped Room streams:
  * - Enforces `scoped.ledgerId == activeLedgerId` on BOTH `transactions` and `budgets`
@@ -164,117 +391,14 @@ internal fun buildMainUiState(
     nowMs: Long,
     zone: ZoneId,
     computeStatsUseCase: ComputeStatsUseCase,
-): MainUiState {
-    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
-    val activeLedger = resolveActiveLedger(global.ledgers, prefs.activeLedgerId)
-    val activeLedgerId = activeLedger?.id ?: 0L
-    val scopedMatchesActive = scoped.isLoaded && scoped.ledgerId == activeLedgerId
-    val allTxs = if (scopedMatchesActive) scoped.transactions else emptyList()
-    val ledgerBudgets = if (scopedMatchesActive) scoped.budgets else emptyList()
-    val activeAccounts = global.allAccounts.filterNot { it.isArchived }
-    val activeCategories = global.allCategories.filterNot { it.isArchived }
-    val accountsById = global.allAccounts.associateBy { it.id }
-    val categoriesById = global.allCategories.associateBy { it.id }
-
-    val monthStartMs = ctrl.selectedMonth.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
-    val monthEndMs = ctrl.selectedMonth.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli()
-    val monthTxs = allTxs.filter { it.occurredAtMs in monthStartMs until monthEndMs }
-    val pendingReviewTxs = allTxs.filter { it.reviewState == TransactionReviewState.REVIEW }
-    val latestPendingReviewMonth = pendingReviewTxs
-        .maxByOrNull { it.occurredAtMs }
-        ?.let { YearMonth.from(Instant.ofEpochMilli(it.occurredAtMs).atZone(zone).toLocalDate()) }
-    val effectiveFilterAccountId = ctrl.filterAccountId?.takeIf { !global.isLoaded || it in accountsById }
-    val effectiveFilterCategoryId = ctrl.filterCategoryId?.takeIf { !global.isLoaded || it in categoriesById }
-    val filter = TransactionFilter(
-        searchQuery = ctrl.searchQuery,
-        kind = ctrl.filterKind,
-        accountId = effectiveFilterAccountId,
-        categoryId = effectiveFilterCategoryId,
-        minCents = ctrl.filterMinCents,
-        maxCents = ctrl.filterMaxCents,
-        reviewState = ctrl.filterReviewState,
-    )
-    val filtered = filterTransactions(monthTxs, filter, categoriesById, accountsById)
-    val weekStart = prefs.weekStartDay.toDayOfWeek()
-    val selectedDayTxs = allTxs.filter {
-        Instant.ofEpochMilli(it.occurredAtMs).atZone(zone).toLocalDate() == ctrl.selectedDate
-    }
-
-    val statsSummary = computeStatsUseCase.compute(
-        periodType = ctrl.statsPeriodType,
-        anchorDate = ctrl.statsAnchorDate,
-        currentTransactions = allTxs,
-        previousTransactions = allTxs,
-        categories = global.allCategories,
-        budgets = ledgerBudgets,
-        zoneId = zone,
-        weekStartsOn = weekStart,
-        monthBudgetStartDay = prefs.monthBudgetStartDay,
-        today = today,
-    )
-
-    val viewKey = composeViewKey(
-        revision = rev + allTxs.size.toLong(),
-        monthKey = ctrl.selectedMonth.toString(),
-        search = ctrl.searchQuery,
-        filterType = ctrl.filterKind?.name,
-        ledgerId = activeLedgerId,
-        privacyMask = prefs.privacyMaskEnabled,
-        nowMs = nowMs,
-        zoneId = zone,
-    )
-
-    return MainUiState(
-        isLoaded = prefsLoaded && global.isLoaded && scopedMatchesActive,
-        ledgers = global.ledgers,
-        activeLedger = activeLedger,
-        accounts = activeAccounts,
-        allAccounts = global.allAccounts,
-        categories = activeCategories,
-        allCategories = global.allCategories,
-        budgets = ledgerBudgets,
-        recurringRules = global.recurringRules,
-        importBatches = global.importBatches,
-        selectedMonth = ctrl.selectedMonth,
-        selectedDate = ctrl.selectedDate,
-        searchQuery = ctrl.searchQuery,
-        filterKind = ctrl.filterKind,
-        filterAccountId = effectiveFilterAccountId,
-        filterCategoryId = effectiveFilterCategoryId,
-        filterMinCents = ctrl.filterMinCents,
-        filterMaxCents = ctrl.filterMaxCents,
-        filterReviewState = ctrl.filterReviewState,
-        pendingReviewCount = pendingReviewTxs.size,
-        latestPendingReviewMonth = latestPendingReviewMonth,
-        allLedgerTransactions = allTxs,
-        filteredMonthTransactions = filtered,
-        homeDayGroups = groupTransactionsByDay(filtered, zone),
-        refundedByOriginalId = computeRefundedMap(allTxs),
-        existingTxIds = allTxs.mapTo(HashSet(allTxs.size)) { it.id },
-        accountsById = accountsById,
-        categoriesById = categoriesById,
-        homeSummary = computeHomeSummary(
-            monthTransactions = monthTxs,
-            budgets = ledgerBudgets,
-            selectedMonth = ctrl.selectedMonth,
-            allTransactions = allTxs,
-            categories = global.allCategories,
-            today = today,
-            zoneId = zone,
-            monthBudgetStartDay = prefs.monthBudgetStartDay,
-            weekStartsOn = weekStart,
-        ),
-        netWorthSummary = computeNetWorthSummary(activeAccounts),
-        accountGroups = groupAccountsForDisplay(activeAccounts),
-        calendarDayTotals = computeCalendarDayTotals(allTxs, zone),
-        selectedDayTransactions = selectedDayTxs,
-        statsSummary = statsSummary,
-        statsPeriodType = ctrl.statsPeriodType,
-        statsIsIncome = ctrl.statsIsIncome,
-        statsAnchorDate = ctrl.statsAnchorDate,
-        prefs = prefs,
-        viewKey = viewKey,
-        errorMessage = err,
-        today = today,
-    )
-}
+): MainUiState = MainUiStateProjector(computeStatsUseCase).project(
+    global = global,
+    prefs = prefs,
+    prefsLoaded = prefsLoaded,
+    scoped = scoped,
+    ctrl = ctrl,
+    rev = rev,
+    err = err,
+    nowMs = nowMs,
+    zone = zone,
+)

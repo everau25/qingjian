@@ -184,7 +184,7 @@ fun AccountDetailScreen(
                                 toAccount = tx.toAccountId?.let { state.accountsById[it] },
                                 zoneId = viewModel.zoneId,
                                 privacyMask = privacyMask,
-                                refundedCents = state.refundedByOriginalId[tx.id] ?: 0L,
+                                refundedCents = accountDetail.refundedByOriginalId[tx.id] ?: 0L,
                                 isOrphanedRefund = isOrphan,
                                 showFullDate = true,
                                 onClick = { onEditTx(tx.id) },

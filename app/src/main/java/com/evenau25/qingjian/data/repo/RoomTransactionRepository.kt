@@ -55,6 +55,20 @@ class RoomTransactionRepository(
     override suspend fun sumLinkedRefunds(originalTxId: Long): Long =
         dao.sumLinkedRefunds(originalTxId)
 
+    override suspend fun sumLinkedRefundsByOriginalIds(originalTxIds: Collection<Long>): Map<Long, Long> {
+        if (originalTxIds.isEmpty()) return emptyMap()
+        val distinctIds = originalTxIds.distinct()
+        val result = LinkedHashMap<Long, Long>(distinctIds.size)
+        for (chunk in distinctIds.chunked(500)) {
+            for (row in dao.sumLinkedRefundsByOriginalIds(chunk)) {
+                if (row.totalRefundedCents > 0L) {
+                    result[row.originalTxId] = row.totalRefundedCents
+                }
+            }
+        }
+        return result
+    }
+
     override suspend fun hasAnyForAccount(accountId: Long): Boolean =
         dao.hasAnyForAccount(accountId)
 

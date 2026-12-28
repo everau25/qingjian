@@ -388,4 +388,70 @@ class AccountDetailBug030aPropertyTest {
             // Overflow guard on extreme Long inputs never throws ArithmeticException.
             safeReconcileDiffCents(Long.MAX_VALUE, -1L).shouldBeNull()
         }
+
+    @Test
+    fun `P2-2 AccountDetailScreen binds cross-ledger accountDetail refundedByOriginalId instead of active-ledger state map`() {
+        val current: java.io.File? = java.io.File(System.getProperty("user.dir") ?: ".").canonicalFile
+        val repoRoot = generateSequence(current) { it.parentFile }.firstNotNullOfOrNull { dir ->
+            when {
+                java.io.File(dir, "settings.gradle.kts").isFile && java.io.File(dir, "app/build.gradle.kts").isFile -> dir
+                java.io.File(dir, "qingjian/settings.gradle.kts").isFile &&
+                    java.io.File(dir, "qingjian/app/build.gradle.kts").isFile -> java.io.File(dir, "qingjian")
+                else -> null
+            }
+        } ?: error("Unable to locate qingjian repository root")
+
+        val screenSrc = java.io.File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/assets/AccountDetailScreen.kt",
+        ).readText(Charsets.UTF_8)
+        screenSrc.contains("accountDetail.refundedByOriginalId[tx.id]").shouldBeTrue()
+        screenSrc.contains("state.refundedByOriginalId[tx.id]").shouldBeFalse()
+
+        // Behavioral verification: secondary-ledger expense on account 1 refunded across same AND another account.
+        runTest {
+            val secondaryLedgerExpense = sampleTx(
+                id = 501L,
+                ledgerId = 2L,
+                accountId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 10_000L,
+            )
+            val sameAccountPartialRefund = sampleTx(
+                id = 502L,
+                ledgerId = 2L,
+                accountId = 1L,
+                type = TransactionKind.REFUND,
+                amountCents = 2_500L,
+                refundOfId = 501L,
+            )
+            val crossAccountPartialRefund = sampleTx(
+                id = 503L,
+                ledgerId = 2L,
+                accountId = 9L,
+                type = TransactionKind.REFUND,
+                amountCents = 1_500L,
+                refundOfId = 501L,
+            )
+            val unrefundedExpense = sampleTx(
+                id = 504L,
+                ledgerId = 1L,
+                accountId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 3_000L,
+            )
+            val txRepo = FakeTxRepo(
+                listOf(
+                    secondaryLedgerExpense,
+                    sameAccountPartialRefund,
+                    crossAccountPartialRefund,
+                    unrefundedExpense,
+                ),
+            )
+            val account1Txs = listOf(secondaryLedgerExpense, sameAccountPartialRefund, unrefundedExpense)
+            val resolved = resolveAccountDetailTransactions(account1Txs, txRepo)
+            resolved.refundedByOriginalId[501L] shouldBe 4_000L
+            resolved.refundedByOriginalId[504L].shouldBeNull()
+        }
+    }
 }

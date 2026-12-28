@@ -202,13 +202,14 @@ class LedgerViewModel(
         errorMessage = errorMessage,
         upstreamFailed = upstreamFailed,
     ) {
+        val projector = MainUiStateProjector(data.computeStatsUseCase)
         combine(
             activeLedgerFlow,
             ledgerScopedFlow,
             controls,
             combine(revision, nowMsFlow, ::Pair),
         ) { (global, prefs, prefsLoaded), scoped, ctrl, (rev, nowMs) ->
-            buildMainUiState(
+            projector.project(
                 global = global,
                 prefs = prefs,
                 prefsLoaded = prefsLoaded,
@@ -218,7 +219,6 @@ class LedgerViewModel(
                 err = null,
                 nowMs = nowMs,
                 zone = data.clock.zoneId(),
-                computeStatsUseCase = data.computeStatsUseCase,
             )
         }
     }

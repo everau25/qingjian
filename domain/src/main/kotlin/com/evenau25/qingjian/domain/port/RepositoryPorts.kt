@@ -99,6 +99,15 @@ interface TransactionRepositoryPort {
     suspend fun getByImportBatch(batchId: Long): List<Transaction>
     suspend fun getLinkedRefunds(originalTxId: Long): List<Transaction>
     suspend fun sumLinkedRefunds(originalTxId: Long): Long
+    suspend fun sumLinkedRefundsByOriginalIds(originalTxIds: Collection<Long>): Map<Long, Long> {
+        if (originalTxIds.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<Long, Long>(originalTxIds.size)
+        for (id in originalTxIds) {
+            val sum = sumLinkedRefunds(id)
+            if (sum > 0L) result[id] = sum
+        }
+        return result
+    }
     suspend fun hasAnyForAccount(accountId: Long): Boolean
     suspend fun existsRecurringOccurrence(ruleId: Long, dueEpochDay: Long): Boolean
     suspend fun findByExternalTxId(externalTxId: String): List<Transaction>

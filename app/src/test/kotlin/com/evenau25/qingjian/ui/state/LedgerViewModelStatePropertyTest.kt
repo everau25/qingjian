@@ -679,4 +679,74 @@ class LedgerViewModelStatePropertyTest {
                 coldState.filterCategoryId shouldBe deletedCatId
             }
         }
+
+    @Test
+    fun `P2-2 LedgerViewModel uses MainUiStateProjector so search and filter changes do not recompute heavy stats`() {
+        val current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        val repoRoot = generateSequence(current) { it.parentFile }.firstNotNullOfOrNull { dir ->
+            when {
+                File(dir, "settings.gradle.kts").isFile && File(dir, "app/build.gradle.kts").isFile -> dir
+                File(dir, "qingjian/settings.gradle.kts").isFile &&
+                    File(dir, "qingjian/app/build.gradle.kts").isFile -> File(dir, "qingjian")
+                else -> null
+            }
+        } ?: error("Unable to locate qingjian repository root")
+
+        val vmSrc = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/state/LedgerViewModel.kt",
+        ).readText(Charsets.UTF_8)
+        vmSrc shouldContain "MainUiStateProjector("
+
+        var heavyCalls = 0
+        val projector = MainUiStateProjector(
+            computeStatsUseCase = computeStats,
+            onHeavyRecompute = { heavyCalls++ },
+        )
+        val ledger = sampleLedger(id = 1L, isDefault = true)
+        val txCoffee = sampleExpense(id = 11L, ledgerId = 1L, cents = 2_800L).copy(merchant = "瑞幸咖啡")
+        val txTea = sampleExpense(id = 12L, ledgerId = 1L, cents = 1_600L).copy(merchant = "霸王茶姬")
+        val global = GlobalSnapshot(
+            ledgers = listOf(ledger),
+            allAccounts = emptyList(),
+            allCategories = emptyList(),
+            recurringRules = emptyList(),
+            importBatches = emptyList(),
+            isLoaded = true,
+        )
+        val scoped = LedgerScopedSnapshot(
+            ledgerId = 1L,
+            transactions = listOf(txCoffee, txTea),
+            budgets = emptyList(),
+            isLoaded = true,
+        )
+        val baseCtrl = UiControls(
+            selectedMonth = YearMonth.of(2026, 12),
+            selectedDate = today,
+            statsAnchorDate = today,
+        )
+        val basePrefs = AppPreferences(activeLedgerId = 1L)
+
+        // 1. Initial frame computes heavy stats once.
+        val s0 = projector.project(global, basePrefs, true, scoped, baseCtrl, 0L, null, nowMs, zone)
+        heavyCalls shouldBe 1
+        s0.filteredMonthTransactions shouldHaveSize 2
+
+        // 2. Typing search keystrokes, toggling filters, toggling statsIsIncome or privacyMask MUST hit cache (0 recomputes).
+        val s1 = projector.project(global, basePrefs, true, scoped, baseCtrl.copy(searchQuery = "瑞"), 0L, null, nowMs, zone)
+        val s2 = projector.project(global, basePrefs, true, scoped, baseCtrl.copy(searchQuery = "瑞幸"), 0L, null, nowMs, zone)
+        val s3 = projector.project(global, basePrefs, true, scoped, baseCtrl.copy(filterMinCents = 2_000L), 0L, null, nowMs, zone)
+        val s4 = projector.project(global, basePrefs.copy(privacyMaskEnabled = true), true, scoped, baseCtrl.copy(statsIsIncome = true), 1L, null, nowMs, zone)
+        heavyCalls shouldBe 1
+        s1.filteredMonthTransactions.map { it.id } shouldBe listOf(11L)
+        s2.filteredMonthTransactions.map { it.id } shouldBe listOf(11L)
+        s3.filteredMonthTransactions.map { it.id } shouldBe listOf(11L)
+        s4.filteredMonthTransactions shouldHaveSize 2
+        s4.statsIsIncome.shouldBeTrue()
+        s4.prefs.privacyMaskEnabled.shouldBeTrue()
+
+        // 3. Changing selectedMonth or underlying transactions invalidates heavy cache cleanly.
+        projector.project(global, basePrefs, true, scoped, baseCtrl.copy(selectedMonth = YearMonth.of(2026, 11)), 1L, null, nowMs, zone)
+        heavyCalls shouldBe 2
+    }
 }

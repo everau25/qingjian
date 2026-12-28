@@ -8,6 +8,7 @@ package com.evenau25.qingjian.ui.assets
 
 import androidx.compose.runtime.Immutable
 import com.evenau25.qingjian.core.bookkeeping.AccountType
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.ui.state.formatSignedDisplayMoney
@@ -18,11 +19,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
 
-/** Atomic account-ledger snapshot combining cross-ledger transactions with verified refund parent IDs. */
+/** Atomic account-ledger snapshot combining cross-ledger transactions with verified refund metadata. */
 @Immutable
 data class AccountDetailTransactions(
     val transactions: List<Transaction> = emptyList(),
     val existingRefundParentIds: Set<Long> = emptySet(),
+    val refundedByOriginalId: Map<Long, Long> = emptyMap(),
 )
 
 /** Semantic financial direction for reconciliation delta display. */
@@ -99,12 +101,25 @@ internal suspend fun resolveExistingRefundParentIds(
     return existing
 }
 
+internal suspend fun resolveAccountRefundedByOriginalId(
+    accountTransactions: List<Transaction>,
+    txRepo: TransactionRepositoryPort,
+): Map<Long, Long> {
+    if (accountTransactions.isEmpty()) return emptyMap()
+    val expenseIds = accountTransactions.mapNotNull { tx ->
+        if (tx.type == TransactionKind.EXPENSE && tx.refundOfId == null) tx.id else null
+    }
+    if (expenseIds.isEmpty()) return emptyMap()
+    return txRepo.sumLinkedRefundsByOriginalIds(expenseIds)
+}
+
 internal suspend fun resolveAccountDetailTransactions(
     accountTransactions: List<Transaction>,
     txRepo: TransactionRepositoryPort,
 ): AccountDetailTransactions = AccountDetailTransactions(
     transactions = accountTransactions,
     existingRefundParentIds = resolveExistingRefundParentIds(accountTransactions, txRepo),
+    refundedByOriginalId = resolveAccountRefundedByOriginalId(accountTransactions, txRepo),
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
