@@ -435,6 +435,8 @@ private fun computeDayTotals(transactions: List<Transaction>): DayTotals {
         netExpenseCents = grossExp.subtract(refunded).max(BigInteger.ZERO).clampLong(),
         totalIncomeCents = income.clampLong(),
         count = transactions.size,
+        grossExpenseCents = grossExp.clampLong(),
+        refundedCents = refunded.clampLong(),
     )
 }
 

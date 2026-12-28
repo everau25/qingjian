@@ -6,9 +6,15 @@
  */
 package com.evenau25.qingjian.ui
 
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.Transaction
+import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.pbt.runBugProperty
 import com.evenau25.qingjian.ui.calendar.calendarHeatTintAlpha
+import com.evenau25.qingjian.ui.calendar.computeCalendarMonthTotals
 import com.evenau25.qingjian.ui.calendar.resolveCalendarHeatLevel
+import com.evenau25.qingjian.ui.state.computeCalendarDayTotals
+import com.evenau25.qingjian.ui.state.computeHomeSummary
 import com.evenau25.qingjian.ui.components.RootShieldVisualState
 import com.evenau25.qingjian.ui.components.computeMonotoneCubicSlopes
 import com.evenau25.qingjian.ui.components.resolveRootShieldVisualState
@@ -25,9 +31,12 @@ import io.kotest.matchers.ints.shouldBeLessThanOrEqual
 import io.kotest.matchers.shouldBe
 import io.kotest.property.Arb
 import io.kotest.property.Exhaustive
+import io.kotest.property.arbitrary.bind
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.choice
+import io.kotest.property.arbitrary.enum
 import io.kotest.property.arbitrary.float
+import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.list
 import io.kotest.property.arbitrary.long
 import io.kotest.property.arbitrary.of
@@ -36,6 +45,9 @@ import io.kotest.property.checkAll
 import io.kotest.property.exhaustive.boolean
 import io.kotest.property.exhaustive.collection
 import org.junit.Test
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -282,5 +294,98 @@ class StatsAndCalendarVisualPolicyPropertyTest {
         val h01 = -2f * t3 + 3f * t2
         val h11 = t3 - t2
         return h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1
+    }
+
+    @Test
+    fun `P0-3 calendar monthly totals match HomeSummary across cross-day refunds and mixed transactions`() = runBugProperty(
+        bugId = "P0-3",
+        testName = "calendar_month_totals_match_home_summary_with_cross_day_refunds",
+    ) { config ->
+        val zone = ZoneId.of("Asia/Shanghai")
+        val targetMonth = YearMonth.of(2026, 12)
+        fun tx(
+            id: Long,
+            date: LocalDate,
+            kind: TransactionKind,
+            amountCents: Long,
+            reviewState: TransactionReviewState = TransactionReviewState.POSTED,
+        ): Transaction = Transaction(
+            id = id,
+            uid = "tx-$id",
+            ledgerId = 1L,
+            type = kind,
+            amountCents = amountCents,
+            occurredAtMs = date.atTime(12, 0).atZone(zone).toInstant().toEpochMilli(),
+            reviewState = reviewState,
+        )
+
+        // Concrete bug regression: Dec 10 expense ¥200 + Dec 12 full refund ¥200 -> month expense & balance MUST be 0!
+        val crossDayFullRefund = listOf(
+            tx(1L, LocalDate.of(2026, 12, 10), TransactionKind.EXPENSE, 20_000L),
+            tx(2L, LocalDate.of(2026, 12, 12), TransactionKind.REFUND, 20_000L),
+        )
+        val crossDayTotalsMap = computeCalendarDayTotals(crossDayFullRefund, zone)
+        crossDayTotalsMap[LocalDate.of(2026, 12, 10)]!!.netExpenseCents shouldBe 20_000L
+        crossDayTotalsMap[LocalDate.of(2026, 12, 12)]!!.netExpenseCents shouldBe 0L
+        val crossDayMonth = computeCalendarMonthTotals(targetMonth, crossDayTotalsMap)
+        crossDayMonth.expenseCents shouldBe 0L
+        crossDayMonth.incomeCents shouldBe 0L
+        crossDayMonth.balanceCents shouldBe 0L
+
+        // Partial cross-day refund on a day with smaller spend: 200 + 30 - 80 = 150.
+        val crossDayPartial = listOf(
+            tx(1L, LocalDate.of(2026, 12, 10), TransactionKind.EXPENSE, 20_000L),
+            tx(2L, LocalDate.of(2026, 12, 12), TransactionKind.EXPENSE, 3_000L),
+            tx(3L, LocalDate.of(2026, 12, 12), TransactionKind.REFUND, 8_000L),
+        )
+        computeCalendarMonthTotals(targetMonth, computeCalendarDayTotals(crossDayPartial, zone)).expenseCents shouldBe 15_000L
+
+        // Cross-month refund with zero expenses in target month clamps cleanly to 0.
+        val crossMonthRefund = listOf(
+            tx(1L, LocalDate.of(2026, 11, 30), TransactionKind.EXPENSE, 20_000L),
+            tx(2L, LocalDate.of(2026, 12, 2), TransactionKind.REFUND, 20_000L),
+        )
+        val crossMonthResult = computeCalendarMonthTotals(targetMonth, computeCalendarDayTotals(crossMonthRefund, zone))
+        crossMonthResult.expenseCents shouldBe 0L
+        crossMonthResult.balanceCents shouldBe 0L
+
+        // Property invariant: for arbitrary transaction mixes across target & neighbor months,
+        // computeCalendarMonthTotals MUST match computeHomeSummary cent-for-cent!
+        val specArb = Arb.bind(
+            Arb.int(1..31),
+            Arb.boolean(),
+            Arb.enum<TransactionKind>(),
+            Arb.long(1L..500_000L),
+            Arb.boolean(),
+        ) { day, inTargetMonth, kind, amount, isPosted ->
+            val month = if (inTargetMonth) targetMonth else targetMonth.minusMonths(1)
+            val date = month.atDay(day.coerceAtMost(month.lengthOfMonth()))
+            Triple(date, kind, amount to if (isPosted) TransactionReviewState.POSTED else TransactionReviewState.REVIEW)
+        }
+        checkAll(config, Arb.list(specArb, 0..30)) { specs ->
+            val allTxs = specs.mapIndexed { idx, (date, kind, amtAndState) ->
+                tx(idx.toLong() + 1L, date, kind, amtAndState.first, amtAndState.second)
+            }
+            val monthTxs = allTxs.filter {
+                val d = java.time.Instant.ofEpochMilli(it.occurredAtMs).atZone(zone).toLocalDate()
+                d.year == targetMonth.year && d.monthValue == targetMonth.monthValue
+            }
+            val dayTotals = computeCalendarDayTotals(allTxs, zone)
+            val calMonth = computeCalendarMonthTotals(targetMonth, dayTotals)
+            val homeSummary = computeHomeSummary(
+                monthTransactions = monthTxs,
+                budgets = emptyList(),
+                selectedMonth = targetMonth,
+                allTransactions = allTxs,
+                zoneId = zone,
+            )
+            calMonth.expenseCents shouldBe homeSummary.netExpenseCents
+            calMonth.incomeCents shouldBe homeSummary.totalIncomeCents
+            calMonth.balanceCents shouldBe homeSummary.netBalanceCents
+            // Per-day cell netExpenseCents stays non-negative for calendar grid rendering.
+            dayTotals.values.forEach { day ->
+                (day.netExpenseCents >= 0L).shouldBeTrue()
+            }
+        }
     }
 }

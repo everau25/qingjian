@@ -58,6 +58,8 @@ data class DayTotals(
     val netExpenseCents: Long = 0L,
     val totalIncomeCents: Long = 0L,
     val count: Int = 0,
+    val grossExpenseCents: Long = netExpenseCents,
+    val refundedCents: Long = 0L,
 )
 
 /** Logical group of accounts displayed on the Assets tab. */

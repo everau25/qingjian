@@ -84,22 +84,27 @@ internal fun computeCalendarMonthTotals(
     month: YearMonth,
     totalsByDate: Map<LocalDate, DayTotals>,
 ): CalendarMonthTotals {
-    var expense = BigInteger.ZERO
+    var grossExpense = BigInteger.ZERO
+    var refunded = BigInteger.ZERO
     var income = BigInteger.ZERO
     var maxDayExpense = 0L
     for ((date, day) in totalsByDate) {
         if (date.year != month.year || date.monthValue != month.monthValue) continue
-        val dayExp = day.netExpenseCents.coerceAtLeast(0L)
+        val dayGross = day.grossExpenseCents.coerceAtLeast(0L)
+        val dayRefund = day.refundedCents.coerceAtLeast(0L)
+        val dayNetExp = day.netExpenseCents.coerceAtLeast(0L)
         val dayInc = day.totalIncomeCents.coerceAtLeast(0L)
-        expense = expense.add(BigInteger.valueOf(dayExp))
+        grossExpense = grossExpense.add(BigInteger.valueOf(dayGross))
+        refunded = refunded.add(BigInteger.valueOf(dayRefund))
         income = income.add(BigInteger.valueOf(dayInc))
-        if (dayExp > maxDayExpense) maxDayExpense = dayExp
+        if (dayNetExp > maxDayExpense) maxDayExpense = dayNetExp
     }
+    val netExpense = grossExpense.subtract(refunded).max(BigInteger.ZERO)
     val maxLong = BigInteger.valueOf(Long.MAX_VALUE)
     val minLong = BigInteger.valueOf(Long.MIN_VALUE)
-    val expLong = expense.min(maxLong).toLong()
+    val expLong = netExpense.min(maxLong).toLong()
     val incLong = income.min(maxLong).toLong()
-    val balLong = income.subtract(expense).max(minLong).min(maxLong).toLong()
+    val balLong = income.subtract(netExpense).max(minLong).min(maxLong).toLong()
     return CalendarMonthTotals(
         expenseCents = expLong,
         incomeCents = incLong,
