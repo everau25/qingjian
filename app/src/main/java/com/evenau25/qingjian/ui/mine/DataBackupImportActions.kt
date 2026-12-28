@@ -25,6 +25,8 @@ import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.toCoreSource
 import com.evenau25.qingjian.domain.port.LedgerRepositoryPort
+import com.evenau25.qingjian.ui.add.AddDraftStore
+import com.evenau25.qingjian.ui.add.AddSheetDraftStorage
 import com.evenau25.qingjian.ui.components.DurableOperationGate
 import com.evenau25.qingjian.ui.components.openTruncatingOutputStream
 import kotlinx.coroutines.Dispatchers
@@ -116,7 +118,13 @@ internal object DataBackupImportActions {
         }
     }
 
-    suspend fun restoreBackup(data: QingJianDataLayer?, decoded: DecodedBackup): String {
+    suspend fun restoreBackup(
+        data: QingJianDataLayer?,
+        decoded: DecodedBackup,
+        draftStorage: AddSheetDraftStorage = AddDraftStore,
+        onClearFilters: () -> Unit = {},
+        onRefreshUi: () -> Unit = {},
+    ): String {
         val layer = data ?: error("数据库未就绪")
         val prefsBefore = layer.preferencesRepository.awaitLoaded()
         val prevActiveUid = prefsBefore.activeLedgerId
@@ -138,7 +146,23 @@ internal object DataBackupImportActions {
             previousAutoCaptureLedgerUid = prevAutoCaptureUid,
         )
         layer.rescheduleAllAlarms()
+        clearTransientStateAfterRestore(
+            draftStorage = draftStorage,
+            onClearFilters = onClearFilters,
+            onRefreshUi = onRefreshUi,
+        )
         return "恢复完成：${summary.transactionCount} 笔账单、${summary.accountCount} 个账户"
+    }
+
+    /** Clears stale in-memory entry draft and active Home filters once full restore commits. */
+    internal fun clearTransientStateAfterRestore(
+        draftStorage: AddSheetDraftStorage = AddDraftStore,
+        onClearFilters: () -> Unit = {},
+        onRefreshUi: () -> Unit = {},
+    ) {
+        draftStorage.clear()
+        onClearFilters()
+        onRefreshUi()
     }
 
     /**

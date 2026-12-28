@@ -9,10 +9,20 @@ package com.evenau25.qingjian.ui.mine
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
+import com.evenau25.qingjian.core.bookkeeping.DecodedBackup
+import com.evenau25.qingjian.core.bookkeeping.QingJianBackupSnapshot
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.data.prefs.AppPreferencesRepository
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.port.LedgerRepositoryPort
+import com.evenau25.qingjian.ui.add.AddDraftStore
+import com.evenau25.qingjian.ui.add.SavedAddDraft
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.nulls.shouldBeNull
+import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
+import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -147,5 +157,99 @@ class BackupRestorePrefRemapTest {
 
         prefsRepo.current.activeLedgerId shouldBe 0L
         prefsRepo.current.autoCaptureLedgerId shouldBe 302L
+    }
+
+    @Test
+    fun `P1-16 full backup restore wires durable draft clearing and home filter reset`() {
+        val repoRoot = locateRepoRoot()
+        val actionsSrc = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/mine/DataBackupImportActions.kt",
+        ).readText(Charsets.UTF_8)
+        val screenSrc = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/mine/DataBackupImportScreen.kt",
+        ).readText(Charsets.UTF_8)
+
+        actionsSrc shouldContain "AddDraftStore"
+        actionsSrc shouldContain "clearTransientStateAfterRestore"
+        screenSrc shouldContain "viewModel::clearFilters"
+    }
+
+    @Test
+    fun `P1-16 clearTransientStateAfterRestore wipes draft and resets filters while failed restore preserves them`() =
+        runTest {
+            val staleDraft = SavedAddDraft(
+                kind = TransactionKind.EXPENSE,
+                amountCents = 4_500L,
+                categoryId = 9L,
+                accountId = 4L,
+                toAccountId = null,
+                ledgerId = 2L,
+                refundOfId = null,
+                merchant = "旧账本草稿",
+                note = "未保存",
+                occurredAtMs = 1_760_000_000_000L,
+            )
+            AddDraftStore.save(staleDraft)
+            try {
+                // 1. Failed restore (null data layer) must NOT clear draft or active Home filters.
+                var clearFiltersCalls = 0
+                var refreshCalls = 0
+                val emptySnapshot = DecodedBackup.QingJian(
+                    QingJianBackupSnapshot(
+                        exportedAtMs = 1_760_000_000_000L,
+                        appVersion = "1.3.0",
+                    ),
+                )
+                val failed = runCatching {
+                    DataBackupImportActions.restoreBackup(
+                        data = null,
+                        decoded = emptySnapshot,
+                        draftStorage = AddDraftStore,
+                        onClearFilters = { clearFiltersCalls += 1 },
+                        onRefreshUi = { refreshCalls += 1 },
+                    )
+                }
+                failed.isFailure.shouldBeTrue()
+                AddDraftStore.peek().shouldNotBeNull() shouldBe staleDraft
+                clearFiltersCalls shouldBe 0
+                refreshCalls shouldBe 0
+
+                // 2. Successful restore finalization clears AddDraftStore, clears filters, and refreshes UI in order.
+                val order = mutableListOf<String>()
+                DataBackupImportActions.clearTransientStateAfterRestore(
+                    draftStorage = AddDraftStore,
+                    onClearFilters = {
+                        clearFiltersCalls += 1
+                        order += "clearFilters"
+                    },
+                    onRefreshUi = {
+                        refreshCalls += 1
+                        order += "refresh"
+                    },
+                )
+                AddDraftStore.peek().shouldBeNull()
+                clearFiltersCalls shouldBe 1
+                refreshCalls shouldBe 1
+                order shouldBe listOf("clearFilters", "refresh")
+            } finally {
+                AddDraftStore.clear()
+            }
+        }
+
+    private fun locateRepoRoot(): File {
+        var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        while (current != null) {
+            if (File(current, "settings.gradle.kts").isFile && File(current, "app/build.gradle.kts").isFile) {
+                return current
+            }
+            val child = File(current, "qingjian")
+            if (File(child, "settings.gradle.kts").isFile && File(child, "app/build.gradle.kts").isFile) {
+                return child
+            }
+            current = current.parentFile
+        }
+        error("Unable to locate qingjian repository root from user.dir=${System.getProperty("user.dir")}")
     }
 }

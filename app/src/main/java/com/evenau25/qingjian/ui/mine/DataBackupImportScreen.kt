@@ -362,9 +362,18 @@ fun DataBackupImportScreen(
                             DataBackupImportActions.gate.runExclusive(
                                 appScope = app.applicationScope,
                                 uiScope = scope,
-                                work = { DataBackupImportActions.restoreBackup(data, target) },
+                                work = {
+                                    DataBackupImportActions.restoreBackup(
+                                        data = data,
+                                        decoded = target,
+                                        onClearFilters = viewModel::clearFilters,
+                                        onRefreshUi = viewModel::refresh,
+                                    )
+                                },
                                 onUiResult = { res ->
-                                    viewModel.refresh()
+                                    if (res.isFailure) {
+                                        viewModel.refresh()
+                                    }
                                     snackbar.showSnackbar(res.getOrElse { "恢复失败：${it.message}" })
                                 },
                             )
