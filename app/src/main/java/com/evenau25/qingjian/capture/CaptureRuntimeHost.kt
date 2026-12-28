@@ -87,6 +87,9 @@ interface CaptureRuntimeHost {
     val manualDebugRecorder: ManualDebugRecorder?
         get() = null
 
+    val pendingOverlayDedup: PendingOverlayDedupCoordinator?
+        get() = null
+
     val notificationSmallIconRes: Int
         get() = android.R.drawable.ic_menu_agenda
 

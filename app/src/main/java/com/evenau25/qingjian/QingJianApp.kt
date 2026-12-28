@@ -16,6 +16,7 @@ import com.evenau25.qingjian.capture.CaptureDiagnosticSink
 import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
 import com.evenau25.qingjian.capture.PaymentRecognitionQueue
+import com.evenau25.qingjian.capture.PendingOverlayDedupCoordinator
 import com.evenau25.qingjian.capture.RecognitionLiveUpdate
 import com.evenau25.qingjian.data.AndroidClockPort
 import com.evenau25.qingjian.data.DataOpenResult
@@ -172,6 +173,8 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
             if (::debugSessionController.isInitialized) debugSessionController.onSessionStopped()
         },
     )
+
+    override val pendingOverlayDedup: PendingOverlayDedupCoordinator = PendingOverlayDedupCoordinator()
 
     private lateinit var debugSessionController: ManualDebugSessionController
 
