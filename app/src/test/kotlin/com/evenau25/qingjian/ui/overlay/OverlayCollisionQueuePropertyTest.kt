@@ -13,6 +13,7 @@ import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.PaymentApps
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.data.prefs.FeedbackStyle
 import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
@@ -38,6 +39,7 @@ import io.kotest.property.arbitrary.map
 import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import org.junit.Test
+import java.io.File
 
 /**
  * Stateful property-based tests for [OverlayQueueCoordinator] covering `BUG-OVERLAY-01`:
@@ -577,4 +579,121 @@ class OverlayCollisionQueuePropertyTest {
                 unlinkedPrefill.reviewState shouldBe TransactionReviewState.POSTED
             }
         }
+
+    @Test
+    fun `P1-22 buildOverlayOverrides never leaks system note into merchant and never double-writes edited input`() =
+        runBugProperty(
+            bugId = "P1-22",
+            testName = "overlay_overrides_merchant_note_no_pollution_or_double_write",
+        ) { config ->
+            val now = 1_760_000_000_000L
+            fun candidateOf(merchant: String, note: String) = PendingCaptureCandidate(
+                eventKey = "ev-p1-22",
+                capture = Capture(Source.NOTIFICATION, "bank_notify:cmb", "raw", now),
+                bill = ParsedBill(2850L, Direction.EXPENSE, merchant, "餐饮美食", now, null, true, "ok", true),
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 2850L,
+                categoryId = 1L,
+                categoryName = "餐饮美食",
+                accountId = 1L,
+                accountName = "招商银行",
+                merchant = merchant,
+                note = note,
+                occurredAtMs = now,
+                timeExplicit = true,
+                reviewState = TransactionReviewState.POSTED,
+            )
+
+            // 1. Pinned regression: blank merchant + system note ("尾号1234"), untouched on save -> merchant MUST stay blank!
+            val sysNoteCand = candidateOf(merchant = "", note = "尾号1234")
+            val untouchedSys = buildOverlayOverrides(
+                candidate = sysNoteCand,
+                selectedType = TransactionKind.EXPENSE,
+                selectedCategoryId = 1L,
+                selectedAccountId = 1L,
+                currentNote = sysNoteCand.merchant.ifBlank { sysNoteCand.note },
+                explicitUserConfirm = true,
+            )
+            untouchedSys.merchant shouldBe ""
+            untouchedSys.note shouldBe "尾号1234"
+
+            // 2. Pinned regression: user edits "星巴克" -> "星巴克请客" -> updates merchant ONLY, never duplicates into note!
+            val starbucksCand = candidateOf(merchant = "星巴克", note = "")
+            val editedStarbucks = buildOverlayOverrides(
+                candidate = starbucksCand,
+                selectedType = TransactionKind.EXPENSE,
+                selectedCategoryId = 1L,
+                selectedAccountId = 1L,
+                currentNote = "星巴克请客",
+                explicitUserConfirm = true,
+            )
+            editedStarbucks.merchant shouldBe "星巴克请客"
+            editedStarbucks.note shouldBe ""
+
+            // 3. Pinned regression: blank merchant + system note ("尾号1234"), user edits to "楼下菜市场" -> preserves distinct note.
+            val editedSys = buildOverlayOverrides(
+                candidate = sysNoteCand,
+                selectedType = TransactionKind.EXPENSE,
+                selectedCategoryId = 1L,
+                selectedAccountId = 1L,
+                currentNote = "楼下菜市场",
+                explicitUserConfirm = true,
+            )
+            editedSys.merchant shouldBe "楼下菜市场"
+            editedSys.note shouldBe "尾号1234"
+
+            // 4. Property check across arbitrary (merchant, note, editedText) pairs.
+            val textArb = Arb.element("", "星巴克", "尾号1234", "疑似账户互转", "星巴克请客", "楼下买菜", "  瑞幸咖啡  ")
+            checkAll(config, textArb, textArb, textArb, Arb.boolean()) { merchant, note, edited, userEdited ->
+                val cand = candidateOf(merchant = merchant, note = note)
+                val initialInput = cand.merchant.ifBlank { cand.note }
+                val input = if (userEdited) edited else initialInput
+                val ov = buildOverlayOverrides(
+                    candidate = cand,
+                    selectedType = TransactionKind.EXPENSE,
+                    selectedCategoryId = 1L,
+                    selectedAccountId = 1L,
+                    currentNote = input,
+                    explicitUserConfirm = true,
+                )
+                val trimmedInput = input.trim()
+                val changed = trimmedInput.isNotEmpty() && trimmedInput != initialInput.trim()
+                if (!changed) {
+                    ov.merchant shouldBe merchant
+                    ov.note shouldBe note
+                } else {
+                    ov.merchant shouldBe trimmedInput
+                    if (ov.note.orEmpty().isNotBlank()) {
+                        (ov.note?.trim() != ov.merchant?.trim()).shouldBeTrue()
+                    }
+                }
+            }
+
+            // 5. LIVE_ONLY dry-run preview must never show floating overlay across all permission/WM combinations.
+            for (style in FeedbackStyle.entries) {
+                for (canDraw in listOf(false, true)) {
+                    for (hasWm in listOf(false, true)) {
+                        val expected = style != FeedbackStyle.LIVE_ONLY && canDraw && hasWm
+                        shouldShowDryRunOverlay(style, canDraw, hasWm) shouldBe expected
+                    }
+                }
+            }
+            val controllerSrc = locateOverlayFeedbackControllerFile().readText(Charsets.UTF_8)
+            val showDryRunBody = controllerSrc.substringAfter("fun showDryRunPreview(").substringBefore("private fun presentOverlay(")
+            showDryRunBody.contains("shouldShowDryRunOverlay(").shouldBeTrue()
+            showDryRunBody.contains("FeedbackStyle.LIVE_ONLY").shouldBeTrue()
+        }
+
+    private fun locateOverlayFeedbackControllerFile(): File {
+        var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        while (current != null) {
+            val direct = File(current, "app/src/main/java/com/evenau25/qingjian/ui/overlay/OverlayFeedbackController.kt")
+            if (direct.isFile) return direct
+            val nested = File(current, "qingjian/app/src/main/java/com/evenau25/qingjian/ui/overlay/OverlayFeedbackController.kt")
+            if (nested.isFile) return nested
+            current = current.parentFile
+        }
+        error("Unable to locate OverlayFeedbackController.kt")
+    }
 }

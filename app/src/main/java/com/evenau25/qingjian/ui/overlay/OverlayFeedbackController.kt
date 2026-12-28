@@ -35,6 +35,13 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Returns true only when dry-run preview is allowed to pop a floating card under [feedbackStyle]. */
+internal fun shouldShowDryRunOverlay(
+    feedbackStyle: FeedbackStyle,
+    canDrawOverlays: Boolean,
+    hasWindowManager: Boolean,
+): Boolean = feedbackStyle != FeedbackStyle.LIVE_ONLY && canDrawOverlays && hasWindowManager
+
 /**
  * Coordinates [FloatingConfirmOverlay] (when `SYSTEM_ALERT_WINDOW` is granted) and Android 16
  * [RecognitionLiveUpdate] notifications, enforcing strict feedback-style preferences and
@@ -165,16 +172,19 @@ class OverlayFeedbackController(
 
     /** Shows a non-destructive preview card and optional Live Update notification without writing DB. */
     fun showDryRunPreview(countdownSec: Int): Boolean {
-        if (Looper.myLooper() == Looper.getMainLooper() && presentation.isOccupiedByRealItem()) {
+        val style = feedbackStyleProvider()
+        if (style != FeedbackStyle.LIVE_ONLY && Looper.myLooper() == Looper.getMainLooper() && presentation.isOccupiedByRealItem()) {
             return false
+        }
+        val now = System.currentTimeMillis()
+        if (style != FeedbackStyle.OVERLAY_ONLY) {
+            liveUpdate.showPreview(privacyMask = privacyMaskProvider())
         }
         val canDraw = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
         val wm = windowManager
-        val now = System.currentTimeMillis()
-        if (feedbackStyleProvider() != FeedbackStyle.OVERLAY_ONLY) {
-            liveUpdate.showPreview(privacyMask = privacyMaskProvider())
+        if (!shouldShowDryRunOverlay(style, canDrawOverlays = canDraw, hasWindowManager = wm != null) || wm == null) {
+            return false
         }
-        if (!canDraw || wm == null) return false
         val sample = PendingCaptureCandidate(
             eventKey = null,
             capture = Capture(Source.OCR, "payment_auto:${PaymentApps.WECHAT}", "演示预览", now),

@@ -318,12 +318,17 @@ internal fun buildOverlayOverrides(
     } else {
         0L
     }
+    val trimmedInput = currentNote.trim()
+    val initialInput = candidate.merchant.ifBlank { candidate.note }.trim()
+    val inputChanged = trimmedInput.isNotEmpty() && trimmedInput != initialInput
+    val resolvedMerchant = if (inputChanged) trimmedInput else candidate.merchant
+    val resolvedNote = if (inputChanged && candidate.note.trim() == trimmedInput) "" else candidate.note
     return CaptureUserOverrides(
         type = effectiveType,
         categoryId = effectiveCategoryId,
         accountId = selectedAccountId,
-        merchant = currentNote.ifBlank { candidate.merchant },
-        note = if (currentNote != candidate.merchant) currentNote else candidate.note,
+        merchant = resolvedMerchant,
+        note = resolvedNote,
         confirmPosted = explicitUserConfirm,
         discountCents = effectiveDiscountCents,
     )

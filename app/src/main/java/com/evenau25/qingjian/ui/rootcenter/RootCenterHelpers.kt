@@ -59,6 +59,13 @@ internal fun dryRunPreviewFeedbackMessage(
     notificationsEnabled: Boolean,
     feedbackStyle: FeedbackStyle,
 ): String {
+    if (feedbackStyle == FeedbackStyle.LIVE_ONLY) {
+        return if (notificationsEnabled) {
+            "当前为仅实况模式，已试发实况通知预览"
+        } else {
+            "当前为仅实况模式，系统通知未开启，请先授予通知权限"
+        }
+    }
     val liveRequested = feedbackStyle != FeedbackStyle.OVERLAY_ONLY
     val liveAvailable = liveRequested && notificationsEnabled
     return when {

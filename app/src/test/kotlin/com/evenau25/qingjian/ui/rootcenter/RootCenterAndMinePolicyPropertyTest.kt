@@ -314,6 +314,18 @@ class RootCenterAndMinePolicyPropertyTest {
                 feedbackStyle = style,
             )
             msg.shouldNotBeBlank()
+            if (style == FeedbackStyle.LIVE_ONLY) {
+                msg shouldContain "仅实况"
+                msg shouldNotContain "未授权悬浮窗"
+                msg shouldNotContain "跳过演示预览"
+                if (notifyEnabled) {
+                    msg shouldContain "已试发实况通知预览"
+                } else {
+                    msg shouldNotContain "已试发实况通知预览"
+                    msg shouldContain "通知"
+                }
+                return@checkAll
+            }
             if (style == FeedbackStyle.OVERLAY_ONLY || !notifyEnabled) {
                 msg shouldNotContain "实况通知预览"
             }
