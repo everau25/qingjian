@@ -23,6 +23,10 @@ data class TransactionIdentity(val scope: String, val value: String)
  * non-conflicting merge, and JSON serialization (zero `org.json` dependency).
  */
 object TransactionIdentities {
+    /** Internal status marker persisted in `transaction_identities` without acting as a dedup lookup key. */
+    const val BANK_CONFIRMED_SCOPE: String = "bank_confirmed"
+    const val BANK_CONFIRMED_VALUE: String = "confirmed"
+
     private val json = Json { ignoreUnknownKeys = false }
 
     private val reservedLabels = Regex(
@@ -51,7 +55,10 @@ object TransactionIdentities {
     private val paymentLabel = Regex("(?:(?<![\\p{L}\\p{N}_])(?:交易号|交易单号))\\s*[:：]?\\s*([A-Za-z0-9][A-Za-z0-9_-]{3,159})")
     private val orderLabel = Regex("(?:(?<![\\p{L}\\p{N}_])(?:订单编号|订单号码|订单号))\\s*[:：]?\\s*([A-Za-z0-9][A-Za-z0-9_-]{3,159})")
 
-    fun validScope(scope: String): Boolean = scope in knownProviderScopes ||
+    fun isInternalMarkerScope(scope: String): Boolean = scope == BANK_CONFIRMED_SCOPE
+
+    fun validScope(scope: String): Boolean = scope == BANK_CONFIRMED_SCOPE ||
+        scope in knownProviderScopes ||
         (scope.startsWith("app:") && scope.length <= 200 &&
             packageName.matches(scope.removePrefix("app:")) &&
             CapturePrivacy.manualPackageAllowed(scope.removePrefix("app:")))

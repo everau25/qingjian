@@ -1514,4 +1514,208 @@ class CapturePipelineAndCrossAppPropertyTest {
                     .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
             }
         }
+
+    @Test
+    fun `P2-3 OCR refund fallback enforces chronological order and remaining refundable capacity`() =
+        runBugProperty(
+            bugId = "P2-3",
+            testName = "ocr_refund_fallback_chronology_and_capacity",
+            iterations = 20,
+        ) { _ ->
+            val baseTs = 1_780_000_000_000L
+            val clock = TestClockPort(baseTs + 7_200_000L)
+            val db = FakeDomainDatabase()
+            val fixture = db.useCases(clock)
+            db.seedBasicLedgerAndCategories()
+            val ledger = db.ledgerRepo.getDefault()!!
+            val wx = db.seedAccount("a_wx", "微信零钱", AccountType.ASSET, 500_000L)
+            val expCat = db.categoryRepo.getFallbackCategory(Direction.EXPENSE)
+
+            // 1. Only a FUTURE expense (+2h after refund) exists -> fallback MUST NOT match future expense!
+            val futureExpense = fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = ledger.id,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 10_000L,
+                    categoryId = expCat?.id,
+                    accountId = wx.id,
+                    merchant = "测试商户",
+                    occurredAtMs = baseTs + 7_200_000L,
+                    origin = "payment_auto:${PaymentApps.WECHAT}",
+                ),
+            )
+            val refundCap = Capture(
+                source = Source.OCR,
+                origin = "shake:${PaymentApps.WECHAT}",
+                text = "退款成功\n原付款金额：¥100.00\n本次退款金额：¥30.00",
+                receivedAt = baseTs,
+            )
+            val refundBill = ParsedBill(
+                amountCents = 7_000L,
+                direction = Direction.EXPENSE,
+                merchant = "测试商户",
+                category = "餐饮美食",
+                occurredAt = baseTs,
+                transactionId = null,
+                reliable = true,
+                reason = "ok",
+                timeExplicit = true,
+                refund = RefundInfo("wechat", 10_000L, 3_000L, mode = "single", refundId = "RF-P23-CHRONO"),
+            )
+            fixture.capture.prepareCandidate(refundCap, refundBill, "p23-future-only", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.Skipped>()
+
+            // 2. Add two past expenses: older (#1, unrefunded) and newer (#2, already fully refunded).
+            val olderRefundable = fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = ledger.id,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 10_000L,
+                    categoryId = expCat?.id,
+                    accountId = wx.id,
+                    merchant = "测试商户",
+                    occurredAtMs = baseTs - 4L * 3_600_000L,
+                    origin = "payment_auto:${PaymentApps.WECHAT}",
+                ),
+            )
+            val newerExhausted = fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = ledger.id,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 10_000L,
+                    categoryId = expCat?.id,
+                    accountId = wx.id,
+                    merchant = "测试商户",
+                    occurredAtMs = baseTs - 3_600_000L,
+                    origin = "payment_auto:${PaymentApps.WECHAT}",
+                ),
+            )
+            fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = ledger.id,
+                    type = TransactionKind.REFUND,
+                    amountCents = 10_000L,
+                    categoryId = expCat?.id,
+                    accountId = wx.id,
+                    merchant = "测试商户",
+                    occurredAtMs = baseTs - 1_800_000L,
+                    refundOfId = newerExhausted.id,
+                ),
+            )
+
+            // Fallback must skip BOTH futureExpense AND newerExhausted, matching olderRefundable!
+            val matched = fixture.capture.prepareCandidate(refundCap, refundBill, "p23-capacity", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+            matched.candidate.refundOfId shouldBe olderRefundable.id
+            (matched.candidate.refundOfId == futureExpense.id).shouldBeFalse()
+            (matched.candidate.refundOfId == newerExhausted.id).shouldBeFalse()
+        }
+
+    @Test
+    fun `P2-3 bank-confirmed status persists across process restart via transaction_identities`() =
+        runBugProperty(
+            bugId = "P2-3",
+            testName = "bank_confirmed_flag_persists_across_restart",
+            iterations = 20,
+        ) { _ ->
+            val baseTs = 1_780_000_000_000L
+            val clock = TestClockPort(baseTs)
+            val db = FakeDomainDatabase()
+            db.seedBasicLedgerAndCategories()
+            val abcCard = db.seedAccount("a_abc", "农行信用卡(1375)", AccountType.LIABILITY, 0L)
+
+            // Process 1: Screen expense booked first (¥100.00), then ABC bank notification confirms real deduction (¥95.00).
+            val fixture1 = db.useCases(clock)
+            val screenCap = Capture(
+                source = Source.OCR,
+                origin = "payment_auto:${PaymentApps.WECHAT}",
+                text = "支付成功\n瑞幸咖啡\n¥100.00\n农业银行信用卡(1375)",
+                receivedAt = baseTs,
+            )
+            val screenBill = ParsedBill(
+                amountCents = 10_000L,
+                direction = Direction.EXPENSE,
+                merchant = "瑞幸咖啡",
+                category = "餐饮美食",
+                occurredAt = baseTs,
+                transactionId = null,
+                reliable = true,
+                reason = "ok",
+                timeExplicit = true,
+            )
+            val ready1 = fixture1.capture.prepareCandidate(screenCap, screenBill, "p23-screen-1", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+            val saved1 = fixture1.capture.commitCandidate(ready1.candidate)
+                .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+            val bankCap = Capture(
+                source = Source.NOTIFICATION,
+                origin = "bank_notify:com.android.bankabc",
+                text = "您尾号为1375的农行信用卡于12月17日14:01发生一笔消费95.00元，已享立减5.00元。",
+                receivedAt = baseTs + 10_000L,
+            )
+            val bankBill = ParsedBill(
+                amountCents = 9_500L,
+                direction = Direction.EXPENSE,
+                merchant = "农业银行信用卡消费",
+                category = "其他",
+                occurredAt = baseTs + 10_000L,
+                transactionId = null,
+                reliable = true,
+                reason = "ok",
+                timeExplicit = true,
+                discountCents = 500L,
+            )
+            val bankMerged = fixture1.capture.prepareCandidate(bankCap, bankBill, "p23-bank-1", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+            bankMerged.existing.transactionId shouldBe saved1.summary.transactionId
+            db.txRepo.getById(saved1.summary.transactionId)!!.accountId shouldBe abcCard.id
+
+            // Verify persisted marker is valid for backup/restore and does not collide across transactions.
+            val persistedIds = db.identityRepo.getByTransactionId(saved1.summary.transactionId)
+            persistedIds.any {
+                it.scope == com.evenau25.qingjian.core.TransactionIdentities.BANK_CONFIRMED_SCOPE &&
+                    com.evenau25.qingjian.core.TransactionIdentities.valid(it)
+            }.shouldBeTrue()
+
+            // Simulate process restart: brand-new useCases/CaptureDedupResolver with empty in-memory maps!
+            val fixture2 = db.useCases(clock)
+
+            // 1. A second bank charge of identical ¥95.00 on the same card 25s later MUST NOT be swallowed!
+            val secondBankSameAmtCap = Capture(
+                source = Source.NOTIFICATION,
+                origin = "bank_notify:com.android.bankabc",
+                text = "您尾号为1375的农行信用卡于12月17日14:02发生一笔消费95.00元。",
+                receivedAt = baseTs + 25_000L,
+            )
+            val secondBankSameAmtBill = ParsedBill(
+                amountCents = 9_500L,
+                direction = Direction.EXPENSE,
+                merchant = "农业银行信用卡消费",
+                category = "其他",
+                occurredAt = baseTs + 25_000L,
+                transactionId = null,
+                reliable = true,
+                reason = "ok",
+                timeExplicit = true,
+            )
+            fixture2.capture.prepareCandidate(secondBankSameAmtCap, secondBankSameAmtBill, "p23-after-restart-same", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+
+            // 2. A second bank charge of lower ¥90.00 (with discount) MUST NOT overwrite the already bank-confirmed ¥95.00 tx!
+            val secondBankLowerCap = Capture(
+                source = Source.NOTIFICATION,
+                origin = "bank_notify:com.android.bankabc",
+                text = "您尾号为1375的农行信用卡于12月17日14:02发生一笔消费90.00元，已享立减5.00元。",
+                receivedAt = baseTs + 28_000L,
+            )
+            val secondBankLowerBill = secondBankSameAmtBill.copy(
+                amountCents = 9_000L,
+                occurredAt = baseTs + 28_000L,
+                discountCents = 500L,
+            )
+            fixture2.capture.prepareCandidate(secondBankLowerCap, secondBankLowerBill, "p23-after-restart-lower", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+            db.txRepo.getById(saved1.summary.transactionId)!!.amountCents shouldBe 9_500L
+        }
 }

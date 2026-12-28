@@ -58,6 +58,7 @@ internal sealed class RefundCommitDecision {
 internal object CapturePipelineSupport {
     const val RECENT_DEDUP_LOOKBACK_MS: Long = 24L * 60L * 60L * 1_000L
     const val REFUND_LOOKBACK_MS: Long = 30L * 24L * 60L * 60L * 1_000L
+    const val REFUND_FUTURE_SKEW_MS: Long = 5L * 60L * 1_000L
 
     suspend fun findExistingByScopedIdentity(
         identities: List<TransactionIdentity>,
@@ -65,6 +66,7 @@ internal object CapturePipelineSupport {
         txRepo: TransactionRepositoryPort,
     ): Transaction? {
         for (id in identities) {
+            if (TransactionIdentities.isInternalMarkerScope(id.scope)) continue
             val txId = TransactionIdentities.lookupScopes(id.scope).firstNotNullOfOrNull { scope ->
                 identityRepo.findTransactionIdByIdentity(scope, id.value)
             } ?: continue
@@ -95,12 +97,25 @@ internal object CapturePipelineSupport {
             sinceMs = (bill.occurredAt - REFUND_LOOKBACK_MS).coerceAtLeast(0L),
             limit = 300,
         )
-        return recent.firstOrNull { tx ->
+        val incomingProvider = Money.resolveProvider(capture.origin)
+        val maxOccurredAtMs = bill.occurredAt + REFUND_FUTURE_SKEW_MS
+        val candidates = recent.filter { tx ->
             tx.type == TransactionKind.EXPENSE &&
                 tx.refundOfId == null &&
+                tx.occurredAtMs <= maxOccurredAtMs &&
                 tx.amountCents == refund.originalAmountCents &&
-                Money.resolveProvider(tx.origin) == Money.resolveProvider(capture.origin)
+                Money.resolveProvider(tx.origin) == incomingProvider
         }
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) return candidates.first()
+
+        val refundedById = txRepo.sumLinkedRefundsByOriginalIds(candidates.map { it.id })
+        fun remainingCents(tx: Transaction): Long =
+            (tx.amountCents - (refundedById[tx.id] ?: 0L)).coerceAtLeast(0L)
+
+        return candidates.firstOrNull { remainingCents(it) >= refund.refundedCents }
+            ?: candidates.firstOrNull { remainingCents(it) > 0L }
+            ?: candidates.first()
     }
 
     suspend fun mergeIdentitiesSafely(

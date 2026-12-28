@@ -13,6 +13,7 @@ import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.Duplicate
 import com.evenau25.qingjian.core.DuplicateDetector
 import com.evenau25.qingjian.core.ParsedBill
+import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.TransferMatchDecision
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
@@ -108,6 +109,22 @@ internal class CaptureDedupResolver(
         /** Legacy pre-v4 note marker read-only guard; new discount reconciliations use structured `discountCents`. */
         const val DISCOUNT_RECONCILE_NOTE_MARKER: String = "·立减¥"
         private const val TRACKED_TX_TTL_MS: Long = 10 * 60_000L
+        private val BANK_CONFIRMED_IDENTITY = TransactionIdentity(
+            scope = TransactionIdentities.BANK_CONFIRMED_SCOPE,
+            value = TransactionIdentities.BANK_CONFIRMED_VALUE,
+        )
+    }
+
+    private suspend fun loadBankConfirmedIds(recentTxs: List<Transaction>): Set<Long> {
+        val confirmed = snapshotTrackedIds(bankConfirmedTxAtMs).toMutableSet()
+        for (tx in recentTxs) {
+            if (tx.id in confirmed) continue
+            if (tx.type != TransactionKind.EXPENSE && tx.type != TransactionKind.INCOME) continue
+            if (identityRepo.getByTransactionId(tx.id).any { it.scope == TransactionIdentities.BANK_CONFIRMED_SCOPE }) {
+                confirmed.add(tx.id)
+            }
+        }
+        return confirmed
     }
 
     private fun snapshotTrackedIds(map: ConcurrentHashMap<Long, Long>): Set<Long> {
@@ -155,7 +172,7 @@ internal class CaptureDedupResolver(
         }
 
         val recentTxs = loadRecentTransactions(capture, bill)
-        val bankConfirmedIds = snapshotTrackedIds(bankConfirmedTxAtMs)
+        val bankConfirmedIds = loadBankConfirmedIds(recentTxs)
         when (
             val cross = CapturePipelineSupport.evaluateCrossAppDedup(
                 capture = capture,
@@ -384,15 +401,22 @@ internal class CaptureDedupResolver(
     ): MergeAttempt {
         val existing = txRepo.getById(existingTxId) ?: return MergeAttempt.TargetDeleted
         if (correctedAmountCents != null) {
+            val alreadyConfirmedInDb = identityRepo.getByTransactionId(existing.id)
+                .any { it.scope == TransactionIdentities.BANK_CONFIRMED_SCOPE }
             if (existing.type != TransactionKind.EXPENSE ||
                 correctedAmountCents !in 1L until existing.amountCents ||
+                alreadyConfirmedInDb ||
                 existing.note.contains(DISCOUNT_RECONCILE_NOTE_MARKER) ||
                 txRepo.getLinkedRefunds(existing.id).isNotEmpty()
             ) {
                 return MergeAttempt.RejectedAllowNew
             }
         }
-        CapturePipelineSupport.mergeIdentitiesSafely(existingTxId, identities, identityRepo)
+        CapturePipelineSupport.mergeIdentitiesSafely(
+            txId = existingTxId,
+            incoming = identities + BANK_CONFIRMED_IDENTITY,
+            identityRepo = identityRepo,
+        )
         val enriched = applyMerchantEnrichment(existingTxId, enrichedMerchant)
         val upgradedAccount = if (upgradeAccountFromIncoming ||
             correctedAmountCents != null ||
