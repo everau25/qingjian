@@ -66,11 +66,12 @@ internal class FloatingConfirmOverlay(
     private var layoutParams: WindowManager.LayoutParams? = null
     private var cardViews: OverlayCardViews? = null
 
-    private var selectedType: TransactionKind = initialOverlayType(candidate)
-    private var selectedCategoryId: Long? = candidate.categoryId
-    private var selectedAccountId: Long? = candidate.accountId
-    private var noteText: String = candidate.merchant.ifBlank { candidate.note }
-    private var expanded: Boolean = false
+    private val editState = OverlayQuickEditState(
+        selectedType = initialOverlayType(candidate),
+        selectedCategoryId = candidate.categoryId,
+        selectedAccountId = candidate.accountId,
+        noteText = candidate.merchant.ifBlank { candidate.note },
+    )
     private var attached: Boolean = false
     private var dragStartY: Float = 0f
     private var dragStartX: Float = 0f
@@ -79,7 +80,7 @@ internal class FloatingConfirmOverlay(
 
     /** True when the user has manually interacted with or expanded this card (or manual mode is on). */
     val isUserInteracting: Boolean
-        get() = expanded || countdown.userPaused
+        get() = editState.expanded || countdown.userPaused
 
     fun show(): Boolean {
         val metrics = windowManager.currentWindowMetrics
@@ -95,7 +96,7 @@ internal class FloatingConfirmOverlay(
             candidate = candidate,
             countdownSec = countdownSec,
             isDryRun = isDryRun,
-            initialNote = noteText,
+            initialNote = editState.noteText,
             maxWidthPx = maxCardWidth,
             onTapCard = { toggleExpanded(true) },
             onIgnore = { dismissWithCallback(notifyDismiss = true) },
@@ -105,6 +106,7 @@ internal class FloatingConfirmOverlay(
             onCommit = { commitNow(explicitUserConfirm = true) },
             onFocusableChange = ::updateFocusable,
         )
+        updateOverlayEditorMaxHeightFromInsets(context, views.editorScrollView, metrics.bounds.height(), metrics.windowInsets)
         cardViews = views
         refreshSummaryTexts()
 
@@ -121,12 +123,12 @@ internal class FloatingConfirmOverlay(
                     MotionEvent.ACTION_MOVE -> {
                         val dy = ev.rawY - dragStartY
                         val dx = ev.rawX - dragStartX
-                        if (!expanded && dy < -touchSlop && abs(dy) > abs(dx) * 1.2f) {
+                        if (!editState.expanded && dy < -touchSlop && abs(dy) > abs(dx) * 1.2f) {
                             draggingUp = true
                             return true
                         }
                     }
-                    MotionEvent.ACTION_OUTSIDE -> if (expanded) updateFocusable(false)
+                    MotionEvent.ACTION_OUTSIDE -> if (editState.expanded) updateFocusable(false)
                 }
                 return super.onInterceptTouchEvent(ev)
             }
@@ -159,6 +161,10 @@ internal class FloatingConfirmOverlay(
             setPadding(context.dpPx(12f), topInset + context.dpPx(8f), context.dpPx(12f), context.dpPx(8f))
             clipChildren = false
             clipToPadding = false
+            setOnApplyWindowInsetsListener { _, insets ->
+                updateOverlayEditorMaxHeightFromInsets(context, views.editorScrollView, windowManager.currentWindowMetrics.bounds.height(), insets)
+                insets
+            }
             addView(
                 views.card,
                 FrameLayout.LayoutParams(maxCardWidth, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL),
@@ -177,7 +183,9 @@ internal class FloatingConfirmOverlay(
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            fitInsetsTypes = 0
+            @Suppress("DEPRECATION")
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            fitInsetsTypes = WindowInsets.Type.ime()
         }
 
         return runCatching {
@@ -236,34 +244,34 @@ internal class FloatingConfirmOverlay(
             palette = palette,
             views = views,
             allowRefund = candidate.refundOfId != null,
-            selectedType = selectedType,
-            selectedCategoryId = selectedCategoryId,
-            selectedAccountId = selectedAccountId,
+            selectedType = editState.selectedType,
+            selectedCategoryId = editState.selectedCategoryId,
+            selectedAccountId = editState.selectedAccountId,
             categories = categories,
             accounts = accounts,
             onTypeSelected = { kind ->
                 val selection = applyOverlayTypeSelection(
                     candidate = candidate,
-                    currentType = selectedType,
+                    currentType = editState.selectedType,
                     requestedType = kind,
-                    currentCategoryId = selectedCategoryId,
+                    currentCategoryId = editState.selectedCategoryId,
                     categories = categories,
                 )
-                selectedType = selection.type
-                selectedCategoryId = selection.categoryId
+                editState.selectedType = selection.type
+                editState.selectedCategoryId = selection.categoryId
                 refreshSummaryTexts()
                 refreshEditorChips()
             },
             onCategorySelected = { id ->
-                val dir = if (selectedType == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
+                val dir = if (editState.selectedType == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
                 if (categories.any { !it.isArchived && it.id == id && it.direction == dir }) {
-                    selectedCategoryId = id
+                    editState.selectedCategoryId = id
                     refreshSummaryTexts()
                     refreshEditorChips()
                 }
             },
             onAccountSelected = { id ->
-                selectedAccountId = id
+                editState.selectedAccountId = id
                 refreshSummaryTexts()
                 refreshEditorChips()
             },
@@ -272,6 +280,9 @@ internal class FloatingConfirmOverlay(
 
     private fun refreshSummaryTexts() {
         val views = cardViews ?: return
+        val selectedType = editState.selectedType
+        val selectedCategoryId = editState.selectedCategoryId
+        val selectedAccountId = editState.selectedAccountId
         val cat = categories.firstOrNull { it.id == selectedCategoryId }
             ?: if (selectedCategoryId == null) {
                 categories.firstOrNull { !it.isArchived && it.name == candidate.categoryName }
@@ -326,7 +337,7 @@ internal class FloatingConfirmOverlay(
             resolveAccountBrandSpec(iconKey = null, kind = null, accountName = accName)
         }
         context.bindOverlayAccountIcon(views.accountIconTray, views.accountIconView, accountSpec, palette)
-        views.titleView.text = noteText.ifBlank { catName }
+        views.titleView.text = editState.noteText.ifBlank { catName }
         views.accountChipView.text = context.getString(R.string.overlay_account_chip_format, catName, accName)
         views.amountView.apply {
             text = displayAmount
@@ -351,14 +362,17 @@ internal class FloatingConfirmOverlay(
     private fun toggleExpanded(show: Boolean) {
         val views = cardViews ?: return
         pauseCountdown()
-        expanded = show
         if (show) {
+            if (!editState.beginEdit()) return
+            views.noteInput.setText(editState.noteText)
             refreshEditorChips()
             views.compactActions.visibility = View.GONE
             views.editorContainer.visibility = View.VISIBLE
             views.statusPill.text = "快速编辑"
         } else {
-            noteText = views.noteInput.text?.toString().orEmpty().trim()
+            if (!editState.cancelEdit()) return
+            views.noteInput.setText(editState.noteText)
+            views.noteInput.clearFocus()
             updateFocusable(false)
             views.editorContainer.visibility = View.GONE
             views.compactActions.visibility = View.VISIBLE
@@ -401,16 +415,16 @@ internal class FloatingConfirmOverlay(
     private fun pauseCountdown() {
         if (!countdown.pauseByUser()) return
         stopCountdownTimer()
-        if (!expanded) cardViews?.statusPill?.text = "已暂停"
+        if (!editState.expanded) cardViews?.statusPill?.text = "已暂停"
     }
 
     private fun buildOverrides(explicitUserConfirm: Boolean): CaptureUserOverrides {
-        val currentNote = if (expanded) cardViews?.noteInput?.text?.toString().orEmpty().trim() else noteText
+        val currentNote = if (editState.expanded) cardViews?.noteInput?.text?.toString().orEmpty().trim() else editState.noteText
         return buildOverlayOverrides(
             candidate = candidate,
-            selectedType = selectedType,
-            selectedCategoryId = selectedCategoryId,
-            selectedAccountId = selectedAccountId,
+            selectedType = editState.selectedType,
+            selectedCategoryId = editState.selectedCategoryId,
+            selectedAccountId = editState.selectedAccountId,
             currentNote = currentNote,
             explicitUserConfirm = explicitUserConfirm,
             categories = categories,

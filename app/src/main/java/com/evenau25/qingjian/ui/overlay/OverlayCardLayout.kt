@@ -16,11 +16,13 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.evenau25.qingjian.R
 import com.evenau25.qingjian.core.Direction
@@ -31,28 +33,148 @@ import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.ui.components.resolveAccountBrandSpec
+import kotlin.math.min
+
+/** Vertical [ScrollView] capping measured height so overlay quick-edit buttons stay visible above IME / landscape. */
+internal class OverlayEditorScrollView(
+    context: Context,
+    var maxHeightPx: Int = Int.MAX_VALUE,
+) : ScrollView(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val cappedSpec = if (maxHeightPx in 1 until Int.MAX_VALUE) {
+            val size = MeasureSpec.getSize(heightMeasureSpec)
+            val mode = MeasureSpec.getMode(heightMeasureSpec)
+            val target = if (mode == MeasureSpec.UNSPECIFIED) maxHeightPx else min(size, maxHeightPx)
+            MeasureSpec.makeMeasureSpec(target, MeasureSpec.AT_MOST)
+        } else {
+            heightMeasureSpec
+        }
+        super.onMeasure(widthMeasureSpec, cappedSpec)
+    }
+}
+
+internal fun computeOverlayEditorMaxHeightPx(
+    windowHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    chromeReservePx: Int,
+    minHeightPx: Int,
+): Int {
+    val usable = (windowHeightPx - topInsetPx - bottomInsetPx).coerceAtLeast(minHeightPx)
+    return (usable - chromeReservePx).coerceAtLeast(0).coerceAtLeast(min(minHeightPx, usable))
+}
+
+internal fun updateOverlayEditorMaxHeightFromInsets(
+    context: Context,
+    scrollView: OverlayEditorScrollView,
+    windowHeightPx: Int,
+    insets: WindowInsets,
+): Int {
+    val top = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()).top
+    val bottom = maxOf(
+        insets.getInsets(WindowInsets.Type.ime()).bottom,
+        insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom,
+    )
+    val next = computeOverlayEditorMaxHeightPx(windowHeightPx, top, bottom, context.dpPx(216f), context.dpPx(96f))
+    if (scrollView.maxHeightPx != next) {
+        scrollView.maxHeightPx = next
+        scrollView.requestLayout()
+    }
+    return next
+}
+
+internal data class OverlayEditSnapshot(
+    val selectedType: TransactionKind,
+    val selectedCategoryId: Long?,
+    val selectedAccountId: Long?,
+    val noteText: String,
+)
+
+/** Holds overlay quick-edit fields and restores the pre-expand snapshot when the user taps「取消」. */
+internal class OverlayQuickEditState(
+    var selectedType: TransactionKind,
+    var selectedCategoryId: Long?,
+    var selectedAccountId: Long?,
+    var noteText: String,
+) {
+    var expanded: Boolean = false
+        private set
+    private var preExpandSnapshot: OverlayEditSnapshot? = null
+
+    fun beginEdit(): Boolean {
+        if (expanded) return false
+        preExpandSnapshot = OverlayEditSnapshot(selectedType, selectedCategoryId, selectedAccountId, noteText)
+        expanded = true
+        return true
+    }
+
+    fun cancelEdit(): Boolean {
+        if (!expanded) return false
+        preExpandSnapshot?.let { snap ->
+            selectedType = snap.selectedType
+            selectedCategoryId = snap.selectedCategoryId
+            selectedAccountId = snap.selectedAccountId
+            noteText = snap.noteText
+        }
+        preExpandSnapshot = null
+        expanded = false
+        return true
+    }
+}
+
+internal data class OverlayEditorViews(
+    val container: LinearLayout,
+    val scrollView: OverlayEditorScrollView,
+    val actionRow: LinearLayout,
+)
 
 /** View references returned when assembling a [FloatingConfirmOverlay] card. */
 internal class OverlayCardViews(
-    val card: LinearLayout,
-    val progressFill: View,
-    val statusPill: TextView,
-    val badgeContainer: FrameLayout,
-    val badgeImageView: ImageView,
-    val badgeTextView: TextView,
-    val titleView: TextView,
-    val accountIconTray: FrameLayout,
-    val accountIconView: ImageView,
-    val accountChipView: TextView,
-    val amountView: TextView,
-    val discountBadgeView: TextView,
-    val compactActions: LinearLayout,
-    val editorContainer: LinearLayout,
-    val typeRow: LinearLayout,
-    val categoryRow: LinearLayout,
-    val accountRow: LinearLayout,
-    val noteInput: EditText,
+    val card: LinearLayout, val progressFill: View, val statusPill: TextView,
+    val badgeContainer: FrameLayout, val badgeImageView: ImageView, val badgeTextView: TextView,
+    val titleView: TextView, val accountIconTray: FrameLayout, val accountIconView: ImageView,
+    val accountChipView: TextView, val amountView: TextView, val discountBadgeView: TextView,
+    val compactActions: LinearLayout, val editorContainer: LinearLayout,
+    val editorScrollView: OverlayEditorScrollView, val typeRow: LinearLayout,
+    val categoryRow: LinearLayout, val accountRow: LinearLayout, val noteInput: EditText,
 )
+
+internal fun buildOverlayEditorContainer(
+    context: Context, palette: OverlayPalette, typeRow: LinearLayout, categoryRow: LinearLayout,
+    accountRow: LinearLayout, noteInput: EditText, isDryRun: Boolean, initialMaxHeightPx: Int,
+    onCollapse: () -> Unit, onFullEdit: () -> Unit, onCommit: () -> Unit,
+): OverlayEditorViews {
+    val fieldsColumn = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(context.sectionCaption("类型", palette))
+        addView(typeRow)
+        addView(context.sectionCaption("分类", palette))
+        addView(HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(categoryRow) })
+        addView(context.sectionCaption("账户", palette))
+        addView(HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(accountRow) })
+        addView(context.sectionCaption("备注 / 商户", palette))
+        addView(noteInput, matchWrapParams(topPx = context.dpPx(2f), bottomPx = context.dpPx(4f)))
+    }
+    val scrollView = OverlayEditorScrollView(context, maxHeightPx = initialMaxHeightPx).apply {
+        isVerticalScrollBarEnabled = true
+        isFillViewport = false
+        addView(fieldsColumn, matchWrapParams())
+    }
+    val actionRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        addView(context.pillButton("取消", Color.TRANSPARENT, palette.onSurfaceVariant, minHeightDp = 48f, bold = false, onClick = onCollapse), horizontalWrapParams(marginEndPx = context.dpPx(6f)))
+        addView(context.pillButton("完整编辑", palette.surfaceLow, palette.onSurface, minHeightDp = 48f, onClick = onFullEdit), horizontalWrapParams(marginEndPx = context.dpPx(8f)))
+        addView(context.pillButton(if (isDryRun) "完成预览" else "保存账单", palette.primary, palette.onPrimary, minHeightDp = 48f, onClick = onCommit), horizontalWrapParams())
+    }
+    val container = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        visibility = View.GONE
+        addView(scrollView, matchWrapParams())
+        addView(actionRow, matchWrapParams(topPx = context.dpPx(12f)))
+    }
+    return OverlayEditorViews(container, scrollView, actionRow)
+}
 
 internal fun buildOverlayCardViews(
     context: Context,
@@ -62,6 +184,7 @@ internal fun buildOverlayCardViews(
     isDryRun: Boolean,
     initialNote: String,
     maxWidthPx: Int,
+    initialEditorMaxHeightPx: Int = Int.MAX_VALUE,
     onTapCard: () -> Unit,
     onIgnore: () -> Unit,
     onExpand: () -> Unit,
@@ -266,35 +389,27 @@ internal fun buildOverlayCardViews(
         background = context.roundedBg(palette.surfaceLow, 12f, strokeColor = palette.hairline)
         setOnFocusChangeListener { _, hasFocus -> onFocusableChange(hasFocus) }
     }
-    val editorContainer = LinearLayout(context).apply {
-        orientation = LinearLayout.VERTICAL
-        visibility = View.GONE
-        addView(context.sectionCaption("类型", palette))
-        addView(typeRow)
-        addView(context.sectionCaption("分类", palette))
-        addView(HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(categoryRow) })
-        addView(context.sectionCaption("账户", palette))
-        addView(HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(accountRow) })
-        addView(context.sectionCaption("备注 / 商户", palette))
-        addView(noteInput, matchWrapParams(topPx = context.dpPx(2f)))
-        addView(
-            LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                addView(context.pillButton("取消", Color.TRANSPARENT, palette.onSurfaceVariant, minHeightDp = 48f, bold = false, onClick = onCollapse), horizontalWrapParams(marginEndPx = context.dpPx(6f)))
-                addView(context.pillButton("完整编辑", palette.surfaceLow, palette.onSurface, minHeightDp = 48f, onClick = onFullEdit), horizontalWrapParams(marginEndPx = context.dpPx(8f)))
-                addView(context.pillButton(if (isDryRun) "完成预览" else "保存账单", palette.primary, palette.onPrimary, minHeightDp = 48f, onClick = onCommit), horizontalWrapParams())
-            },
-            matchWrapParams(topPx = context.dpPx(12f)),
-        )
-    }
-    body.addView(editorContainer, matchWrapParams(topPx = context.dpPx(8f)))
+    val editorViews = buildOverlayEditorContainer(
+        context = context,
+        palette = palette,
+        typeRow = typeRow,
+        categoryRow = categoryRow,
+        accountRow = accountRow,
+        noteInput = noteInput,
+        isDryRun = isDryRun,
+        initialMaxHeightPx = initialEditorMaxHeightPx,
+        onCollapse = onCollapse,
+        onFullEdit = onFullEdit,
+        onCommit = onCommit,
+    )
+    body.addView(editorViews.container, matchWrapParams(topPx = context.dpPx(8f)))
     card.addView(body)
 
     return OverlayCardViews(
         card, progressFill, statusPill, badgeContainer, badgeImageView, badgeTextView,
         titleView, accountIconTray, accountIconView, accountChipView,
-        amountView, discountBadgeView, compactActions, editorContainer, typeRow, categoryRow, accountRow, noteInput,
+        amountView, discountBadgeView, compactActions, editorViews.container, editorViews.scrollView,
+        typeRow, categoryRow, accountRow, noteInput,
     )
 }
 
