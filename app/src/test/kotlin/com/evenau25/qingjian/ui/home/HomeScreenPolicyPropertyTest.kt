@@ -447,6 +447,139 @@ class HomeScreenPolicyPropertyTest {
         homeSrc shouldContain "state = listState"
     }
 
+    @Test
+    fun `P2-5 resolveHomeMonthlyBudgetAnchor maps consecutive months to contiguous non-duplicate cycles across all start days`() =
+        runBugProperty(
+            bugId = "P2-5",
+            testName = "home_monthly_budget_anchor_contiguous_without_duplicates_or_skips",
+            iterations = 100,
+        ) { config ->
+            val zone = ZoneId.of("Asia/Shanghai")
+            val edgeToday = listOf(
+                LocalDate.of(2026, 12, 10),
+                LocalDate.of(2026, 12, 15),
+                LocalDate.of(2026, 12, 20),
+                LocalDate.of(2024, 2, 28),
+                LocalDate.of(2024, 2, 29),
+                LocalDate.of(2026, 2, 27),
+                LocalDate.of(2026, 2, 28),
+                LocalDate.of(2026, 1, 1),
+                LocalDate.of(2026, 3, 1),
+            )
+            val todayArb = com.evenau25.qingjian.pbt.SyntheticArbs.localDate(2023, 2028)
+            val startDayArb = Arb.int(1..31)
+
+            // 1. Golden regression: startDay=15, today=2026-12-10 -> Nov=10.15-11.14, Dec=11.15-12.14, Jan=12.15-01.14.
+            val dec10 = LocalDate.of(2026, 12, 10)
+            val novAnchor = com.evenau25.qingjian.ui.state.resolveHomeMonthlyBudgetAnchor(YearMonth.of(2026, 11), dec10, 15)
+            val decAnchor = com.evenau25.qingjian.ui.state.resolveHomeMonthlyBudgetAnchor(YearMonth.of(2026, 12), dec10, 15)
+            val janAnchor = com.evenau25.qingjian.ui.state.resolveHomeMonthlyBudgetAnchor(YearMonth.of(2027, 1), dec10, 15)
+
+            val novWin = BudgetCycleCalculator.resolveMonthlyCycle(novAnchor, 15)
+            val decWin = BudgetCycleCalculator.resolveMonthlyCycle(decAnchor, 15)
+            val janWin = BudgetCycleCalculator.resolveMonthlyCycle(janAnchor, 15)
+
+            novWin.startDate shouldBe LocalDate.of(2026, 10, 15)
+            novWin.endInclusiveDate shouldBe LocalDate.of(2026, 11, 14)
+            decWin.startDate shouldBe LocalDate.of(2026, 11, 15)
+            decWin.endInclusiveDate shouldBe LocalDate.of(2026, 12, 14)
+            janWin.startDate shouldBe LocalDate.of(2026, 12, 15)
+            janWin.endInclusiveDate shouldBe LocalDate.of(2027, 1, 14)
+
+            // Verify computeHomeSummary reflects distinct spend across Nov vs Dec when stepping months.
+            val oct20Tx = Transaction(
+                id = 1L,
+                uid = "p25-oct",
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 11_000L,
+                occurredAtMs = LocalDate.of(2026, 10, 20).atTime(12, 0).atZone(zone).toInstant().toEpochMilli(),
+                source = TransactionSource.MANUAL,
+                reviewState = TransactionReviewState.POSTED,
+            )
+            val nov20Tx = Transaction(
+                id = 2L,
+                uid = "p25-nov",
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 25_000L,
+                occurredAtMs = LocalDate.of(2026, 11, 20).atTime(12, 0).atZone(zone).toInstant().toEpochMilli(),
+                source = TransactionSource.MANUAL,
+                reviewState = TransactionReviewState.POSTED,
+            )
+            val dec05Tx = Transaction(
+                id = 3L,
+                uid = "p25-dec",
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 8_000L,
+                occurredAtMs = LocalDate.of(2026, 12, 5).atTime(12, 0).atZone(zone).toInstant().toEpochMilli(),
+                source = TransactionSource.MANUAL,
+                reviewState = TransactionReviewState.POSTED,
+            )
+            val budget = Budget(id = 1L, ledgerId = 1L, periodType = BudgetPeriodType.MONTHLY, limitCents = 100_000L)
+            val allTxs = listOf(oct20Tx, nov20Tx, dec05Tx)
+            val novSummary = computeHomeSummary(
+                monthTransactions = listOf(nov20Tx),
+                budgets = listOf(budget),
+                selectedMonth = YearMonth.of(2026, 11),
+                allTransactions = allTxs,
+                today = dec10,
+                zoneId = zone,
+                monthBudgetStartDay = 15,
+            )
+            val decSummary = computeHomeSummary(
+                monthTransactions = listOf(dec05Tx),
+                budgets = listOf(budget),
+                selectedMonth = YearMonth.of(2026, 12),
+                allTransactions = allTxs,
+                today = dec10,
+                zoneId = zone,
+                monthBudgetStartDay = 15,
+            )
+            novSummary.overallBudget.shouldNotBeNull().spentCents shouldBe 11_000L
+            novSummary.overallBudget!!.cycleStartDate shouldBe LocalDate.of(2026, 10, 15)
+            decSummary.overallBudget.shouldNotBeNull().spentCents shouldBe 33_000L
+            decSummary.overallBudget!!.cycleStartDate shouldBe LocalDate.of(2026, 11, 15)
+
+            // 2. Explicit leap/short/boundary edge sweep + property check across random dates & startDays 1..31.
+            for (today in edgeToday) {
+                for (startDay in listOf(1, 2, 15, 28, 29, 30, 31)) {
+                    val curYm = YearMonth.from(today)
+                    val windows = (-2L..2L).map { offset ->
+                        val ym = curYm.plusMonths(offset)
+                        val anchor = com.evenau25.qingjian.ui.state.resolveHomeMonthlyBudgetAnchor(ym, today, startDay)
+                        YearMonth.from(anchor) shouldBe ym
+                        BudgetCycleCalculator.resolveMonthlyCycle(anchor, startDay)
+                    }
+                    // Current month window ALWAYS contains today.
+                    val curWin = windows[2]
+                    today.isBefore(curWin.startDate).shouldBeFalse()
+                    today.isAfter(curWin.endInclusiveDate).shouldBeFalse()
+                    // Consecutive windows are strictly seamless: zero duplicates, zero gaps, zero overlaps.
+                    for (i in 0 until windows.lastIndex) {
+                        windows[i].endExclusiveDate shouldBe windows[i + 1].startDate
+                    }
+                }
+            }
+
+            checkAll(config, todayArb, startDayArb) { today, startDay ->
+                val curYm = YearMonth.from(today)
+                val windows = (-2L..2L).map { offset ->
+                    val ym = curYm.plusMonths(offset)
+                    val anchor = com.evenau25.qingjian.ui.state.resolveHomeMonthlyBudgetAnchor(ym, today, startDay)
+                    YearMonth.from(anchor) shouldBe ym
+                    BudgetCycleCalculator.resolveMonthlyCycle(anchor, startDay)
+                }
+                val curWin = windows[2]
+                today.isBefore(curWin.startDate).shouldBeFalse()
+                today.isAfter(curWin.endInclusiveDate).shouldBeFalse()
+                for (i in 0 until windows.lastIndex) {
+                    windows[i].endExclusiveDate shouldBe windows[i + 1].startDate
+                }
+            }
+        }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {

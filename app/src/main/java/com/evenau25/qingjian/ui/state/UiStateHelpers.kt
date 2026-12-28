@@ -229,15 +229,26 @@ fun formatBudgetRemainingAndDaily(
     }
 }
 
-/** Resolves the anchor date used to evaluate Home's monthly overall budget for [selectedMonth]. */
+/**
+ * Resolves the anchor date used to evaluate Home's monthly overall budget for [selectedMonth].
+ * Preserves today's active cycle on the current calendar month and keeps the same cycle phase
+ * across adjacent months so stepping `<` / `>` never duplicates or skips a custom-start-day cycle.
+ */
 fun resolveHomeMonthlyBudgetAnchor(
     selectedMonth: YearMonth,
     today: LocalDate,
     monthBudgetStartDay: Int,
 ): LocalDate {
-    if (selectedMonth == YearMonth.from(today)) return today
+    val currentYm = YearMonth.from(today)
+    if (selectedMonth == currentYm) return today
     val safeDay = BudgetCycleCalculator.normalizeMonthStartDay(monthBudgetStartDay)
-    return selectedMonth.atDay(minOf(safeDay, selectedMonth.lengthOfMonth()))
+    val currentMonthStart = currentYm.atDay(minOf(safeDay, currentYm.lengthOfMonth()))
+    val selectedMonthStart = selectedMonth.atDay(minOf(safeDay, selectedMonth.lengthOfMonth()))
+    return if (today.isBefore(currentMonthStart)) {
+        selectedMonthStart.minusDays(1)
+    } else {
+        selectedMonthStart
+    }
 }
 
 fun computeHomeSummary(
