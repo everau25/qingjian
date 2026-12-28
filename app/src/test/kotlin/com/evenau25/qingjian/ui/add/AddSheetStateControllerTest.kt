@@ -30,6 +30,7 @@ import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
 import io.kotest.matchers.types.shouldBeInstanceOf
 import org.junit.Test
+import java.io.File
 import java.time.LocalDate
 import java.time.ZoneId
 
@@ -1075,5 +1076,246 @@ class AddSheetStateControllerTest {
         editTransferReady.draft.type shouldBe TransactionKind.TRANSFER
         editTransferReady.draft.merchant shouldBe ""
         editTransferReady.draft.note shouldBe "账户互转"
+    }
+
+    @Test
+    fun `P1-4 contextual requests never pollute AddDraftStore on dispose or close while preserving existing plain draft`() {
+        val existingPlainDraft = SavedAddDraft(
+            kind = TransactionKind.EXPENSE,
+            amountCents = 1_800L,
+            categoryId = catFood.id,
+            accountId = accCash.id,
+            toAccountId = null,
+            ledgerId = ledgerA.id,
+            refundOfId = null,
+            merchant = "正常草稿商户",
+            note = "正常草稿备注",
+            occurredAtMs = nowMs,
+        )
+        val origExpense = sampleTx(id = 901L, amountCents = 9_000L, merchant = "盒马")
+        val prefill = CaptureAddPrefill(
+            type = TransactionKind.EXPENSE,
+            amountCents = 3_500L,
+            ledgerId = ledgerA.id,
+            categoryId = catFood.id,
+            accountId = accCash.id,
+            refundOfId = null,
+            merchant = "浮窗预填商户",
+            note = "浮窗预填",
+            occurredAtMs = nowMs,
+        )
+        val transferPrefill = CaptureAddPrefill(
+            type = TransactionKind.TRANSFER,
+            amountCents = 0L,
+            ledgerId = ledgerA.id,
+            categoryId = null,
+            accountId = accCash.id,
+            refundOfId = null,
+            merchant = "",
+            note = "",
+            occurredAtMs = nowMs,
+            source = TransactionSource.MANUAL,
+        )
+        val contextualRequests = listOf(
+            AddSheetRequest(key = 90L, prefill = prefill),
+            AddSheetRequest(key = 91L, prefill = transferPrefill),
+            AddSheetRequest(key = 92L, refundOfTxId = origExpense.id),
+            AddSheetRequest(key = 93L, presetEpochDay = LocalDate.of(2026, 12, 5).toEpochDay()),
+        )
+
+        for (req in contextualRequests) {
+            // 1. Unsettled onDispose (e.g. rotation/app-lock/back) MUST NOT pollute or overwrite existing plain draft.
+            val storeForDispose = FakeDraftStorage(existingPlainDraft)
+            val ctrlDispose = AddSheetStateController.create(
+                request = req,
+                mainState = sampleState(listOf(origExpense)),
+                zoneId = zone,
+                nowMs = nowMs,
+                draftStorage = storeForDispose,
+            )
+            ctrlDispose.onNoteChange("中途编辑内容")
+            ctrlDispose.onDispose()
+            storeForDispose.saveCalls shouldBe 0
+            storeForDispose.peek() shouldBe existingPlainDraft
+
+            // 2. Explicit closeWithDraftCheck() MUST return false and leave existing plain draft untouched.
+            val storeForClose = FakeDraftStorage(existingPlainDraft)
+            val ctrlClose = AddSheetStateController.create(
+                request = req,
+                mainState = sampleState(listOf(origExpense)),
+                zoneId = zone,
+                nowMs = nowMs,
+                draftStorage = storeForClose,
+            )
+            ctrlClose.onNoteChange("主动取消前的编辑")
+            ctrlClose.closeWithDraftCheck().shouldBeFalse()
+            storeForClose.saveCalls shouldBe 0
+            storeForClose.peek() shouldBe existingPlainDraft
+        }
+    }
+
+    @Test
+    fun `P1-4 AddSheetSessionCache preserves in-flight edits across rotation, theme toggle, and app-lock without leaking or polluting drafts`() {
+        val existingPlainDraft = SavedAddDraft(
+            kind = TransactionKind.EXPENSE,
+            amountCents = 1_500L,
+            categoryId = catFood.id,
+            accountId = accCash.id,
+            toAccountId = null,
+            ledgerId = ledgerA.id,
+            refundOfId = null,
+            merchant = "已有草稿",
+            note = "",
+            occurredAtMs = nowMs,
+        )
+
+        // 1. Edit existing transaction: edits & pending calculator expression survive rotation/app-lock intact.
+        val editTx = sampleTx(
+            id = 910L,
+            amountCents = 5_000L,
+            merchant = "旧商户",
+            note = "旧备注",
+            reviewState = TransactionReviewState.REVIEW,
+        )
+        val editDraftStore = FakeDraftStorage(existingPlainDraft)
+        val session = AddSheetSessionCache()
+        val editReq = AddSheetRequest(key = 100L, editTxId = editTx.id)
+        val editCtrl1 = session.getOrCreate(editReq, sampleState(listOf(editTx)), zone, nowMs, editDraftStore)
+        var oldObserverFired = 0
+        editCtrl1.setStateObserver { oldObserverFired += 1 }
+        listOf(CalcKey.ADD, CalcKey.D2, CalcKey.D5).forEach(editCtrl1::onCalcKey) // 50 + 25 pending
+        editCtrl1.onMerchantChange("改到一半的商户")
+        editCtrl1.onNoteChange("改到一半的长备注")
+        editCtrl1.onDiscountConfirmed(300L)
+        editCtrl1.onToggleEditReviewState(TransactionReviewState.POSTED)
+
+        // Simulate rotation / theme switch / app-lock unmount while request remains active in ViewModel.
+        val firesBeforeDetach = oldObserverFired
+        editCtrl1.clearStateObserver()
+        editCtrl1.onDispose(retainInSession = true)
+        editDraftStore.saveCalls shouldBe 0
+        editDraftStore.peek() shouldBe existingPlainDraft
+
+        // Re-mount after rotation / unlock with the SAME request.key -> exact same controller & edits restored.
+        val editCtrl2 = session.getOrCreate(editReq, sampleState(listOf(editTx)), zone, nowMs, editDraftStore)
+        (editCtrl2 === editCtrl1).shouldBeTrue()
+        editCtrl2.needsEditLoad(editTx.id).shouldBeFalse()
+        editCtrl2.state.calcState.expression shouldBe "50+25"
+        editCtrl2.state.calcState.hasPendingOperator.shouldBeTrue()
+        editCtrl2.state.merchant shouldBe "改到一半的商户"
+        editCtrl2.state.note shouldBe "改到一半的长备注"
+        editCtrl2.state.discountCents shouldBe 300L
+        editCtrl2.state.effectiveEditReviewState shouldBe TransactionReviewState.POSTED
+        // Detached observer is never invoked after clearStateObserver().
+        editCtrl2.onNoteChange("解锁后继续编辑")
+        oldObserverFired shouldBe firesBeforeDetach
+
+        // Dismissing the sheet clears session cache without touching AddDraftStore.
+        session.clear()
+        val freshEditCtrl = session.getOrCreate(AddSheetRequest(key = 101L, editTxId = editTx.id), sampleState(listOf(editTx)), zone, nowMs, editDraftStore)
+        freshEditCtrl.state.merchant shouldBe "旧商户"
+        editDraftStore.saveCalls shouldBe 0
+
+        // 2. Prefill / overlay full-edit: edits survive rotation/app-lock and flushAndClear never pollutes AddDraftStore.
+        val prefillStore = FakeDraftStorage(existingPlainDraft)
+        val prefillReq = AddSheetRequest(
+            key = 102L,
+            prefill = CaptureAddPrefill(
+                type = TransactionKind.EXPENSE,
+                amountCents = 2_850L,
+                ledgerId = ledgerA.id,
+                categoryId = catFood.id,
+                accountId = accCash.id,
+                refundOfId = null,
+                merchant = "瑞幸咖啡",
+                note = "浮窗识别",
+                occurredAtMs = nowMs,
+            ),
+        )
+        val prefillCtrl1 = session.getOrCreate(prefillReq, sampleState(), zone, nowMs, prefillStore)
+        prefillCtrl1.onMerchantChange("瑞幸（完整编辑修改）")
+        prefillCtrl1.onNoteChange("加一份燕麦奶")
+        prefillCtrl1.clearStateObserver()
+        prefillCtrl1.onDispose(retainInSession = true)
+        prefillStore.saveCalls shouldBe 0
+        prefillStore.peek() shouldBe existingPlainDraft
+
+        val prefillCtrl2 = session.getOrCreate(prefillReq, sampleState(), zone, nowMs, prefillStore)
+        prefillCtrl2.state.merchant shouldBe "瑞幸（完整编辑修改）"
+        prefillCtrl2.state.note shouldBe "加一份燕麦奶"
+        prefillCtrl2.state.draftBannerVisible.shouldBeFalse()
+        session.flushAndClear()
+        prefillStore.saveCalls shouldBe 0
+        prefillStore.peek() shouldBe existingPlainDraft
+
+        // 3. Cross-ledger direct refund: post-rotation re-delivery of onRefundOriginalResolved must not clobber cleared fields.
+        val origB = sampleTx(id = 920L, ledgerId = ledgerB.id, amountCents = 6_000L, categoryId = catTravel.id, accountId = accTravel.id, merchant = "东航")
+        val refundReq = AddSheetRequest(key = 103L, refundOfTxId = origB.id)
+        val refundCtrl = session.getOrCreate(refundReq, sampleState(), zone, nowMs, prefillStore)
+        val loadedOrig = LoadedRefundOriginal(origB, otherRefundsCents = 1_000L)
+        refundCtrl.onRefundOriginalResolved(loadedOrig, catsById)
+        refundCtrl.state.merchant shouldBe "东航"
+        refundCtrl.state.calcState.valueCents shouldBe 5_000L
+        // User intentionally clears merchant & changes amount, then rotates.
+        refundCtrl.onMerchantChange("")
+        refundCtrl.onCalcKey(CalcKey.CLEAR)
+        refundCtrl.onCalcKey(CalcKey.D1)
+        refundCtrl.onCalcKey(CalcKey.D2)
+        refundCtrl.onDispose(retainInSession = true)
+        val refundCtrlAfter = session.getOrCreate(refundReq, sampleState(), zone, nowMs, prefillStore)
+        refundCtrlAfter.onRefundOriginalResolved(loadedOrig, catsById)
+        refundCtrlAfter.state.merchant shouldBe ""
+        refundCtrlAfter.state.calcState.valueCents shouldBe 1_200L
+        session.clear()
+
+        // 4. Plain new entry: rotation preserves pending expression without spurious draft banner; flushAndClear saves draft on exit.
+        val plainStore = FakeDraftStorage()
+        val plainReq = AddSheetRequest(key = 104L)
+        val plainCtrl1 = session.getOrCreate(plainReq, sampleState(), zone, nowMs, plainStore)
+        listOf(CalcKey.D1, CalcKey.D2, CalcKey.ADD, CalcKey.D8).forEach(plainCtrl1::onCalcKey)
+        plainCtrl1.onMerchantChange("楼下水果店")
+        plainCtrl1.onDispose(retainInSession = true)
+        plainStore.saveCalls shouldBe 0
+        plainStore.peek().shouldBeNull()
+
+        val plainCtrl2 = session.getOrCreate(plainReq, sampleState(), zone, nowMs, plainStore)
+        plainCtrl2.state.calcState.expression shouldBe "12+8"
+        plainCtrl2.state.merchant shouldBe "楼下水果店"
+        plainCtrl2.state.draftBannerVisible.shouldBeFalse()
+
+        // ViewModel.onCleared() (e.g. exiting app while locked) flushes plain new draft safely.
+        session.flushAndClear()
+        plainStore.saveCalls shouldBe 1
+        plainStore.peek().shouldNotBeNull().merchant shouldBe "楼下水果店"
+        plainStore.peek().shouldNotBeNull().amountCents shouldBe 2_000L
+    }
+
+    @Test
+    fun `P1-4 LedgerViewModel, AddTransactionSheet, and AppRoot wire session-scoped controller retention`() {
+        val start = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        val repoRoot = generateSequence(start) { it.parentFile }.firstNotNullOfOrNull { dir ->
+            when {
+                File(dir, "settings.gradle.kts").isFile && File(dir, "app/build.gradle.kts").isFile -> dir
+                File(dir, "qingjian/settings.gradle.kts").isFile &&
+                    File(dir, "qingjian/app/build.gradle.kts").isFile -> File(dir, "qingjian")
+                else -> null
+            }
+        } ?: error("Unable to locate qingjian repository root")
+
+        val vmSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/state/LedgerViewModel.kt").readText(Charsets.UTF_8)
+        vmSrc shouldContain "AddSheetSessionCache()"
+        vmSrc shouldContain "acquireAddSheetController"
+        vmSrc shouldContain "isAddSheetRequestActive"
+        vmSrc shouldContain "addSheetSession.clear()"
+        vmSrc shouldContain "addSheetSession.flushAndClear()"
+
+        val sheetSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/add/AddTransactionSheet.kt").readText(Charsets.UTF_8)
+        sheetSrc shouldContain "acquireController"
+        sheetSrc shouldContain "clearStateObserver()"
+        sheetSrc shouldContain "retainInSession = latestIsRequestActive()"
+
+        val rootSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/nav/AppRoot.kt").readText(Charsets.UTF_8)
+        rootSrc shouldContain "acquireController = viewModel::acquireAddSheetController"
+        rootSrc shouldContain "isRequestActive = { viewModel.isAddSheetRequestActive(req.key) }"
     }
 }

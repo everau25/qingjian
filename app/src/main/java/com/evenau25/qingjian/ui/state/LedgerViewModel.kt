@@ -33,6 +33,8 @@ import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.ui.add.AddSheetRequest
+import com.evenau25.qingjian.ui.add.AddSheetSessionCache
+import com.evenau25.qingjian.ui.add.AddSheetStateController
 import com.evenau25.qingjian.ui.add.LoadedEditTransaction
 import com.evenau25.qingjian.ui.add.LoadedRefundOriginal
 import com.evenau25.qingjian.ui.add.loadEditTransactionFromRepo
@@ -126,6 +128,7 @@ class LedgerViewModel(
     private val errorMessage = MutableStateFlow<String?>(null)
     private val manualClockOverride = MutableStateFlow(data.clock.nowMillis())
     private val addSheetSeq = AtomicLong(0L)
+    private val addSheetSession = AddSheetSessionCache()
     private val _addSheetRequest = MutableStateFlow<AddSheetRequest?>(null)
     val addSheetRequest: StateFlow<AddSheetRequest?> = _addSheetRequest.asStateFlow()
 
@@ -242,10 +245,16 @@ class LedgerViewModel(
         presetEpochDay: Long? = null,
         prefill: CaptureAddPrefill? = null,
     ) {
+        addSheetSession.clear()
         _addSheetRequest.value = AddSheetRequest(addSheetSeq.incrementAndGet(), editTxId, refundOfTxId, presetEpochDay, prefill)
     }
 
-    fun dismissAddSheet() { _addSheetRequest.value = null }
+    fun dismissAddSheet() { _addSheetRequest.value = null; addSheetSession.clear() }
+
+    internal fun acquireAddSheetController(req: AddSheetRequest, mainState: MainUiState, zone: ZoneId) =
+        addSheetSession.getOrCreate(req, mainState, zone)
+
+    internal fun isAddSheetRequestActive(key: Long): Boolean = _addSheetRequest.value?.key == key
 
     suspend fun loadEditTransaction(txId: Long): LoadedEditTransaction? =
         withContext(Dispatchers.IO) { loadEditTransactionFromRepo(data.transactionRepository, txId) }
@@ -465,6 +474,8 @@ class LedgerViewModel(
             onResult(outcome)
         }
     }
+
+    override fun onCleared() { addSheetSession.flushAndClear(); super.onCleared() }
 
     /** ViewModelProvider factory requiring no reflection-based DI framework. */
     class Factory(

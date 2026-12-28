@@ -372,6 +372,8 @@ fun AppRoot(
                         onLoadEditTransaction = viewModel::loadEditTransaction,
                         onLoadRefundOriginal = viewModel::loadRefundOriginal,
                         onLoadLedgerTransactions = viewModel::loadLedgerTransactions,
+                        acquireController = viewModel::acquireAddSheetController,
+                        isRequestActive = { viewModel.isAddSheetRequestActive(req.key) },
                         onSave = { draft, editId, onDone -> viewModel.saveTransaction(draft, editId, onDone) },
                         onManageCategories = { navController.navigate(CategoryManageRoute) },
                         onDismiss = { savedDraft ->

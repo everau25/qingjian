@@ -68,7 +68,7 @@ import java.time.ZoneId
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AddTransactionSheet(
+internal fun AddTransactionSheet(
     request: AddSheetRequest,
     state: MainUiState,
     zoneId: ZoneId,
@@ -78,6 +78,10 @@ fun AddTransactionSheet(
     onLoadEditTransaction: suspend (Long) -> LoadedEditTransaction? = { null },
     onLoadRefundOriginal: suspend (Long, Long?) -> LoadedRefundOriginal? = { _, _ -> null },
     onLoadLedgerTransactions: suspend (Long) -> List<Transaction> = { emptyList() },
+    acquireController: (AddSheetRequest, MainUiState, ZoneId) -> AddSheetStateController = { r, s, z ->
+        AddSheetStateController.create(request = r, mainState = s, zoneId = z)
+    },
+    isRequestActive: () -> Boolean = { false },
 ) {
     if (LocalAppLocked.current) return
     val jade = LocalJadeColors.current
@@ -86,13 +90,10 @@ fun AddTransactionSheet(
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val latestEditTxId by rememberUpdatedState(request.editTxId)
     val latestPrivacyMask by rememberUpdatedState(state.prefs.privacyMaskEnabled)
+    val latestIsRequestActive by rememberUpdatedState(isRequestActive)
 
     val (controller, formState) = remember(request.key, request.editTxId) {
-        val ctrl = AddSheetStateController.create(
-            request = request,
-            mainState = state,
-            zoneId = zoneId,
-        )
+        val ctrl = acquireController(request, state, zoneId)
         val uiState = mutableStateOf(ctrl.state)
         ctrl.setStateObserver { uiState.value = it }
         ctrl to uiState
@@ -117,7 +118,10 @@ fun AddTransactionSheet(
     }
 
     DisposableEffect(controller) {
-        onDispose { controller.onDispose() }
+        onDispose {
+            controller.clearStateObserver()
+            controller.onDispose(retainInSession = latestIsRequestActive())
+        }
     }
 
     val refundBindings = rememberRefundCrossLedgerBindings(
