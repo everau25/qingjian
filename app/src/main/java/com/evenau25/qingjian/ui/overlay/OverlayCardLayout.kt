@@ -6,6 +6,7 @@
  */
 package com.evenau25.qingjian.ui.overlay
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -36,10 +37,8 @@ import com.evenau25.qingjian.ui.components.resolveAccountBrandSpec
 import kotlin.math.min
 
 /** Vertical [ScrollView] capping measured height so overlay quick-edit buttons stay visible above IME / landscape. */
-internal class OverlayEditorScrollView(
-    context: Context,
-    var maxHeightPx: Int = Int.MAX_VALUE,
-) : ScrollView(context) {
+@SuppressLint("ViewConstructor")
+internal class OverlayEditorScrollView(context: Context, var maxHeightPx: Int = Int.MAX_VALUE) : ScrollView(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val cappedSpec = if (maxHeightPx in 1 until Int.MAX_VALUE) {
             val size = MeasureSpec.getSize(heightMeasureSpec)
