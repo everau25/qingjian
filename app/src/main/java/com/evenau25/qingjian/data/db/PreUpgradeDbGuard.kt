@@ -9,10 +9,13 @@ package com.evenau25.qingjian.data.db
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.Properties
 
 /** Decision returned before Room opens `qingjian.db`. */
@@ -62,8 +65,17 @@ class PropertiesDbMetaStore(private val metaFile: File) : DbMetaStore {
             setProperty(KEY_VERSION_CODE, meta.lastOpenedVersionCode.toString())
         }
         val tmp = File(metaFile.parentFile, "${metaFile.name}.tmp")
-        tmp.outputStream().use { props.store(it, "QingJian database open metadata") }
-        atomicReplace(tmp, metaFile)
+        try {
+            FileOutputStream(tmp).use { out ->
+                props.store(out, "QingJian database open metadata")
+                out.flush()
+                out.fd.sync()
+            }
+            atomicReplace(tmp, metaFile)
+        } catch (error: Throwable) {
+            runCatching { tmp.delete() }
+            throw error
+        }
     }
 
     companion object {
@@ -254,6 +266,12 @@ class PreUpgradeDbGuard(
         const val SNAPSHOT_DIR_NAME: String = "db_snapshots"
         private const val SQLITE_HEADER_MIN_BYTES = 100
         private const val SQLITE_USER_VERSION_OFFSET = 60
+        private const val WAL_HEADER_BYTES = 32
+        private const val WAL_FRAME_HEADER_BYTES = 24
+        private const val WAL_MAGIC_LITTLE_ENDIAN = 0x377F0682
+        private const val WAL_MAGIC_BIG_ENDIAN = 0x377F0683
+        private const val WAL_MIN_PAGE_SIZE = 512
+        private const val WAL_MAX_PAGE_SIZE = 65_536
         private val SQLITE_MAGIC: ByteArray =
             "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
 
@@ -277,26 +295,126 @@ class PreUpgradeDbGuard(
 
         /**
          * Reads SQLite's 4-byte big-endian `user_version` (offset 60) strictly read-only without
-         * opening SQLite or mutating any byte of [dbFile]. Returns `0` for non-SQLite/missing files.
+         * opening SQLite or mutating any byte of [dbFile] or its `-wal` sidecar. Also scans
+         * committed WAL Page-1 frames so an uncheckpointed schema upgrade is never missed.
          */
         internal fun readSqliteUserVersionReadOnly(dbFile: File): Int {
             if (!dbFile.isFile || dbFile.length() < SQLITE_HEADER_MIN_BYTES) return 0
-            return runCatching {
+            val mainVersion = runCatching {
                 val header = ByteArray(SQLITE_USER_VERSION_OFFSET + 4)
                 RandomAccessFile(dbFile, "r").use { raf ->
                     if (raf.read(header) < header.size) return@runCatching 0
                 }
-                for (i in SQLITE_MAGIC.indices) {
-                    if (header[i] != SQLITE_MAGIC[i]) return@runCatching 0
-                }
-                val b0 = header[SQLITE_USER_VERSION_OFFSET].toInt() and 0xFF
-                val b1 = header[SQLITE_USER_VERSION_OFFSET + 1].toInt() and 0xFF
-                val b2 = header[SQLITE_USER_VERSION_OFFSET + 2].toInt() and 0xFF
-                val b3 = header[SQLITE_USER_VERSION_OFFSET + 3].toInt() and 0xFF
-                val version = (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
-                version.coerceAtLeast(0)
+                parseSqliteHeaderUserVersion(header) ?: 0
             }.getOrDefault(0)
+            val walVersion = readWalCommittedUserVersionReadOnly(File("${dbFile.path}-wal")) ?: 0
+            return maxOf(mainVersion, walVersion)
         }
+
+        private fun parseSqliteHeaderUserVersion(header: ByteArray): Int? {
+            if (header.size < SQLITE_USER_VERSION_OFFSET + 4) return null
+            for (i in SQLITE_MAGIC.indices) {
+                if (header[i] != SQLITE_MAGIC[i]) return null
+            }
+            return readBeInt(header, SQLITE_USER_VERSION_OFFSET).coerceAtLeast(0)
+        }
+
+        private fun readWalCommittedUserVersionReadOnly(walFile: File): Int? {
+            if (!walFile.isFile || walFile.length() < WAL_HEADER_BYTES + WAL_FRAME_HEADER_BYTES) return null
+            return runCatching {
+                RandomAccessFile(walFile, "r").use { raf ->
+                    val walHeader = ByteArray(WAL_HEADER_BYTES)
+                    if (readFullyOrFalse(raf, walHeader).not()) return@runCatching null
+                    val magic = readBeInt(walHeader, 0)
+                    val bigEndianChecksum = when (magic) {
+                        WAL_MAGIC_BIG_ENDIAN -> true
+                        WAL_MAGIC_LITTLE_ENDIAN -> false
+                        else -> return@runCatching null
+                    }
+                    val pageSize = readBeInt(walHeader, 8)
+                    if (pageSize !in WAL_MIN_PAGE_SIZE..WAL_MAX_PAGE_SIZE || (pageSize and (pageSize - 1)) != 0) {
+                        return@runCatching null
+                    }
+                    val expectedHeaderS0 = readBeInt(walHeader, 24)
+                    val expectedHeaderS1 = readBeInt(walHeader, 28)
+                    val (hdrS0, hdrS1) = walChecksum(walHeader, 0, 24, 0, 0, bigEndianChecksum)
+                    if (hdrS0 != expectedHeaderS0 || hdrS1 != expectedHeaderS1) return@runCatching null
+
+                    val salt1 = readBeInt(walHeader, 16)
+                    val salt2 = readBeInt(walHeader, 20)
+                    var s0 = hdrS0
+                    var s1 = hdrS1
+                    val frameHeader = ByteArray(WAL_FRAME_HEADER_BYTES)
+                    val pageBytes = ByteArray(pageSize)
+                    var pendingPage1Version: Int? = null
+                    var committedVersion: Int? = null
+
+                    while (readFullyOrFalse(raf, frameHeader) && readFullyOrFalse(raf, pageBytes)) {
+                        if (readBeInt(frameHeader, 8) != salt1 || readBeInt(frameHeader, 12) != salt2) break
+                        val (midS0, midS1) = walChecksum(frameHeader, 0, 8, s0, s1, bigEndianChecksum)
+                        val (nextS0, nextS1) = walChecksum(pageBytes, 0, pageSize, midS0, midS1, bigEndianChecksum)
+                        if (nextS0 != readBeInt(frameHeader, 16) || nextS1 != readBeInt(frameHeader, 20)) break
+                        s0 = nextS0
+                        s1 = nextS1
+
+                        val pageNumber = readBeInt(frameHeader, 0)
+                        if (pageNumber == 1) {
+                            parseSqliteHeaderUserVersion(pageBytes)?.let { pendingPage1Version = it }
+                        }
+                        val dbSizeAfterCommit = readBeInt(frameHeader, 4)
+                        if (dbSizeAfterCommit > 0) {
+                            pendingPage1Version?.let { committedVersion = it }
+                            pendingPage1Version = null
+                        }
+                    }
+                    committedVersion
+                }
+            }.getOrNull()
+        }
+
+        private fun readFullyOrFalse(raf: RandomAccessFile, buf: ByteArray): Boolean {
+            var offset = 0
+            while (offset < buf.size) {
+                val n = raf.read(buf, offset, buf.size - offset)
+                if (n < 0) return false
+                offset += n
+            }
+            return true
+        }
+
+        private fun walChecksum(
+            bytes: ByteArray,
+            offset: Int,
+            length: Int,
+            initS0: Int,
+            initS1: Int,
+            bigEndian: Boolean,
+        ): Pair<Int, Int> {
+            var s0 = initS0
+            var s1 = initS1
+            var i = offset
+            val end = offset + length
+            while (i + 8 <= end) {
+                val x0 = if (bigEndian) readBeInt(bytes, i) else readLeInt(bytes, i)
+                val x1 = if (bigEndian) readBeInt(bytes, i + 4) else readLeInt(bytes, i + 4)
+                s0 += x0 + s1
+                s1 += x1 + s0
+                i += 8
+            }
+            return s0 to s1
+        }
+
+        private fun readBeInt(b: ByteArray, o: Int): Int =
+            ((b[o].toInt() and 0xFF) shl 24) or
+                ((b[o + 1].toInt() and 0xFF) shl 16) or
+                ((b[o + 2].toInt() and 0xFF) shl 8) or
+                (b[o + 3].toInt() and 0xFF)
+
+        private fun readLeInt(b: ByteArray, o: Int): Int =
+            (b[o].toInt() and 0xFF) or
+                ((b[o + 1].toInt() and 0xFF) shl 8) or
+                ((b[o + 2].toInt() and 0xFF) shl 16) or
+                ((b[o + 3].toInt() and 0xFF) shl 24)
 
         private fun checkpointWalReadWrite(dbFile: File) {
             val walFile = File("${dbFile.path}-wal")
@@ -333,6 +451,7 @@ internal fun copyAtomically(source: File, target: File) {
     val tmp = File(parent, "${target.name}.tmp")
     try {
         Files.copy(source.toPath(), tmp.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        FileChannel.open(tmp.toPath(), StandardOpenOption.WRITE).use { it.force(true) }
         atomicReplace(tmp, target)
     } catch (error: Throwable) {
         runCatching { tmp.delete() }

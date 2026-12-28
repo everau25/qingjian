@@ -522,4 +522,49 @@ class PersistentRootShellPropertyTest {
                 timeoutShell.close()
             }
         }
+
+    @Test
+    fun `P2-5 close defers termination while command is in flight and terminates immediately once command finishes`() =
+        runBugProperty(
+            bugId = "P2-5",
+            testName = "persistent_root_shell_close_defers_during_in_flight_command",
+        ) { _ ->
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val terminateCalls = AtomicInteger(0)
+            val shell = PersistentRootShell(
+                processFactory = {
+                    SimulatedSuProcess { cmd ->
+                        started.countDown()
+                        release.await(3, TimeUnit.SECONDS)
+                        Triple(0, "ok:$cmd", "")
+                    }
+                },
+                idleTimeoutMs = 60_000L,
+                terminator = { proc ->
+                    terminateCalls.incrementAndGet()
+                    proc.destroy()
+                },
+            )
+
+            coroutineScope {
+                val running = async(Dispatchers.IO) {
+                    shell.run("echo keepalive", timeoutMs = 4_000L)
+                }
+                started.await(2, TimeUnit.SECONDS).shouldBeTrue()
+
+                // Closing while a command is actively executing must NOT kill the in-flight process yet.
+                shell.close()
+                terminateCalls.get() shouldBe 0
+
+                release.countDown()
+                val result = running.await().shouldNotBeNull()
+                result.ok.shouldBeTrue()
+                result.stdout shouldBe "ok:echo keepalive"
+
+                // Immediately after the in-flight command completes, deferred close terminates the session.
+                terminateCalls.get() shouldBe 1
+                shell.hasActiveSession().shouldBeFalse()
+            }
+        }
 }

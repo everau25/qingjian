@@ -243,11 +243,9 @@ object RootNotificationDumpParser {
                 }
             }
 
-            if (currentPostTime == 0L) {
-                POST_TIME_REGEX.find(rawLine)?.let { pm ->
-                    val v = pm.groupValues[1].toLongOrNull() ?: 0L
-                    if (v >= 1_000_000_000_000L) currentPostTime = v
-                }
+            POST_TIME_REGEX.findAll(rawLine).forEach { pm ->
+                val v = pm.groupValues[1].toLongOrNull() ?: 0L
+                if (v >= 1_000_000_000_000L && v > currentPostTime) currentPostTime = v
             }
 
             val extraMatch = EXTRA_KEY_VALUE_REGEX.matchEntire(rawLine)

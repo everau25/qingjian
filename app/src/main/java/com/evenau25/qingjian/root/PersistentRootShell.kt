@@ -57,6 +57,7 @@ internal class PersistentRootShell(
     private val stateLock = Any()
     private var session: Session? = null
     private var inUse: Boolean = false
+    private var closePending: Boolean = false
     private var idleFuture: ScheduledFuture<*>? = null
 
     /**
@@ -101,9 +102,19 @@ internal class PersistentRootShell(
         val toTerminate = synchronized(stateLock) {
             idleFuture?.cancel(false)
             idleFuture = null
-            val existing = session
-            session = null
-            existing?.process
+            if (inUse) {
+                closePending = true
+                null
+            } else {
+                closePending = false
+                val existing = session
+                session = null
+                if (existing != null && existing.terminated.compareAndSet(false, true)) {
+                    existing.process
+                } else {
+                    null
+                }
+            }
         }
         toTerminate?.let(terminator)
     }
@@ -116,13 +127,16 @@ internal class PersistentRootShell(
         synchronized(stateLock) {
             idleFuture?.cancel(false)
             idleFuture = null
+            closePending = false
             inUse = true
             val existing = session
             if (existing != null && existing.process.isAlive) {
                 return existing
             }
             session = null
-            existing?.process?.let(terminator)
+            if (existing != null && existing.terminated.compareAndSet(false, true)) {
+                terminator(existing.process)
+            }
         }
         val proc = processFactory() ?: run {
             synchronized(stateLock) { inUse = false }
@@ -153,29 +167,45 @@ internal class PersistentRootShell(
     }
 
     private fun releaseUseAndScheduleIdle() {
-        synchronized(stateLock) {
+        val deferredTerminate = synchronized(stateLock) {
             inUse = false
-            val active = session ?: return
-            if (!active.process.isAlive) {
-                session = null
+            val active = session ?: run {
+                closePending = false
                 return
             }
-            idleFuture?.cancel(false)
-            val delayMs = idleTimeoutMs.coerceAtLeast(10L)
-            idleFuture = idleReaper.schedule({
-                val toClose = synchronized(stateLock) {
-                    if (inUse) {
-                        null
-                    } else {
-                        idleFuture = null
-                        val current = session
-                        session = null
-                        current?.process
+            if (closePending) {
+                closePending = false
+                idleFuture?.cancel(false)
+                idleFuture = null
+                session = null
+                if (active.terminated.compareAndSet(false, true)) active.process else null
+            } else if (!active.process.isAlive) {
+                session = null
+                null
+            } else {
+                idleFuture?.cancel(false)
+                val delayMs = idleTimeoutMs.coerceAtLeast(10L)
+                idleFuture = idleReaper.schedule({
+                    val toClose = synchronized(stateLock) {
+                        if (inUse) {
+                            null
+                        } else {
+                            idleFuture = null
+                            val current = session
+                            session = null
+                            if (current != null && current.terminated.compareAndSet(false, true)) {
+                                current.process
+                            } else {
+                                null
+                            }
+                        }
                     }
-                }
-                toClose?.let(terminator)
-            }, delayMs, TimeUnit.MILLISECONDS)
+                    toClose?.let(terminator)
+                }, delayMs, TimeUnit.MILLISECONDS)
+                null
+            }
         }
+        deferredTerminate?.let(terminator)
     }
 
     private suspend fun executeInSession(
