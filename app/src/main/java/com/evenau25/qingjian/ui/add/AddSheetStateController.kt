@@ -68,7 +68,7 @@ internal data class AddSheetFormState(
     fun toSavedAddDraft(): SavedAddDraft = SavedAddDraft(
         kind = kind, amountCents = calcState.valueCents ?: 0L, categoryId = categoryId,
         accountId = accountId, toAccountId = toAccountId, ledgerId = ledgerId.takeIf { it > 0L },
-        refundOfId = refundOfId, merchant = merchant.trim(), note = note.trim(),
+        refundOfId = refundOfId, merchant = if (kind == TransactionKind.TRANSFER) "" else merchant.trim(), note = note.trim(),
         occurredAtMs = occurredAtMs, discountCents = if (kind == TransactionKind.EXPENSE) discountCents else 0L,
     )
 }

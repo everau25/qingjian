@@ -443,7 +443,7 @@ internal fun buildAddSheetTransactionDraft(
     val trimmedMerchant = merchantInput.trim()
     val trimmedNote = noteInput.trim()
     val resolvedMerchant = when {
-        kind == TransactionKind.TRANSFER -> trimmedMerchant
+        kind == TransactionKind.TRANSFER -> ""
         trimmedMerchant.isNotEmpty() -> trimmedMerchant
         editingTx == null -> trimmedNote
         else -> ""

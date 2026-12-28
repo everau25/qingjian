@@ -976,4 +976,104 @@ class AddSheetStateControllerTest {
         ctrlTransfer.prepareSubmit(categoriesById = singleLedgerState.categoriesById)
             .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
     }
+
+    @Test
+    fun `P1-2 transfer never persists hidden merchant from expense switch, draft, or legacy transfer edit while keeping round-trip expense merchant`() {
+        // 1. New entry: type merchant in EXPENSE -> switch to TRANSFER -> hidden merchant must NOT leak into draft.
+        val newCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 80L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        newCtrl.onMerchantChange("星巴克")
+        newCtrl.onSelectKind(TransactionKind.TRANSFER, null, catsById, allCats)
+        newCtrl.onNoteChange("还招行信用卡")
+        listOf(CalcKey.D5, CalcKey.D0, CalcKey.D0).forEach(newCtrl::onCalcKey)
+        val newReady = newCtrl.prepareSubmit(categoriesById = catsById, newUidProvider = { "uid-transfer-1" })
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        newReady.draft.type shouldBe TransactionKind.TRANSFER
+        newReady.draft.merchant shouldBe ""
+        newReady.draft.note shouldBe "还招行信用卡"
+
+        // 2. Closing a blank TRANSFER after switching from EXPENSE with merchant only must NOT save a ghost draft.
+        val ghostDraftStore = FakeDraftStorage()
+        val blankTransferCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 81L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = ghostDraftStore,
+        )
+        blankTransferCtrl.onMerchantChange("星巴克")
+        blankTransferCtrl.onSelectKind(TransactionKind.TRANSFER, null, catsById, allCats)
+        blankTransferCtrl.state.toSavedAddDraft().merchant shouldBe ""
+        blankTransferCtrl.closeWithDraftCheck().shouldBeFalse()
+        ghostDraftStore.peek().shouldBeNull()
+
+        // 3. Switching EXPENSE -> TRANSFER -> back to EXPENSE before saving keeps typed merchant intact.
+        val roundTripCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 82L),
+            mainState = sampleState(),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        roundTripCtrl.onMerchantChange("星巴克")
+        roundTripCtrl.onSelectKind(TransactionKind.TRANSFER, null, catsById, allCats)
+        roundTripCtrl.onSelectKind(TransactionKind.EXPENSE, null, catsById, allCats)
+        listOf(CalcKey.D3, CalcKey.D5).forEach(roundTripCtrl::onCalcKey)
+        val roundTripReady = roundTripCtrl.prepareSubmit(categoriesById = catsById, newUidProvider = { "uid-exp-rt" })
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        roundTripReady.draft.type shouldBe TransactionKind.EXPENSE
+        roundTripReady.draft.merchant shouldBe "星巴克"
+
+        // 4. Editing an existing EXPENSE and converting it to TRANSFER clears hidden merchant.
+        val existingExp = sampleTx(
+            id = 830L,
+            type = TransactionKind.EXPENSE,
+            amountCents = 8_000L,
+            merchant = "星巴克",
+            note = "信用卡还款",
+        )
+        val convertCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 83L, editTxId = existingExp.id),
+            mainState = sampleState(listOf(existingExp)),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        convertCtrl.onSelectKind(TransactionKind.TRANSFER, null, catsById, allCats)
+        convertCtrl.onSelectToAccount(accCard.id)
+        val convertReady = convertCtrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        convertReady.draft.type shouldBe TransactionKind.TRANSFER
+        convertReady.draft.merchant shouldBe ""
+        convertReady.draft.note shouldBe "信用卡还款"
+
+        // 5. Editing an existing TRANSFER with a stuck ghost merchant clears it on save since transfer hides merchant input.
+        val legacyGhostTransfer = sampleTx(
+            id = 840L,
+            type = TransactionKind.TRANSFER,
+            amountCents = 12_000L,
+            categoryId = null,
+            accountId = accCash.id,
+            toAccountId = accCard.id,
+            merchant = "星巴克",
+            note = "账户互转",
+        )
+        val editTransferCtrl = AddSheetStateController.create(
+            request = AddSheetRequest(key = 84L, editTxId = legacyGhostTransfer.id),
+            mainState = sampleState(listOf(legacyGhostTransfer)),
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(),
+        )
+        val editTransferReady = editTransferCtrl.prepareSubmit(categoriesById = catsById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        editTransferReady.draft.type shouldBe TransactionKind.TRANSFER
+        editTransferReady.draft.merchant shouldBe ""
+        editTransferReady.draft.note shouldBe "账户互转"
+    }
 }
