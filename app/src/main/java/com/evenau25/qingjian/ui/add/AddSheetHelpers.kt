@@ -353,24 +353,36 @@ internal fun resolveInitialAddSheetForm(
             val nowTime = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalTime()
             combineDateAndTime(LocalDate.ofEpochDay(day), nowTime.hour, nowTime.minute, zoneId)
         } ?: restoredDraft?.occurredAtMs ?: nowMs
-    val rawCategoryId = editingTx?.categoryId ?: request.prefill?.categoryId ?: effectiveInitialRefundOrig?.categoryId
-        ?: restoredDraft?.categoryId ?: defaultCategoryForKind(kind, state.categories)?.id
     val categoryMap = state.categoriesById.ifEmpty { (state.allCategories.ifEmpty { state.categories }).associateBy { it.id } }
+    val accountMap = state.accountsById.ifEmpty { (state.allAccounts.ifEmpty { state.accounts }).associateBy { it.id } }
+    val draftCatId = restoredDraft?.categoryId?.takeIf { id ->
+        val cat = categoryMap[id] ?: return@takeIf false
+        !cat.isArchived && (
+            (kind == TransactionKind.INCOME && cat.direction == Direction.INCOME) ||
+                ((kind == TransactionKind.EXPENSE || kind == TransactionKind.REFUND) && cat.direction == Direction.EXPENSE)
+            )
+    }
+    val rawCategoryId = editingTx?.categoryId ?: request.prefill?.categoryId ?: effectiveInitialRefundOrig?.categoryId
+        ?: draftCatId ?: defaultCategoryForKind(kind, state.categories)?.id
     val categoryId = if (kind == TransactionKind.REFUND) {
         resolveRefundCategoryId(rawCategoryId, effectiveInitialRefundOrig, categoryMap)
             ?: defaultCategoryForKind(kind, state.categories)?.id
     } else {
         rawCategoryId
     }
+    val draftAccId = restoredDraft?.accountId?.takeIf { id -> accountMap[id]?.isArchived == false }
+    val draftToAccId = restoredDraft?.toAccountId?.takeIf { id -> accountMap[id]?.isArchived == false }
     val accountId = editingTx?.accountId ?: request.prefill?.accountId ?: effectiveInitialRefundOrig?.accountId
-        ?: restoredDraft?.accountId ?: state.accounts.firstOrNull()?.id
-    val toAccountId = editingTx?.toAccountId ?: restoredDraft?.toAccountId ?: state.accounts.getOrNull(1)?.id
+        ?: draftAccId ?: state.accounts.firstOrNull()?.id
+    val toAccountId = editingTx?.toAccountId ?: draftToAccId
+        ?: state.accounts.firstOrNull { it.id != accountId }?.id ?: state.accounts.getOrNull(1)?.id
+    val draftLedgerId = restoredDraft?.ledgerId?.takeIf { id -> state.ledgers.any { it.id == id } }
     val ledgerId = if (isEditRequest) {
         editingTx?.ledgerId ?: 0L
     } else {
         effectiveInitialRefundOrig?.ledgerId?.takeIf { it > 0L }
             ?: request.prefill?.ledgerId?.takeIf { it > 0L }
-            ?: restoredDraft?.ledgerId
+            ?: draftLedgerId
             ?: state.activeLedger?.id ?: state.ledgers.firstOrNull()?.id ?: 0L
     }
     val refundOfId = if (kind == TransactionKind.REFUND) {

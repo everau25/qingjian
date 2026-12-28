@@ -877,4 +877,103 @@ class AddSheetStateControllerTest {
         )
         java.time.Instant.ofEpochMilli(resolved.occurredAtMs).atZone(zone).toLocalDate() shouldBe targetCalendarDate
     }
+
+    @Test
+    fun `P1-3 restored draft validates deleted or archived ledger, accounts, and category with safe fallbacks`() {
+        val archivedAcc = accTravel.copy(isArchived = true)
+        val archivedCat = catTravel.copy(isArchived = true)
+        val remainingAccounts = listOf(accCash, accCard)
+        val allAccsWithArchived = remainingAccounts + archivedAcc
+        val remainingCats = listOf(catFood, catSalary)
+        val allCatsWithArchived = remainingCats + archivedCat
+        val singleLedgerState = MainUiState(
+            ledgers = listOf(ledgerA),
+            activeLedger = ledgerA,
+            accounts = remainingAccounts,
+            allAccounts = allAccsWithArchived,
+            categories = remainingCats,
+            allCategories = allCatsWithArchived,
+            accountsById = allAccsWithArchived.associateBy { it.id },
+            categoriesById = allCatsWithArchived.associateBy { it.id },
+        )
+
+        // 1. Deleted ledgerId, deleted accountId, deleted categoryId all fall back cleanly and allow submit.
+        val deletedRefsDraft = SavedAddDraft(
+            kind = TransactionKind.EXPENSE,
+            amountCents = 5_000L,
+            categoryId = 999L,
+            accountId = 888L,
+            toAccountId = 777L,
+            ledgerId = ledgerB.id, // deleted ledger
+            refundOfId = null,
+            merchant = "路边小店",
+            note = "午饭",
+            occurredAtMs = nowMs,
+        )
+        val ctrlDeleted = AddSheetStateController.create(
+            request = AddSheetRequest(key = 70L),
+            mainState = singleLedgerState,
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(deletedRefsDraft),
+        )
+        ctrlDeleted.state.draftBannerVisible.shouldBeTrue()
+        ctrlDeleted.state.ledgerId shouldBe ledgerA.id
+        ctrlDeleted.state.accountId shouldBe accCash.id
+        ctrlDeleted.state.toAccountId shouldBe accCard.id
+        ctrlDeleted.state.categoryId shouldBe catFood.id
+        val ready = ctrlDeleted.prepareSubmit(categoriesById = singleLedgerState.categoriesById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+        ready.draft.ledgerId shouldBe ledgerA.id
+        ready.draft.accountId shouldBe accCash.id
+        ready.draft.categoryId shouldBe catFood.id
+
+        // 2. Archived accountId / archived categoryId in a new draft also fall back to active defaults.
+        val archivedRefsDraft = SavedAddDraft(
+            kind = TransactionKind.EXPENSE,
+            amountCents = 3_200L,
+            categoryId = archivedCat.id,
+            accountId = archivedAcc.id,
+            toAccountId = null,
+            ledgerId = ledgerA.id,
+            refundOfId = null,
+            merchant = "书店",
+            note = "",
+            occurredAtMs = nowMs,
+        )
+        val ctrlArchived = AddSheetStateController.create(
+            request = AddSheetRequest(key = 71L),
+            mainState = singleLedgerState,
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(archivedRefsDraft),
+        )
+        ctrlArchived.state.accountId shouldBe accCash.id
+        ctrlArchived.state.categoryId shouldBe catFood.id
+
+        // 3. Transfer draft with valid accountId=accCard and deleted toAccountId falls back to distinct account.
+        val transferDraft = SavedAddDraft(
+            kind = TransactionKind.TRANSFER,
+            amountCents = 10_000L,
+            categoryId = null,
+            accountId = accCard.id,
+            toAccountId = 777L, // deleted
+            ledgerId = ledgerA.id,
+            refundOfId = null,
+            merchant = "",
+            note = "互转",
+            occurredAtMs = nowMs,
+        )
+        val ctrlTransfer = AddSheetStateController.create(
+            request = AddSheetRequest(key = 72L),
+            mainState = singleLedgerState,
+            zoneId = zone,
+            nowMs = nowMs,
+            draftStorage = FakeDraftStorage(transferDraft),
+        )
+        ctrlTransfer.state.accountId shouldBe accCard.id
+        ctrlTransfer.state.toAccountId shouldBe accCash.id
+        ctrlTransfer.prepareSubmit(categoriesById = singleLedgerState.categoriesById)
+            .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+    }
 }
