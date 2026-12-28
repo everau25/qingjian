@@ -829,6 +829,67 @@ class CsvCodecsPropertyTest {
         }
 
     @Test
+    fun `P1-17 Alipay official CSV parses income-marked refund rows as REFUND without breaking genuine income or expense`() =
+        runBugProperty(
+            bugId = "P1-17",
+            testName = "alipay_csv_income_direction_refund_rows_classified_as_refund",
+            iterations = 40,
+        ) { config ->
+            val zone = ZoneId.of("Asia/Shanghai")
+            val alipayHeader = listOf(
+                "交易时间", "交易分类", "交易对方", "对方账号", "商品说明", "收/支",
+                "金额", "收/付款方式", "交易状态", "交易订单号", "备注",
+            )
+            checkAll(
+                config,
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.syntheticNumericTxId(),
+                Arb.element(Charsets.UTF_8, gb18030),
+            ) { rawAmt, txId, charset ->
+                val origAmt = rawAmt.coerceAtLeast(200L)
+                val refundAmt = (origAmt / 2L).coerceAtLeast(1L)
+                val origStr = Money.format(origAmt)
+                val refStr = Money.format(refundAmt)
+
+                val rows = listOf(
+                    // 1. Original expense row (must stay EXPENSE even if status mentions 退款成功)
+                    listOf("2026-06-15 10:00:00", "餐饮美食", "示例餐饮店", "", "牛肉面套餐", "支出", origStr, "余额宝", "交易成功", "${txId}E1", ""),
+                    listOf("2026-06-15 10:05:00", "服饰装扮", "示例服饰店", "", "纯棉外套", "支出", origStr, "花呗", "退款成功", "${txId}E2", ""),
+                    // 2. Alipay refund row marked 收/支=收入 + 交易状态=退款成功 + 商品说明=退款-...
+                    listOf("2026-06-15 11:00:00", "餐饮美食", "示例餐饮店", "", "退款-牛肉面套餐", "收入", refStr, "余额宝", "退款成功", "${txId}E1_R1", ""),
+                    // 3. Alipay refund row marked 收/支=收入 + 交易状态=退款成功 (product without 退款 prefix)
+                    listOf("2026-06-15 11:05:00", "服饰装扮", "示例服饰店", "", "纯棉外套", "收入", refStr, "花呗", "退款成功", "${txId}E2_R2", ""),
+                    // 4. Alipay refund row marked 收/支=收入 + 商品说明 startsWith 退款 (status=交易成功)
+                    listOf("2026-06-15 11:10:00", "日用百货", "示例超市", "", "退款-抽纸整箱", "收入", refStr, "账户余额", "交易成功", "${txId}E3_R3", ""),
+                    // 5. Alipay refund row marked 收/支=收入 + 交易分类=退款
+                    listOf("2026-06-15 11:15:00", "退款", "示例书店", "", "退货款项", "收入", refStr, "账户余额", "交易成功", "${txId}E4_R4", ""),
+                    // 6. Existing 收/支=不计收支 refund row still parses as REFUND
+                    listOf("2026-06-15 11:20:00", "日用百货", "示例商铺", "", "商品部分退款", "不计收支", refStr, "余额宝", "退款成功", "${txId}E5_R5", ""),
+                    // 7. Genuine income rows MUST remain INCOME (including casual mention of 退款 in middle of personal transfer note)
+                    listOf("2026-06-15 12:00:00", "转账红包", "示例同事", "", "聚餐AA收款", "收入", origStr, "账户余额", "交易成功", "${txId}I1", ""),
+                    listOf("2026-06-15 12:05:00", "转账红包", "示例好友", "", "帮你代付后退款给你", "收入", origStr, "账户余额", "交易成功", "${txId}I2", ""),
+                )
+
+                val csv = "支付宝交易记录明细查询\r\n----\r\n" + buildCsvMulti(alipayHeader, rows)
+                val result = CsvImportParsers.parseBytes(csv.toByteArray(charset), zone)
+                result.format shouldBe CsvImportFormat.ALIPAY_OFFICIAL
+                result.errors.shouldBeEmpty()
+                result.rows shouldHaveSize 9
+
+                val byTxId = result.rows.associateBy { it.transactionId }
+                byTxId["${txId}E1"]!!.kind shouldBe TransactionKind.EXPENSE
+                byTxId["${txId}E2"]!!.kind shouldBe TransactionKind.EXPENSE
+                byTxId["${txId}E1_R1"]!!.kind shouldBe TransactionKind.REFUND
+                byTxId["${txId}E2_R2"]!!.kind shouldBe TransactionKind.REFUND
+                byTxId["${txId}E3_R3"]!!.kind shouldBe TransactionKind.REFUND
+                byTxId["${txId}E4_R4"]!!.kind shouldBe TransactionKind.REFUND
+                byTxId["${txId}E5_R5"]!!.kind shouldBe TransactionKind.REFUND
+                byTxId["${txId}I1"]!!.kind shouldBe TransactionKind.INCOME
+                byTxId["${txId}I2"]!!.kind shouldBe TransactionKind.INCOME
+            }
+        }
+
+    @Test
     fun `P0-6 QingJian CSV header and parser preserve refundOfUid and reviewState while rejecting invalid values and keeping legacy compat`() =
         runBugProperty(
             bugId = "P0-6",

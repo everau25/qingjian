@@ -356,7 +356,11 @@ internal object CsvPlatformParsers {
                 val product = fields["商品说明"] ?: fields["商品名称"] ?: ""
                 val kind = when (rawDir) {
                     "支出" -> TransactionKind.EXPENSE
-                    "收入" -> TransactionKind.INCOME
+                    "收入" -> when {
+                        status.contains("退款成功") || product.startsWith("退款") || alipayCategory == "退款" ->
+                            TransactionKind.REFUND
+                        else -> TransactionKind.INCOME
+                    }
                     "不计收支", "其他", "" -> when {
                         status.contains("退款成功") || product.contains("退款") -> TransactionKind.REFUND
                         alipayCategory.contains("转账") || alipayCategory.contains("投资理财") ||
