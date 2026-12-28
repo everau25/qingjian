@@ -73,6 +73,7 @@ fun TrendBarOrLineChart(
     onSelectIndex: (Int?) -> Unit,
     modifier: Modifier = Modifier,
     dailyAvgCents: Long? = null,
+    avgLabelPrefix: String = defaultTrendAverageLabelPrefix(periodType),
 ) {
     val jade = LocalJadeColors.current
     val accent = if (isIncome) jade.income else MaterialTheme.colorScheme.primary
@@ -186,7 +187,7 @@ fun TrendBarOrLineChart(
                             .padding(horizontal = 5.dp, vertical = 1.dp),
                     ) {
                         Text(
-                            text = "均 ${formatTrendAxisLabel(safeAvg)}",
+                            text = formatTrendAverageBadgeText(safeAvg, avgLabelPrefix),
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.Medium),
                             color = accent,
                             maxLines = 1,
@@ -394,6 +395,14 @@ private fun DonutTopLegendStrip(
         }
     }
 }
+
+internal fun defaultTrendAverageLabelPrefix(periodType: StatsPeriodType): String =
+    if (periodType == StatsPeriodType.YEAR) "月均" else "均"
+
+internal fun formatTrendAverageBadgeText(
+    averageCents: Long,
+    labelPrefix: String,
+): String = "$labelPrefix ${formatTrendAxisLabel(averageCents)}"
 
 fun formatPercent(ratio: Double): String {
     val safe = if (ratio.isFinite()) ratio.coerceIn(0.0, 1.0) else 0.0

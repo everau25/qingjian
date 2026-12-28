@@ -162,6 +162,7 @@ fun StatsScreen(
             val breakdown = if (isIncome) summary.incomeCategoryBreakdown else summary.categoryBreakdown
             val daysInPeriod = countPeriodDays(periodType, anchorDate)
             val dailyAvgCents = if (daysInPeriod > 0) totalCents / daysInPeriod else 0L
+            val trendAvgRef = resolveTrendAverageReference(periodType, totalCents, anchorDate)
 
             item(key = "stats_overview") {
                 StatsHeroCard(
@@ -200,7 +201,8 @@ fun StatsScreen(
                                 privacyMask = privacyMask,
                                 selectedIndex = selectedTrendIdx,
                                 onSelectIndex = { selectedTrendIdx = it },
-                                dailyAvgCents = dailyAvgCents,
+                                dailyAvgCents = trendAvgRef.averageCents,
+                                avgLabelPrefix = trendAvgRef.labelPrefix,
                             )
                         }
                     }
@@ -356,6 +358,34 @@ private fun StatsTopBar(
             onOpenRootCenter = onOpenRootCenter,
             onOpenMine = onOpenMine,
         )
+    }
+}
+
+internal data class TrendAverageReference(
+    val averageCents: Long,
+    val labelPrefix: String,
+)
+
+internal fun resolveTrendAverageReference(
+    periodType: StatsPeriodType,
+    totalCents: Long,
+    anchorDate: LocalDate,
+): TrendAverageReference {
+    val safeTotal = totalCents.coerceAtLeast(0L)
+    return when (periodType) {
+        StatsPeriodType.YEAR -> TrendAverageReference(
+            averageCents = safeTotal / 12L,
+            labelPrefix = "月均",
+        )
+        StatsPeriodType.WEEK,
+        StatsPeriodType.MONTH,
+        -> {
+            val days = countPeriodDays(periodType, anchorDate)
+            TrendAverageReference(
+                averageCents = if (days > 0) safeTotal / days else 0L,
+                labelPrefix = "均",
+            )
+        }
     }
 }
 

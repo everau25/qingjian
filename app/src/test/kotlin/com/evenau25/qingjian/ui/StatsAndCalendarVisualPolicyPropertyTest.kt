@@ -7,6 +7,7 @@
 package com.evenau25.qingjian.ui
 
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.pbt.runBugProperty
@@ -17,9 +18,12 @@ import com.evenau25.qingjian.ui.state.computeCalendarDayTotals
 import com.evenau25.qingjian.ui.state.computeHomeSummary
 import com.evenau25.qingjian.ui.components.RootShieldVisualState
 import com.evenau25.qingjian.ui.components.computeMonotoneCubicSlopes
+import com.evenau25.qingjian.ui.components.defaultTrendAverageLabelPrefix
+import com.evenau25.qingjian.ui.components.formatTrendAverageBadgeText
 import com.evenau25.qingjian.ui.components.resolveRootShieldVisualState
 import com.evenau25.qingjian.ui.components.shouldShowHomeRootRecoveryBanner
 import com.evenau25.qingjian.ui.mine.resolveMineRootStatusLabel
+import com.evenau25.qingjian.ui.stats.resolveTrendAverageReference
 import io.kotest.common.ExperimentalKotest
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
@@ -428,4 +432,94 @@ class StatsAndCalendarVisualPolicyPropertyTest {
             }
         }
     }
+
+    @Test
+    fun `P1-10 yearly trend chart uses monthly average reference line and label while HeroCard keeps daily average`() =
+        runBugProperty(
+            bugId = "P1-10",
+            testName = "yearly_trend_chart_uses_monthly_average_scale_and_label",
+        ) { config ->
+            // Concrete bug regression: ¥36,500/year -> monthly average ≈ ¥3,041.66 (304_166 cents), NEVER daily ¥100 (10_000 cents).
+            val concreteYear = resolveTrendAverageReference(
+                periodType = StatsPeriodType.YEAR,
+                totalCents = 3_650_000L,
+                anchorDate = LocalDate.of(2026, 6, 15),
+            )
+            concreteYear.averageCents shouldBe 304_166L
+            concreteYear.labelPrefix shouldBe "月均"
+            formatTrendAverageBadgeText(concreteYear.averageCents, concreteYear.labelPrefix) shouldBe "月均 ¥3042"
+            defaultTrendAverageLabelPrefix(StatsPeriodType.YEAR) shouldBe "月均"
+            defaultTrendAverageLabelPrefix(StatsPeriodType.MONTH) shouldBe "均"
+            defaultTrendAverageLabelPrefix(StatsPeriodType.WEEK) shouldBe "均"
+
+            // Property check across all periods, leap/non-leap years, all 12 months, and arbitrary totals.
+            val yearArb = Arb.of(2024, 2025, 2026, 2028)
+            val totalArb = Arb.long(0L..100_000_000L).withEdgecases(0L, 12L, 365L, 3_650_000L, 12_000_000L)
+            checkAll(
+                config,
+                Arb.enum<StatsPeriodType>(),
+                yearArb,
+                Arb.int(1..12),
+                totalArb,
+            ) { periodType, year, month, totalCents ->
+                val anchor = LocalDate.of(year, month, 15)
+                val ref = resolveTrendAverageReference(periodType, totalCents, anchor)
+                when (periodType) {
+                    StatsPeriodType.YEAR -> {
+                        ref.averageCents shouldBe (totalCents / 12L)
+                        ref.labelPrefix shouldBe "月均"
+                        formatTrendAverageBadgeText(ref.averageCents, ref.labelPrefix).startsWith("月均 ¥").shouldBeTrue()
+                    }
+                    StatsPeriodType.MONTH -> {
+                        val expectedDays = YearMonth.of(year, month).lengthOfMonth()
+                        ref.averageCents shouldBe (totalCents / expectedDays)
+                        ref.labelPrefix shouldBe "均"
+                        formatTrendAverageBadgeText(ref.averageCents, ref.labelPrefix).startsWith("均 ¥").shouldBeTrue()
+                    }
+                    StatsPeriodType.WEEK -> {
+                        ref.averageCents shouldBe (totalCents / 7L)
+                        ref.labelPrefix shouldBe "均"
+                        formatTrendAverageBadgeText(ref.averageCents, ref.labelPrefix).startsWith("均 ¥").shouldBeTrue()
+                    }
+                }
+            }
+
+            // Uniform monthly spend invariant: 12 equal months of m cents -> YEAR reference line equals m exactly.
+            checkAll(config, Arb.long(1L..10_000_000L)) { monthlySpend ->
+                val yearRef = resolveTrendAverageReference(
+                    periodType = StatsPeriodType.YEAR,
+                    totalCents = monthlySpend * 12L,
+                    anchorDate = LocalDate.of(2026, 1, 1),
+                )
+                yearRef.averageCents shouldBe monthlySpend
+            }
+
+            // Structural wiring guard: HeroCard keeps dailyAvgCents while TrendBarOrLineChart uses trendAvgRef.
+            val repoRoot = generateSequence(java.io.File(System.getProperty("user.dir") ?: ".").canonicalFile) {
+                it.parentFile
+            }.firstNotNullOfOrNull { dir ->
+                when {
+                    java.io.File(dir, "settings.gradle.kts").isFile &&
+                        java.io.File(dir, "app/build.gradle.kts").isFile -> dir
+                    java.io.File(dir, "qingjian/settings.gradle.kts").isFile &&
+                        java.io.File(dir, "qingjian/app/build.gradle.kts").isFile -> java.io.File(dir, "qingjian")
+                    else -> null
+                }
+            } ?: error("Unable to locate qingjian repository root")
+
+            val statsSrc = java.io.File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/stats/StatsScreen.kt",
+            ).readText(Charsets.UTF_8)
+            val chartsSrc = java.io.File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/components/ChartsCanvas.kt",
+            ).readText(Charsets.UTF_8)
+
+            statsSrc.contains("dailyAvgCents = dailyAvgCents,").shouldBeTrue()
+            statsSrc.contains("resolveTrendAverageReference(").shouldBeTrue()
+            statsSrc.contains("dailyAvgCents = trendAvgRef.averageCents,").shouldBeTrue()
+            statsSrc.contains("avgLabelPrefix = trendAvgRef.labelPrefix,").shouldBeTrue()
+            chartsSrc.contains("formatTrendAverageBadgeText(").shouldBeTrue()
+        }
 }
