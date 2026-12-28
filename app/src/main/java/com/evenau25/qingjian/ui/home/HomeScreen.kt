@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
@@ -46,6 +47,7 @@ import com.evenau25.qingjian.ui.components.RootRecoveryBanner
 import com.evenau25.qingjian.ui.components.SummarySkeletonCard
 import com.evenau25.qingjian.ui.components.SwipeableTransactionRow
 import com.evenau25.qingjian.ui.components.reconcileRevealedRowId
+import com.evenau25.qingjian.ui.components.shouldCollapseRevealedRowOnScroll
 import com.evenau25.qingjian.ui.components.shouldShowHomeRootRecoveryBanner
 import com.evenau25.qingjian.ui.lock.LocalAppLocked
 import com.evenau25.qingjian.ui.lock.shouldShowInAppModal
@@ -83,6 +85,7 @@ fun HomeScreen(
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var lastHandledError by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val activeSelectedIds = reconcileSelectionOnScopeChange(lastSelectionScope, selectionScope, selectedIds)
     val inSelectionMode = activeSelectedIds.isNotEmpty()
@@ -108,6 +111,12 @@ fun HomeScreen(
             revealedTxId = null
             showBatchDeleteConfirm = false
             lastSelectionScope = selectionScope
+        }
+    }
+
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (shouldCollapseRevealedRowOnScroll(listState.isScrollInProgress, revealedTxId != null)) {
+            revealedTxId = null
         }
     }
 
@@ -224,6 +233,7 @@ fun HomeScreen(
             }
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = JadeSpacing.lg,
@@ -314,7 +324,7 @@ fun HomeScreen(
                     return@LazyColumn
                 }
                 for (group in state.homeDayGroups) {
-                    stickyHeader(key = "day_header_${group.date}_${state.viewKey}") {
+                    stickyHeader(key = homeDayStickyHeaderKey(group.date)) {
                         DayStickyHeader(group = group, today = state.today, privacyMask = privacyMask)
                     }
                     item(key = "day_card_${group.date}") {

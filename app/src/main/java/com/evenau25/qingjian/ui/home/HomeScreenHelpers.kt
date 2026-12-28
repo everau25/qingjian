@@ -35,6 +35,7 @@ import com.evenau25.qingjian.ui.state.formatMonthLabel
 import com.evenau25.qingjian.ui.theme.JadeRadii
 import com.evenau25.qingjian.ui.theme.JadeSpacing
 import com.evenau25.qingjian.ui.theme.LocalJadeColors
+import java.time.LocalDate
 import java.time.YearMonth
 
 /** Context key defining the visible Home list scope for multi-select membership. */
@@ -50,6 +51,9 @@ internal fun selectionScopeOf(state: MainUiState): HomeSelectionScope = HomeSele
     selectedMonth = state.selectedMonth,
     activeFilter = state.activeFilter,
 )
+
+/** Stable per-date key for Home's sticky day header (decoupled from transient search/viewKey churn). */
+internal fun homeDayStickyHeaderKey(date: LocalDate): String = "day_header_$date"
 
 /**
  * Reconciles multi-select [selectedIds] when the active ledger, selected month, or filter changes.

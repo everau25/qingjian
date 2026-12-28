@@ -112,6 +112,16 @@ internal fun reconcileRevealedRowId(
     return currentRevealedId.takeIf { it in visibleTxIds }
 }
 
+internal fun shouldCollapseRevealedRowOnScroll(
+    isScrollInProgress: Boolean,
+    hasRevealedRow: Boolean,
+): Boolean = isScrollInProgress && hasRevealedRow
+
+internal fun initialSwipeRevealOffsetPx(
+    isRevealed: Boolean,
+    revealWidthPx: Float,
+): Float = if (isRevealed && revealWidthPx > 0f) -revealWidthPx else 0f
+
 @Composable
 internal fun SwipeTrayActionButton(
     width: Dp,

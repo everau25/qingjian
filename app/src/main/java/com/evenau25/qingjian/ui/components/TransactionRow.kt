@@ -354,7 +354,7 @@ fun SwipeableTransactionRow(
     val jade = LocalJadeColors.current
     val actionButtonWidth = 68.dp
     val revealWidthPx = with(LocalDensity.current) { (actionButtonWidth * 2).toPx() }
-    val offsetAnim = remember { Animatable(0f) }
+    val offsetAnim = remember { Animatable(initialSwipeRevealOffsetPx(isRevealed, revealWidthPx)) }
     val scope = rememberCoroutineScope()
     val currentIsRevealed by rememberUpdatedState(isRevealed)
     val currentHasOtherRevealed by rememberUpdatedState(hasOtherRevealedRow)

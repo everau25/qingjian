@@ -159,4 +159,43 @@ class TransactionRowSwipePolicyPropertyTest {
                 ).shouldBeNull()
             }
         }
+
+    @Test
+    fun `P2-3 vertical list scroll collapses revealed tray and remounted revealed row initializes without replay`() =
+        runBugProperty(
+            bugId = "P2-3",
+            testName = "swipe_tray_scroll_collapse_and_initial_offset_policy",
+        ) { config ->
+            checkAll(
+                config,
+                Arb.boolean(),
+                Arb.boolean(),
+                Arb.float(0f..500f),
+            ) { scrolling, hasRevealed, revealWidthPx ->
+                shouldCollapseRevealedRowOnScroll(scrolling, hasRevealed) shouldBe (scrolling && hasRevealed)
+
+                val expectedInitial = if (hasRevealed && revealWidthPx > 0f) -revealWidthPx else 0f
+                initialSwipeRevealOffsetPx(hasRevealed, revealWidthPx) shouldBe expectedInitial
+            }
+
+            // Negative width clamps safely to 0f.
+            initialSwipeRevealOffsetPx(isRevealed = true, revealWidthPx = -100f) shouldBe 0f
+
+            // Structural guard: SwipeableTransactionRow initializes Animatable via initialSwipeRevealOffsetPx.
+            val start = java.io.File(System.getProperty("user.dir") ?: ".").canonicalFile
+            val repoRoot = generateSequence(start) { it.parentFile }.firstNotNullOfOrNull { dir ->
+                when {
+                    java.io.File(dir, "settings.gradle.kts").isFile &&
+                        java.io.File(dir, "app/build.gradle.kts").isFile -> dir
+                    java.io.File(dir, "qingjian/settings.gradle.kts").isFile &&
+                        java.io.File(dir, "qingjian/app/build.gradle.kts").isFile -> java.io.File(dir, "qingjian")
+                    else -> null
+                }
+            } ?: error("Unable to locate qingjian repository root")
+            val rowSrc = java.io.File(
+                repoRoot,
+                "app/src/main/java/com/evenau25/qingjian/ui/components/TransactionRow.kt",
+            ).readText(Charsets.UTF_8)
+            rowSrc.contains("initialSwipeRevealOffsetPx(isRevealed, revealWidthPx)").shouldBeTrue()
+        }
 }

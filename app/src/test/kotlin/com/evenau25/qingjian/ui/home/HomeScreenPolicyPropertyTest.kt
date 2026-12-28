@@ -426,6 +426,27 @@ class HomeScreenPolicyPropertyTest {
         filterBarSrc shouldContain "formatHomeFilterCategoryChipLabel("
     }
 
+    @Test
+    fun `P2-3 HomeScreen uses stable date-only stickyHeader key and collapses revealed swipe tray on vertical scroll`() {
+        val d1 = LocalDate.of(2026, 12, 10)
+        val d2 = LocalDate.of(2026, 12, 11)
+        homeDayStickyHeaderKey(d1) shouldBe "day_header_2026-12-10"
+        homeDayStickyHeaderKey(d2) shouldBe "day_header_2026-12-11"
+        (homeDayStickyHeaderKey(d1) != homeDayStickyHeaderKey(d2)).shouldBeTrue()
+
+        val repoRoot = locateRepoRoot()
+        val homeSrc = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/home/HomeScreen.kt",
+        ).readText(Charsets.UTF_8)
+        homeSrc shouldContain "stickyHeader(key = homeDayStickyHeaderKey(group.date))"
+        homeSrc.contains("day_header_\${group.date}_\${state.viewKey}").shouldBeFalse()
+        homeSrc shouldContain "rememberLazyListState()"
+        homeSrc shouldContain "LaunchedEffect(listState.isScrollInProgress)"
+        homeSrc shouldContain "shouldCollapseRevealedRowOnScroll("
+        homeSrc shouldContain "state = listState"
+    }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {
