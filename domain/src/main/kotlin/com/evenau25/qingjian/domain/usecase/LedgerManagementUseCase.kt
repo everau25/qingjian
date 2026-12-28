@@ -348,16 +348,14 @@ class LedgerManagementUseCase(
     suspend fun saveBudget(budget: Budget): Long {
         if (budget.limitCents <= 0L) throw DomainValidationException("预算金额必须大于 0")
         return txRunner.inTransaction {
-            if (budget.id > 0L) {
-                val conflict = budgetRepo.getByLedger(budget.ledgerId).any { other ->
-                    other.id != budget.id &&
-                        other.categoryId == budget.categoryId &&
-                        other.periodType == budget.periodType &&
-                        other.yearMonth == budget.yearMonth
-                }
-                if (conflict) {
-                    throw DomainValidationException("该周期与分类下已存在预算，请直接编辑原预算")
-                }
+            val conflict = budgetRepo.getByLedger(budget.ledgerId).any { other ->
+                other.id != budget.id &&
+                    other.categoryId == budget.categoryId &&
+                    other.periodType == budget.periodType &&
+                    other.yearMonth == budget.yearMonth
+            }
+            if (conflict) {
+                throw DomainValidationException("该周期与分类下已存在预算，请直接编辑原预算")
             }
             budgetRepo.upsert(budget.copy(updatedAtMs = clock.nowMillis()))
         }

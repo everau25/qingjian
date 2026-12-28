@@ -687,4 +687,82 @@ class StatsAndBudgetPropertyTest {
                 fixture.manage.saveBudget(otherLedgerBudget.copy(limitCents = limitA + 500L)) shouldBe otherLedgerBudgetId
             }
         }
+
+    @Test
+    fun `P2-6 saveBudget rejects duplicate scope on CREATE as well as EDIT without overwriting existing limit or alertThresholdPct`() =
+        runBugProperty(
+            bugId = "P2-6",
+            testName = "save_budget_create_duplicate_rejected_uniformly",
+            iterations = 60,
+        ) { config ->
+            val periodArb = Arb.element(BudgetPeriodType.WEEKLY, BudgetPeriodType.MONTHLY, BudgetPeriodType.YEARLY)
+            val catChoiceArb = Arb.element(null, 1L, 2L)
+            checkAll(
+                config,
+                periodArb,
+                catChoiceArb,
+                SyntheticArbs.realisticBillCents(),
+                SyntheticArbs.realisticBillCents(),
+                Arb.int(50..95),
+            ) { periodType, catChoice, originalLimit, duplicateLimit, customThreshold ->
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(TestClockPort())
+                val basics = db.seedBasicLedgerAndCategories()
+                val secondLedgerId = db.ledgerRepo.upsert(
+                    Ledger(uid = "ledger_second_p26", name = "家庭账本", isDefault = false, sortOrder = 1),
+                )
+                val catId = when (catChoice) {
+                    1L -> basics.foodCategoryId
+                    2L -> basics.fallbackExpenseCategoryId
+                    else -> null
+                }
+
+                val existingId = fixture.manage.saveBudget(
+                    Budget(
+                        id = 0L,
+                        ledgerId = basics.ledgerId,
+                        categoryId = catId,
+                        periodType = periodType,
+                        yearMonth = 0,
+                        limitCents = originalLimit,
+                        alertThresholdPct = customThreshold,
+                    ),
+                )
+
+                // Creating (id = 0L) another budget with identical (ledgerId, categoryId, periodType, yearMonth)
+                // MUST be rejected uniformly instead of silently overwriting the original budget.
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.saveBudget(
+                        Budget(
+                            id = 0L,
+                            ledgerId = basics.ledgerId,
+                            categoryId = catId,
+                            periodType = periodType,
+                            yearMonth = 0,
+                            limitCents = duplicateLimit,
+                            alertThresholdPct = 80,
+                        ),
+                    )
+                }.message shouldBe "该周期与分类下已存在预算，请直接编辑原预算"
+
+                // Existing budget remains 100% intact (original limitCents and custom alertThresholdPct preserved).
+                val stored = db.budgetRepo.getByLedger(basics.ledgerId).single()
+                stored.id shouldBe existingId
+                stored.limitCents shouldBe originalLimit
+                stored.alertThresholdPct shouldBe customThreshold
+
+                // Same scope in a different ledger still creates cleanly.
+                val otherId = fixture.manage.saveBudget(
+                    Budget(
+                        id = 0L,
+                        ledgerId = secondLedgerId,
+                        categoryId = catId,
+                        periodType = periodType,
+                        yearMonth = 0,
+                        limitCents = duplicateLimit,
+                    ),
+                )
+                db.budgetRepo.getByLedger(secondLedgerId).single().id shouldBe otherId
+            }
+        }
 }

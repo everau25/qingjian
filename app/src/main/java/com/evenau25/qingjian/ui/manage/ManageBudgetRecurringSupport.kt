@@ -19,6 +19,7 @@ import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.usecase.BudgetCycleCalculator
 import com.evenau25.qingjian.domain.usecase.ComputeStatsUseCase
+import com.evenau25.qingjian.ui.state.formatDisplayMoney
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
@@ -249,6 +250,32 @@ internal fun buildSavedBudget(
         limitCents = limitCents,
         updatedAtMs = nowMs,
     )
+}
+
+/** Finds an existing budget colliding with `(ledgerId, categoryId, periodType, yearMonth)`. */
+internal fun findConflictingBudget(
+    existingBudgets: List<Budget>,
+    editingBudgetId: Long?,
+    ledgerId: Long,
+    categoryId: Long?,
+    periodType: BudgetPeriodType,
+    yearMonth: Int = 0,
+): Budget? = existingBudgets.firstOrNull { other ->
+    other.id != editingBudgetId &&
+        other.ledgerId == ledgerId &&
+        other.categoryId == categoryId &&
+        other.periodType == periodType &&
+        other.yearMonth == yearMonth
+}
+
+/** Privacy-safe inline conflict notice shown when a duplicate budget scope is selected. */
+internal fun formatBudgetDuplicateNotice(
+    existing: Budget,
+    privacyMask: Boolean,
+): String {
+    val period = budgetPeriodDisplayLabel(existing.periodType)
+    val limit = formatDisplayMoney(existing.limitCents, privacyMask, includeSymbol = true)
+    return "当前账本该范围已有${period}预算（$limit），请直接编辑原预算"
 }
 
 internal fun formatRecurringAccountDisplay(

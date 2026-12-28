@@ -715,4 +715,97 @@ class BudgetAndRecurringManagePropertyTest {
             recurringScreenText shouldContain "viewModel.toggleRecurringRule(rule.id, enabled)"
             recurringScreenText shouldContain "onFailure"
         }
+
+    @Test
+    fun `P2-6 BudgetManage detects duplicate scopes with privacy-safe copy and surfaces multi-ledger banner and switcher`() =
+        runBugProperty(
+            bugId = "P2-6",
+            testName = "budget_duplicate_detection_privacy_notice_and_multi_ledger_wiring",
+            iterations = 50,
+        ) { config ->
+            val foodBudgetMonthly = Budget(
+                id = 10L,
+                ledgerId = 1L,
+                categoryId = 1L,
+                periodType = BudgetPeriodType.MONTHLY,
+                yearMonth = 0,
+                limitCents = 150_000L,
+            )
+            val totalBudgetWeekly = Budget(
+                id = 11L,
+                ledgerId = 1L,
+                categoryId = null,
+                periodType = BudgetPeriodType.WEEKLY,
+                yearMonth = 0,
+                limitCents = 50_000L,
+            )
+            val otherLedgerFoodMonthly = Budget(
+                id = 12L,
+                ledgerId = 2L,
+                categoryId = 1L,
+                periodType = BudgetPeriodType.MONTHLY,
+                yearMonth = 0,
+                limitCents = 200_000L,
+            )
+            val existing = listOf(foodBudgetMonthly, totalBudgetWeekly, otherLedgerFoodMonthly)
+
+            // Create mode (editingBudgetId = null) detects exact same-ledger collisions and ignores distinct dimensions.
+            findConflictingBudget(existing, null, 1L, 1L, BudgetPeriodType.MONTHLY, 0) shouldBe foodBudgetMonthly
+            findConflictingBudget(existing, null, 1L, null, BudgetPeriodType.WEEKLY, 0) shouldBe totalBudgetWeekly
+            findConflictingBudget(existing, null, 1L, 1L, BudgetPeriodType.WEEKLY, 0).shouldBeNull()
+            findConflictingBudget(existing, null, 1L, 2L, BudgetPeriodType.MONTHLY, 0).shouldBeNull()
+            findConflictingBudget(existing, null, 3L, 1L, BudgetPeriodType.MONTHLY, 0).shouldBeNull()
+
+            // Edit mode ignores self, yet still flags switching onto another existing budget's scope.
+            findConflictingBudget(existing, foodBudgetMonthly.id, 1L, 1L, BudgetPeriodType.MONTHLY, 0).shouldBeNull()
+            findConflictingBudget(existing, totalBudgetWeekly.id, 1L, 1L, BudgetPeriodType.MONTHLY, 0) shouldBe foodBudgetMonthly
+
+            checkAll(
+                config,
+                Arb.enum<BudgetPeriodType>(),
+                Arb.long(100L..500_000L),
+            ) { periodType, limitCents ->
+                val target = Budget(
+                    id = 99L,
+                    ledgerId = 1L,
+                    categoryId = 1L,
+                    periodType = periodType,
+                    yearMonth = 0,
+                    limitCents = limitCents,
+                )
+                val visibleNotice = formatBudgetDuplicateNotice(target, privacyMask = false)
+                visibleNotice shouldContain budgetPeriodDisplayLabel(periodType)
+                visibleNotice shouldContain "请直接编辑原预算"
+
+                val maskedNotice = formatBudgetDuplicateNotice(target, privacyMask = true)
+                maskedNotice shouldContain "****"
+                maskedNotice shouldContain "请直接编辑原预算"
+                Regex("\\d").containsMatchIn(maskedNotice) shouldBe false
+            }
+
+            // Structural guard: BudgetManageScreen shows multi-ledger switcher, ledger label in dialog, and duplicate edit shortcut.
+            var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+            var repoRoot: File? = null
+            while (dir != null) {
+                if (File(dir, "settings.gradle.kts").isFile && File(dir, "app/build.gradle.kts").isFile) {
+                    repoRoot = dir
+                    break
+                }
+                val child = File(dir, "qingjian")
+                if (File(child, "settings.gradle.kts").isFile && File(child, "app/build.gradle.kts").isFile) {
+                    repoRoot = child
+                    break
+                }
+                dir = dir.parentFile
+            }
+            val budgetScreenSrc = File(
+                repoRoot.shouldNotBeNull(),
+                "app/src/main/java/com/evenau25/qingjian/ui/manage/BudgetManageScreen.kt",
+            ).readText(Charsets.UTF_8)
+            budgetScreenSrc shouldContain "BudgetActiveLedgerCard("
+            budgetScreenSrc shouldContain "LedgerPickerSheet("
+            budgetScreenSrc shouldContain "findConflictingBudget("
+            budgetScreenSrc shouldContain "去编辑原预算"
+            budgetScreenSrc shouldContain "所属账本："
+        }
 }

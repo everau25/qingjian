@@ -8,8 +8,6 @@ package com.evenau25.qingjian.ui.manage
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,7 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -29,7 +26,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -42,7 +38,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.R
 import com.evenau25.qingjian.core.Money
@@ -57,6 +52,7 @@ import com.evenau25.qingjian.ui.components.DeleteConfirmSpec
 import com.evenau25.qingjian.ui.components.EmptyStateCard
 import com.evenau25.qingjian.ui.components.QingJianSnackbarHost
 import com.evenau25.qingjian.ui.components.ResponsiveContentBox
+import com.evenau25.qingjian.ui.home.LedgerPickerSheet
 import com.evenau25.qingjian.ui.lock.LocalAppLocked
 import com.evenau25.qingjian.ui.state.LedgerViewModel
 import com.evenau25.qingjian.ui.state.MainUiState
@@ -87,6 +83,7 @@ fun BudgetManageScreen(
     var createDefaultPeriod by remember { mutableStateOf(BudgetPeriodType.MONTHLY) }
     var deleting by remember { mutableStateOf<Budget?>(null) }
     var showMonthStartPicker by remember { mutableStateOf(false) }
+    var showLedgerPicker by remember { mutableStateOf(false) }
 
     val zoneId = viewModel.zoneId
     val weekStart = state.prefs.weekStartDay.toDayOfWeek()
@@ -171,6 +168,11 @@ fun BudgetManageScreen(
                 contentPadding = PaddingValues(horizontal = JadeSpacing.lg, vertical = JadeSpacing.md),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (state.ledgers.size > 1 && state.activeLedger != null) {
+                    item(key = "active_ledger") {
+                        BudgetActiveLedgerCard(state.activeLedger) { showLedgerPicker = true }
+                    }
+                }
                 item(key = "cycle_settings") {
                     BudgetCycleSettingsCard(
                         today = state.today,
@@ -314,12 +316,32 @@ fun BudgetManageScreen(
         )
     }
 
+    if (showLedgerPicker && state.ledgers.size > 1) {
+        LedgerPickerSheet(
+            ledgers = state.ledgers,
+            activeLedgerId = state.activeLedger?.id,
+            onSelect = { viewModel.selectLedger(it.id); showLedgerPicker = false },
+            onDismiss = { showLedgerPicker = false },
+        )
+    }
+
     if (creating || editing != null) {
+        val activeLedgerId = state.activeLedger?.id ?: state.ledgers.firstOrNull()?.id ?: 0L
+        val targetLedgerId = editing?.ledgerId?.takeIf { it > 0L } ?: activeLedgerId
+        val targetLedgerName = if (state.ledgers.size > 1) {
+            state.ledgers.firstOrNull { it.id == targetLedgerId }?.name
+        } else {
+            null
+        }
         BudgetEditDialog(
             initial = editing,
             defaultPeriodType = createDefaultPeriod,
-            activeLedgerId = state.activeLedger?.id ?: state.ledgers.firstOrNull()?.id ?: 0L,
+            activeLedgerId = activeLedgerId,
+            targetLedgerName = targetLedgerName,
+            existingBudgets = state.budgets,
+            privacyMask = privacyMask,
             allCategories = state.allCategories,
+            onSwitchToEdit = { target -> creating = false; editing = target },
             onConfirm = { saved ->
                 creating = false
                 editing = null
@@ -356,13 +378,16 @@ internal fun budgetDeleteConfirmSpec(label: String): DeleteConfirmSpec = DeleteC
     message = "确定删除「$label」吗？删除后首页和统计页将不再显示该预算进度，已有账单不受影响。",
 )
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BudgetEditDialog(
     initial: Budget?,
     defaultPeriodType: BudgetPeriodType,
     activeLedgerId: Long,
+    targetLedgerName: String?,
+    existingBudgets: List<Budget>,
+    privacyMask: Boolean,
     allCategories: List<Category>,
+    onSwitchToEdit: (Budget) -> Unit,
     onConfirm: (Budget) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -373,6 +398,11 @@ private fun BudgetEditDialog(
     var categoryId by remember(initial) { mutableStateOf(initial?.categoryId) }
     var limitText by remember(initial) { mutableStateOf(initial?.limitCents?.let { Money.display(it) }.orEmpty()) }
     var error by remember(initial) { mutableStateOf<String?>(null) }
+    val targetLedgerId = initial?.ledgerId?.takeIf { it > 0L } ?: activeLedgerId
+    val targetYearMonth = if (initial == null || initial.periodType != periodType) 0 else initial.yearMonth
+    val conflicting = remember(existingBudgets, initial, targetLedgerId, categoryId, periodType, targetYearMonth) {
+        findConflictingBudget(existingBudgets, initial?.id, targetLedgerId, categoryId, periodType, targetYearMonth)
+    }
     val selectableCategories = remember(allCategories, categoryId, initial) {
         selectableBudgetExpenseCategories(
             allCategories = allCategories,
@@ -401,62 +431,49 @@ private fun BudgetEditDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("预算周期", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        periodOptions.forEach { option ->
-                            FilterChip(
-                                selected = periodType == option,
-                                onClick = { periodType = option; error = null },
-                                label = { Text(budgetPeriodDisplayLabel(option)) },
-                            )
-                        }
+                    targetLedgerName?.let {
+                        Text("所属账本：$it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Text("预算范围", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(
-                            selected = categoryId == null,
-                            onClick = { categoryId = null; error = null },
-                            label = { Text(budgetOverallDisplayTitle(periodType)) },
-                        )
-                        selectableCategories.forEach { cat ->
-                            val label = if (cat.isArchived) "${cat.name}（已归档）" else cat.name
-                            FilterChip(
-                                selected = categoryId == cat.id,
-                                onClick = { categoryId = cat.id; error = null },
-                                label = { Text(label) },
-                            )
-                        }
-                    }
-                    OutlinedTextField(
-                        value = limitText,
-                        onValueChange = { limitText = it; error = null },
-                        label = { Text(budgetLimitFieldLabel(periodType)) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.fillMaxWidth(),
+                    BudgetEditScopeFields(
+                        periodOptions = periodOptions,
+                        periodType = periodType,
+                        onSelectPeriod = { periodType = it; error = null },
+                        selectableCategories = selectableCategories,
+                        categoryId = categoryId,
+                        onSelectCategory = { categoryId = it; error = null },
+                        limitText = limitText,
+                        onLimitChange = { limitText = it; error = null },
                     )
                 }
+                conflicting?.let { BudgetDuplicateConflictNotice(formatBudgetDuplicateNotice(it, privacyMask)) }
                 error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = LocalJadeColors.current.statusError) }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         confirmButton = {
-            TextButton(onClick = {
-                val cents = Money.parseCents(limitText)
-                if (cents == null || cents <= 0L) {
-                    error = "请输入大于 0 的有效金额"
-                } else {
-                    onConfirm(
-                        buildSavedBudget(
-                            initial = initial,
-                            activeLedgerId = activeLedgerId,
-                            categoryId = categoryId,
-                            limitCents = cents,
-                            periodType = periodType,
-                        ),
-                    )
-                }
-            }) { Text("保存") }
+            if (initial == null && conflicting != null) {
+                TextButton(onClick = { onSwitchToEdit(conflicting) }) { Text("去编辑原预算") }
+            } else {
+                TextButton(
+                    enabled = conflicting == null,
+                    onClick = {
+                        val cents = Money.parseCents(limitText)
+                        if (cents == null || cents <= 0L) {
+                            error = "请输入大于 0 的有效金额"
+                        } else {
+                            onConfirm(
+                                buildSavedBudget(
+                                    initial = initial,
+                                    activeLedgerId = activeLedgerId,
+                                    categoryId = categoryId,
+                                    limitCents = cents,
+                                    periodType = periodType,
+                                ),
+                            )
+                        }
+                    },
+                ) { Text("保存") }
+            }
         },
     )
 }
