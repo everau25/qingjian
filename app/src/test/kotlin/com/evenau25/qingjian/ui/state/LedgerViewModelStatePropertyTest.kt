@@ -6,8 +6,12 @@
  */
 package com.evenau25.qingjian.ui.state
 
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.data.prefs.AppPreferences
+import com.evenau25.qingjian.data.prefs.AppPreferencesRepository
 import com.evenau25.qingjian.data.prefs.WeekStartDay
 import com.evenau25.qingjian.domain.model.Budget
 import com.evenau25.qingjian.domain.model.BudgetPeriodType
@@ -29,20 +33,26 @@ import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldContain
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.long
 import io.kotest.property.checkAll
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
+import java.io.File
 import java.io.IOException
 import java.lang.reflect.Proxy
 import java.time.LocalDate
@@ -350,5 +360,67 @@ class LedgerViewModelStatePropertyTest {
         resolveStatsBudgetCardCopy(StatsPeriodType.WEEK).title shouldBe "本周预算"
         resolveStatsBudgetCardCopy(StatsPeriodType.MONTH).title shouldBe "月度预算"
         resolveStatsBudgetCardCopy(StatsPeriodType.YEAR).title shouldBe "年度预算"
+    }
+
+    @Test
+    fun `P1-11 deleteLedger clears stale autoCaptureLedgerId preference alongside activeLedgerId`() = runTest {
+        val current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        val repoRoot = generateSequence(current) { it.parentFile }.firstNotNullOfOrNull { dir ->
+            when {
+                File(dir, "settings.gradle.kts").isFile && File(dir, "app/build.gradle.kts").isFile -> dir
+                File(dir, "qingjian/settings.gradle.kts").isFile &&
+                    File(dir, "qingjian/app/build.gradle.kts").isFile -> File(dir, "qingjian")
+                else -> null
+            }
+        } ?: error("Unable to locate qingjian repository root")
+
+        val mutationsSrc = File(
+            repoRoot,
+            "app/src/main/java/com/evenau25/qingjian/ui/state/LedgerMutations.kt",
+        ).readText(Charsets.UTF_8)
+        mutationsSrc shouldContain "autoCaptureLedgerId"
+        mutationsSrc shouldContain "setAutoCaptureLedgerId(0L)"
+        mutationsSrc shouldContain "cleanupLedgerPreferencesAfterDelete"
+
+        val inMemoryStore = object : DataStore<Preferences> {
+            private val mutex = Mutex()
+            private val state = MutableStateFlow(emptyPreferences())
+            override val data: Flow<Preferences> = state
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences =
+                mutex.withLock {
+                    val updated = transform(state.value)
+                    state.value = updated
+                    updated
+                }
+        }
+        val prefsRepo = AppPreferencesRepository(dataStore = inMemoryStore, scope = backgroundScope)
+        runCurrent()
+
+        // 1. Both activeLedgerId and autoCaptureLedgerId point to deleted ledger -> active falls back, autoCapture resets to 0L.
+        prefsRepo.setActiveLedgerId(2L)
+        prefsRepo.setAutoCaptureLedgerId(2L)
+        runCurrent()
+        cleanupLedgerPreferencesAfterDelete(deletedLedgerId = 2L, fallbackLedgerId = 1L, prefsRepo = prefsRepo)
+        runCurrent()
+        prefsRepo.current.activeLedgerId shouldBe 1L
+        prefsRepo.current.autoCaptureLedgerId shouldBe 0L
+
+        // 2. Only autoCaptureLedgerId points to deleted ledger -> activeLedgerId stays intact, autoCapture resets to 0L.
+        prefsRepo.setActiveLedgerId(1L)
+        prefsRepo.setAutoCaptureLedgerId(3L)
+        runCurrent()
+        cleanupLedgerPreferencesAfterDelete(deletedLedgerId = 3L, fallbackLedgerId = 1L, prefsRepo = prefsRepo)
+        runCurrent()
+        prefsRepo.current.activeLedgerId shouldBe 1L
+        prefsRepo.current.autoCaptureLedgerId shouldBe 0L
+
+        // 3. Unrelated ledger deleted -> neither activeLedgerId nor autoCaptureLedgerId is modified.
+        prefsRepo.setActiveLedgerId(4L)
+        prefsRepo.setAutoCaptureLedgerId(5L)
+        runCurrent()
+        cleanupLedgerPreferencesAfterDelete(deletedLedgerId = 9L, fallbackLedgerId = 1L, prefsRepo = prefsRepo)
+        runCurrent()
+        prefsRepo.current.activeLedgerId shouldBe 4L
+        prefsRepo.current.autoCaptureLedgerId shouldBe 5L
     }
 }

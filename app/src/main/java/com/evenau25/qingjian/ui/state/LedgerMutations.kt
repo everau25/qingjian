@@ -97,9 +97,11 @@ internal class LedgerMutations(
 
     suspend fun deleteLedger(ledgerId: Long) {
         val fallbackLedgerId = data.ledgerManagementUseCase.deleteLedger(ledgerId)
-        if (prefsRepo.current.activeLedgerId == ledgerId && fallbackLedgerId != null) {
-            prefsRepo.setActiveLedgerId(fallbackLedgerId)
-        }
+        cleanupLedgerPreferencesAfterDelete(
+            deletedLedgerId = ledgerId,
+            fallbackLedgerId = fallbackLedgerId,
+            prefsRepo = prefsRepo,
+        )
     }
 
     suspend fun saveBudget(budget: Budget): Long =
@@ -146,6 +148,20 @@ internal class LedgerMutations(
         is SQLiteConstraintException,
         -> "操作违反数据约束，可能存在重名或关联记录"
         else -> error.message?.ifBlank { null } ?: "操作失败，请稍后重试"
+    }
+}
+
+internal suspend fun cleanupLedgerPreferencesAfterDelete(
+    deletedLedgerId: Long,
+    fallbackLedgerId: Long?,
+    prefsRepo: AppPreferencesRepository,
+) {
+    val prefs = prefsRepo.awaitLoaded()
+    if (prefs.activeLedgerId == deletedLedgerId && fallbackLedgerId != null) {
+        prefsRepo.setActiveLedgerId(fallbackLedgerId)
+    }
+    if (prefs.autoCaptureLedgerId == deletedLedgerId) {
+        prefsRepo.setAutoCaptureLedgerId(0L)
     }
 }
 
