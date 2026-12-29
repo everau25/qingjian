@@ -18,7 +18,6 @@ import com.evenau25.qingjian.domain.model.ImportBatch
 import com.evenau25.qingjian.domain.model.ImportCommitSummary
 import com.evenau25.qingjian.domain.model.ImportPreview
 import com.evenau25.qingjian.domain.model.ImportUndoSummary
-import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
 import com.evenau25.qingjian.domain.model.normalizeAccountName
@@ -112,8 +111,7 @@ class ImportBillsUseCase(
         val seenUids = HashSet<String>()
         val seenIdentities = HashSet<TransactionIdentity>()
         val seenRefundKeysByParent = HashMap<Long, MutableSet<String>>()
-        val importedByUid = LinkedHashMap<String, Transaction>()
-        val importedByExternalId = LinkedHashMap<String, Transaction>()
+        val parentIndex = ImportRefundParentResolver.newParentIndex()
         val importedIds = mutableListOf<Long>()
         var duplicateCount = 0
         var skippedCount = 0
@@ -206,12 +204,7 @@ class ImportBillsUseCase(
                         txRepo = txRepo,
                         identityRepo = identityRepo,
                     )?.let { existing ->
-                        importedByUid[row.uid] = existing
-                        row.externalTxId?.trim()?.ifBlank { null }?.let { importedByExternalId.putIfAbsent(it, existing) }
-                    } ?: row.externalTxId?.trim()?.ifBlank { null }?.let { extId ->
-                        importedByExternalId[extId]?.let { existing ->
-                            importedByUid[row.uid] = existing
-                        }
+                        parentIndex.registerPersisted(row.uid, existing, rowDedupIdentities)
                     }
                 }
                 continue
@@ -263,8 +256,7 @@ class ImportBillsUseCase(
                     val parent = ImportPreviewSupport.findParentExpenseForRefund(
                         row = row,
                         ledgerId = ledgerId,
-                        importedByUid = importedByUid,
-                        importedByExternalId = importedByExternalId,
+                        parentIndex = parentIndex,
                         txRepo = txRepo,
                         identityRepo = identityRepo,
                     )
@@ -352,9 +344,7 @@ class ImportBillsUseCase(
                         ),
                     )
                     importedIds += origTx.id
-                    importedByUid[row.uid] = origTx
-                    importedByUid[origTx.uid] = origTx
-                    row.externalTxId?.let { importedByExternalId[it] = origTx }
+                    parentIndex.registerPersisted(row.uid, origTx, effectiveDedupIdentities)
                     seenUids += effectiveUid
                     seenIdentities += effectiveDedupIdentities
 
@@ -416,9 +406,7 @@ class ImportBillsUseCase(
                     )
                     importedIds += created.id
                     if (created.type == TransactionKind.EXPENSE) {
-                        importedByUid[row.uid] = created
-                        importedByUid[created.uid] = created
-                        row.externalTxId?.let { importedByExternalId[it] = created }
+                        parentIndex.registerPersisted(row.uid, created, effectiveDedupIdentities)
                     }
                     seenUids += effectiveUid
                     seenIdentities += effectiveDedupIdentities

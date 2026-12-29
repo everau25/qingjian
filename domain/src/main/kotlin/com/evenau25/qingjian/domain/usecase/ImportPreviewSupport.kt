@@ -6,8 +6,6 @@
  */
 package com.evenau25.qingjian.domain.usecase
 
-import com.evenau25.qingjian.core.Capture
-import com.evenau25.qingjian.core.DuplicateDetector
 import com.evenau25.qingjian.core.RefundInfo
 import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionIdentity
@@ -79,49 +77,16 @@ internal object ImportPreviewSupport {
     suspend fun findParentExpenseForRefund(
         row: ImportPreviewRow,
         ledgerId: Long,
-        importedByUid: Map<String, Transaction>,
-        importedByExternalId: Map<String, Transaction>,
+        parentIndex: RefundParentIndex,
         txRepo: TransactionRepositoryPort,
         identityRepo: IdentityRepositoryPort? = null,
-    ): Transaction? {
-        fun isMatchingParent(tx: Transaction): Boolean =
-            tx.ledgerId == ledgerId && tx.type == TransactionKind.EXPENSE && tx.refundOfId == null
-
-        val parentUid = row.refundOfUid?.trim()?.ifBlank { null }
-        if (parentUid != null) {
-            importedByUid[parentUid]
-                ?.takeIf(::isMatchingParent)
-                ?.let { return it }
-            val existingByUid = txRepo.getByUid(parentUid)
-            if (existingByUid != null) {
-                return existingByUid.takeIf(::isMatchingParent)
-            }
-        }
-        val rawId = row.externalTxId?.trim()?.ifBlank { null } ?: return null
-        val candidates = linkedSetOf(rawId, rawId.substringBefore('_')).filter { it.isNotBlank() }
-        val scope = if (identityRepo != null) {
-            DuplicateDetector.identityScope(Capture(row.source, row.origin, "", row.occurredAtMs))
-        } else {
-            null
-        }
-        for (candidateId in candidates) {
-            importedByExternalId[candidateId]
-                ?.takeIf(::isMatchingParent)
-                ?.let { return it }
-            txRepo.findByExternalTxId(candidateId)
-                .firstOrNull(::isMatchingParent)
-                ?.let { return it }
-            if (identityRepo != null && scope != null) {
-                for (lookupScope in TransactionIdentities.lookupScopes(scope)) {
-                    val txId = identityRepo.findTransactionIdByIdentity(lookupScope, candidateId) ?: continue
-                    txRepo.getById(txId)
-                        ?.takeIf(::isMatchingParent)
-                        ?.let { return it }
-                }
-            }
-        }
-        return null
-    }
+    ): Transaction? = ImportRefundParentResolver.findParentExpenseForRefund(
+        row = row,
+        ledgerId = ledgerId,
+        parentIndex = parentIndex,
+        txRepo = txRepo,
+        identityRepo = identityRepo,
+    )
 
     suspend fun findExistingExpenseForDuplicate(
         row: ImportPreviewRow,
@@ -208,7 +173,7 @@ internal object ImportPreviewSupport {
                 reviewState = parseReviewState(row.reviewState),
             )
         }
-        val (rows, dupCount) = ImportRefundDedupMatcher.evaluatePreviewRows(
+        val evaluation = ImportRefundDedupMatcher.evaluatePreviewRows(
             rawRows = rawRows,
             backupSnapshot = null,
             txRepo = txRepo,
@@ -219,9 +184,9 @@ internal object ImportPreviewSupport {
             fileName = fileName,
             fileSha256 = sha256,
             totalRows = result.totalDataRows,
-            rows = rows,
-            duplicateCount = dupCount,
-            errorMessages = result.errors.map { "第 ${it.rowNumber} 行：${it.message}" },
+            rows = evaluation.rows,
+            duplicateCount = evaluation.duplicateCount,
+            errorMessages = result.errors.map { "第 ${it.rowNumber} 行：${it.message}" } + evaluation.errorMessages,
         )
     }
 
@@ -270,7 +235,7 @@ internal object ImportPreviewSupport {
                 reviewState = parseReviewState(tx.reviewState),
             )
         }
-        val (rows, dupCount) = ImportRefundDedupMatcher.evaluatePreviewRows(
+        val evaluation = ImportRefundDedupMatcher.evaluatePreviewRows(
             rawRows = rawRows,
             backupSnapshot = snapshot,
             txRepo = txRepo,
@@ -281,9 +246,9 @@ internal object ImportPreviewSupport {
             fileName = fileName,
             fileSha256 = sha256,
             totalRows = snapshot.transactions.size,
-            rows = rows,
-            duplicateCount = dupCount,
-            errorMessages = emptyList(),
+            rows = evaluation.rows,
+            duplicateCount = evaluation.duplicateCount,
+            errorMessages = evaluation.errorMessages,
             backupSnapshot = snapshot,
         )
     }

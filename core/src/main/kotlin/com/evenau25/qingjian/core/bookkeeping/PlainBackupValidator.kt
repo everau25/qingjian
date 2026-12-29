@@ -141,17 +141,16 @@ internal object PlainBackupValidator {
             if (ledgerIds.isNotEmpty()) {
                 require(rule.ledgerId in ledgerIds) { "周期规则关联账本不存在：${rule.ledgerId}" }
             }
-            if (accountIds.isNotEmpty() && rule.accountId != null) {
-                require(rule.accountId in accountIds) { "周期规则关联账户不存在：${rule.accountId}" }
-            }
+            val accountId = rule.accountId
+            require(!accountId.isNullOrBlank()) { "周期规则缺少关联账户：${rule.id}" }
+            require(accountId in accountIds) { "周期规则关联账户不存在：$accountId" }
             if (rule.kind == TransactionKind.TRANSFER) {
-                require(!rule.accountId.isNullOrBlank() && !rule.toAccountId.isNullOrBlank()) {
-                    "周期转账规则缺少转出或转入账户：${rule.id}"
+                val toAccountId = rule.toAccountId
+                require(!toAccountId.isNullOrBlank()) {
+                    "周期转账规则缺少转入账户：${rule.id}"
                 }
-                if (accountIds.isNotEmpty()) {
-                    require(rule.toAccountId in accountIds) { "周期规则转入账户不存在：${rule.toAccountId}" }
-                }
-                require(rule.accountId != rule.toAccountId) { "周期转账转出与转入账户不能相同：${rule.id}" }
+                require(toAccountId in accountIds) { "周期规则转入账户不存在：$toAccountId" }
+                require(accountId != toAccountId) { "周期转账转出与转入账户不能相同：${rule.id}" }
                 require(rule.categoryId == null) { "周期转账规则不可指定分类：${rule.id}" }
             } else {
                 require(rule.toAccountId == null) { "非转账周期规则不可指定转入账户：${rule.id}" }

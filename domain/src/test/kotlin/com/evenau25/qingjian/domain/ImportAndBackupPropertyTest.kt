@@ -13,11 +13,16 @@ import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.AccountType
+import com.evenau25.qingjian.core.bookkeeping.BackupAccount
+import com.evenau25.qingjian.core.bookkeeping.BackupCategory
+import com.evenau25.qingjian.core.bookkeeping.BackupLedger
+import com.evenau25.qingjian.core.bookkeeping.BackupRecurringRule
 import com.evenau25.qingjian.core.bookkeeping.CsvCodecSupport
 import com.evenau25.qingjian.core.bookkeeping.CsvExportRow
 import com.evenau25.qingjian.core.bookkeeping.CsvExporter
 import com.evenau25.qingjian.core.bookkeeping.CsvImportParsers
 import com.evenau25.qingjian.core.bookkeeping.PlainBackupCodec
+import com.evenau25.qingjian.core.bookkeeping.QingJianBackupSnapshot
 import com.evenau25.qingjian.core.bookkeeping.RecurrenceFrequency
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Budget
@@ -1596,5 +1601,278 @@ class ImportAndBackupPropertyTest {
             savedEdt.occurredAtMs shouldBe edtMs
             savedEst.occurredAtMs shouldBe estMs
             (savedEst.occurredAtMs - savedEdt.occurredAtMs) shouldBe 3_600_000L
+        }
+
+    @Test
+    fun `R09 restoreFromJson and restoreSnapshot reject recurring rules missing valid accountId pre-tx leaving DB untouched`() =
+        runBugProperty(
+            bugId = "R09",
+            testName = "backup_restore_rejects_recurring_rules_without_valid_account_pre_tx",
+            iterations = 1,
+        ) { _ ->
+            val ts = 1_750_000_000_000L
+            val clock = TestClockPort(ts, shanghai)
+            val db = FakeDomainDatabase()
+            val fixture = db.useCases(clock)
+            val basics = db.seedBasicLedgerAndCategories()
+            val keepAcc = db.seedAccount("keep_r09", "保留账户", AccountType.ASSET, 88_888L)
+            fixture.commit.add(
+                TransactionDraft(
+                    uid = "keep-tx-r09",
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 1_234L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = keepAcc.id,
+                    merchant = "保留商户",
+                    occurredAtMs = ts,
+                ),
+            )
+            val keepStart = LocalDate.of(2026, 6, 1).toEpochDay()
+            db.recurringRepo.upsert(
+                RecurringRule(
+                    uid = "keep-rr-r09",
+                    name = "保留周期",
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 2_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = keepAcc.id,
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    intervalCount = 1,
+                    dayOfMonth = 1,
+                    startEpochDay = keepStart,
+                    nextDueEpochDay = keepStart,
+                ),
+            )
+            db.captureEventRepo.remember("evt-r09-keep", ts)
+            db.importBatchRepo.insert(
+                ImportBatch(
+                    format = ImportBatchFormat.QINGJIAN_CSV,
+                    fileName = "keep-r09.csv",
+                    fileSha256 = "sha-r09-keep",
+                    totalRows = 1,
+                    importedCount = 1,
+                    duplicateCount = 0,
+                    skippedCount = 0,
+                    errorCount = 0,
+                    createdAtMs = ts,
+                ),
+            )
+            db.recognitionTaskRepo.create(
+                source = Source.OCR,
+                origin = "payment_auto:com.tencent.mm",
+                allowIncome = false,
+                paymentIdentity = "pay-r09-keep",
+                livePaymentAtMs = ts,
+            )
+
+            val before = db.snapshot()
+            db.recordWriteLog = true
+
+            val ledgers = listOf(BackupLedger("l1", "日常账本", isDefault = true))
+            val accounts = listOf(
+                BackupAccount("a1", "微信零钱", AccountType.ASSET, 100_000L, isArchived = false),
+                BackupAccount("a2", "招行信用卡", AccountType.LIABILITY, 20_000L, isArchived = false),
+                BackupAccount("a3", "旧归档卡", AccountType.ASSET, 5_000L, isArchived = true),
+            )
+            val categories = listOf(
+                BackupCategory("c_exp", "餐饮美食", Direction.EXPENSE),
+                BackupCategory("c_inc", "工资薪酬", Direction.INCOME),
+            )
+            val accountsJson = """[
+                {"id":"a1","name":"微信零钱","type":"ASSET","balanceCents":100000,"isArchived":false},
+                {"id":"a2","name":"招行信用卡","type":"LIABILITY","balanceCents":20000,"isArchived":false},
+                {"id":"a3","name":"旧归档卡","type":"ASSET","balanceCents":5000,"isArchived":true}
+            ]"""
+
+            fun jsonWith(accountsArrayJson: String, ruleJson: String): String = """
+                {
+                  "format": "qingjian-ledger",
+                  "schemaVersion": 1,
+                  "exportedAtMs": $ts,
+                  "ledgers": [{"id": "l1", "name": "日常账本", "isDefault": true}],
+                  "accounts": $accountsArrayJson,
+                  "categories": [
+                    {"id": "c_exp", "name": "餐饮美食", "direction": "EXPENSE"},
+                    {"id": "c_inc", "name": "工资薪酬", "direction": "INCOME"}
+                  ],
+                  "recurringRules": [$ruleJson]
+                }
+            """.trimIndent()
+
+            suspend fun assertRejectedZeroMutation(rawJson: String, snap: QingJianBackupSnapshot) {
+                shouldThrow<IllegalArgumentException> { fixture.backup.restoreFromJson(rawJson) }
+                db.writeLog.isEmpty().shouldBeTrue()
+                db.snapshot() shouldBe before
+
+                shouldThrow<IllegalArgumentException> { fixture.backup.restoreSnapshot(snap) }
+                db.writeLog.isEmpty().shouldBeTrue()
+                db.snapshot() shouldBe before
+            }
+
+            // 1. Exact R09 repro: schemaVersion=1, EXPENSE 500c, nextDueDateIso=2027-01-01, omitted accountId.
+            val exactReproJson = jsonWith(
+                accountsJson,
+                """{"id":"r_repro","ledgerId":"l1","kind":"EXPENSE","amountCents":500,"categoryId":"c_exp","merchant":"月度订阅","frequency":"MONTHLY","interval":1,"anchorDay":1,"nextDueDateIso":"2027-01-01"}""",
+            )
+            val exactReproSnap = QingJianBackupSnapshot(
+                schemaVersion = 1,
+                exportedAtMs = ts,
+                ledgers = ledgers,
+                accounts = accounts,
+                categories = categories,
+                recurringRules = listOf(
+                    BackupRecurringRule(
+                        id = "r_repro",
+                        ledgerId = "l1",
+                        kind = TransactionKind.EXPENSE,
+                        amountCents = 500L,
+                        categoryId = "c_exp",
+                        accountId = null,
+                        merchant = "月度订阅",
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        interval = 1,
+                        anchorDay = 1,
+                        nextDueDateIso = "2027-01-01",
+                    ),
+                ),
+            )
+            assertRejectedZeroMutation(exactReproJson, exactReproSnap)
+
+            // 2. Non-TRANSFER (EXPENSE & INCOME) with null / "" / whitespace / unknown / empty accounts.
+            for (kind in listOf(TransactionKind.EXPENSE, TransactionKind.INCOME)) {
+                val catId = if (kind == TransactionKind.EXPENSE) "c_exp" else "c_inc"
+                val cases = listOf(
+                    accounts to null,
+                    accounts to "",
+                    accounts to "   ",
+                    accounts to "unknown-acc",
+                    emptyList<BackupAccount>() to "a1",
+                    emptyList<BackupAccount>() to null,
+                    emptyList<BackupAccount>() to "",
+                )
+                cases.forEachIndexed { idx, (accs, accId) ->
+                    val rule = BackupRecurringRule(
+                        id = "r_${kind.name}_$idx",
+                        ledgerId = "l1",
+                        kind = kind,
+                        amountCents = 500L,
+                        categoryId = catId,
+                        accountId = accId,
+                        merchant = "异常规则",
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        interval = 1,
+                        anchorDay = 1,
+                        nextDueDateIso = "2027-01-01",
+                    )
+                    val accField = if (accId == null) "null" else "\"$accId\""
+                    val raw = jsonWith(
+                        if (accs.isEmpty()) "[]" else accountsJson,
+                        """{"id":"${rule.id}","ledgerId":"l1","kind":"${kind.name}","amountCents":500,"categoryId":"$catId","accountId":$accField,"merchant":"异常规则","frequency":"MONTHLY","interval":1,"anchorDay":1,"nextDueDateIso":"2027-01-01"}""",
+                    )
+                    val snap = exactReproSnap.copy(accounts = accs, recurringRules = listOf(rule))
+                    assertRejectedZeroMutation(raw, snap)
+                }
+            }
+
+            // 3. TRANSFER with missing/blank/unknown from/to accountId or empty accounts.
+            val badTransfers = listOf(
+                Triple(accounts, null, "a2"),
+                Triple(accounts, "a1", null),
+                Triple(accounts, "a1", ""),
+                Triple(accounts, "a1", "unknown-to"),
+                Triple(emptyList(), "a1", "a2"),
+            )
+            badTransfers.forEachIndexed { idx, (accs, fromId, toId) ->
+                val rule = BackupRecurringRule(
+                    id = "r_tr_bad_$idx",
+                    ledgerId = "l1",
+                    kind = TransactionKind.TRANSFER,
+                    amountCents = 10_000L,
+                    categoryId = null,
+                    accountId = fromId,
+                    toAccountId = toId,
+                    merchant = "定投转账",
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    interval = 1,
+                    anchorDay = 5,
+                    nextDueDateIso = "2027-01-05",
+                )
+                val fromField = if (fromId == null) "null" else "\"$fromId\""
+                val toField = if (toId == null) "null" else "\"$toId\""
+                val raw = jsonWith(
+                    if (accs.isEmpty()) "[]" else accountsJson,
+                    """{"id":"${rule.id}","ledgerId":"l1","kind":"TRANSFER","amountCents":10000,"accountId":$fromField,"toAccountId":$toField,"merchant":"定投转账","frequency":"MONTHLY","interval":1,"anchorDay":5,"nextDueDateIso":"2027-01-05"}""",
+                )
+                val snap = exactReproSnap.copy(accounts = accs, recurringRules = listOf(rule))
+                assertRejectedZeroMutation(raw, snap)
+            }
+
+            // 4. Positive control: valid EXPENSE, INCOME (archived account), and TRANSFER restore cleanly and round-trip.
+            val validSnap = exactReproSnap.copy(
+                recurringRules = listOf(
+                    BackupRecurringRule(
+                        id = "r_ok_exp",
+                        ledgerId = "l1",
+                        kind = TransactionKind.EXPENSE,
+                        amountCents = 500L,
+                        categoryId = "c_exp",
+                        accountId = "a1",
+                        merchant = "有效支出周期",
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        interval = 1,
+                        anchorDay = 1,
+                        nextDueDateIso = "2027-01-01",
+                    ),
+                    BackupRecurringRule(
+                        id = "r_ok_inc",
+                        ledgerId = "l1",
+                        kind = TransactionKind.INCOME,
+                        amountCents = 80_000L,
+                        categoryId = "c_inc",
+                        accountId = "a3",
+                        merchant = "归档户收入周期",
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        interval = 1,
+                        anchorDay = 10,
+                        nextDueDateIso = "2027-01-10",
+                        enabled = false,
+                    ),
+                    BackupRecurringRule(
+                        id = "r_ok_tr",
+                        ledgerId = "l1",
+                        kind = TransactionKind.TRANSFER,
+                        amountCents = 20_000L,
+                        categoryId = null,
+                        accountId = "a1",
+                        toAccountId = "a2",
+                        merchant = "有效转账周期",
+                        frequency = RecurrenceFrequency.MONTHLY,
+                        interval = 1,
+                        anchorDay = 15,
+                        nextDueDateIso = "2027-01-15",
+                    ),
+                ),
+            )
+            val dstDb = FakeDomainDatabase().apply { nextId = 4_000L }
+            val dst = dstDb.useCases(clock)
+            val summary = dst.backup.restoreSnapshot(validSnap)
+            summary.recurringRuleCount shouldBe 3
+            val dstA1 = requireNotNull(dstDb.accountRepo.getByUid("a1"))
+            val dstA2 = requireNotNull(dstDb.accountRepo.getByUid("a2"))
+            val dstA3 = requireNotNull(dstDb.accountRepo.getByUid("a3"))
+            val restoredRules = dstDb.recurringRepo.getAll().associateBy { it.uid }
+            restoredRules.size shouldBe 3
+            requireNotNull(restoredRules["r_ok_exp"]).accountId shouldBe dstA1.id
+            requireNotNull(restoredRules["r_ok_inc"]).accountId shouldBe dstA3.id
+            val restoredTr = requireNotNull(restoredRules["r_ok_tr"])
+            restoredTr.accountId shouldBe dstA1.id
+            restoredTr.toAccountId shouldBe dstA2.id
+
+            // Export -> restore round-trip preserves all 3 rules with valid accounts.
+            val reExportedJson = dst.backup.exportJson("1.3.0")
+            val dstDb2 = FakeDomainDatabase().apply { nextId = 8_000L }
+            dstDb2.useCases(clock).backup.restoreFromJson(reExportedJson).recurringRuleCount shouldBe 3
         }
 }

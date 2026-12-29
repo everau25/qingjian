@@ -937,4 +937,236 @@ class PlainBackupCodecPropertyTest {
         val encoded = PlainBackupCodec.encode(validSnapshot)
         PlainBackupCodec.decode(encoded).snapshot.recurringRules.size shouldBe 8
     }
+
+    @Test
+    fun `R09 validateSnapshot decode and decodeStream require valid accountId for all recurring rules including empty accounts`() {
+        val ts = 1_750_000_000_000L
+        val ledgers = listOf(BackupLedger("l1", "日常账本", isDefault = true))
+        val accounts = listOf(
+            BackupAccount("a1", "微信零钱", AccountType.ASSET, 100_000L, isArchived = false),
+            BackupAccount("a2", "旧归档卡", AccountType.ASSET, 50_000L, isArchived = true),
+            BackupAccount("a3", "招行信用卡", AccountType.LIABILITY, 20_000L, isArchived = false),
+        )
+        val categories = listOf(
+            BackupCategory("c_exp", "餐饮美食", Direction.EXPENSE),
+            BackupCategory("c_inc", "工资薪酬", Direction.INCOME),
+        )
+        val base = QingJianBackupSnapshot(
+            exportedAtMs = ts,
+            ledgers = ledgers,
+            accounts = accounts,
+            categories = categories,
+        )
+        val accountsJson = """[
+            {"id":"a1","name":"微信零钱","type":"ASSET","balanceCents":100000,"isArchived":false},
+            {"id":"a2","name":"旧归档卡","type":"ASSET","balanceCents":50000,"isArchived":true},
+            {"id":"a3","name":"招行信用卡","type":"LIABILITY","balanceCents":20000,"isArchived":false}
+        ]"""
+
+        fun buildRawJson(
+            accountsArrayJson: String,
+            ruleBodyJson: String,
+        ): String = """
+            {
+              "format": "qingjian-ledger",
+              "schemaVersion": 1,
+              "exportedAtMs": $ts,
+              "ledgers": [{"id": "l1", "name": "日常账本", "isDefault": true}],
+              "accounts": $accountsArrayJson,
+              "categories": [
+                {"id": "c_exp", "name": "餐饮美食", "direction": "EXPENSE"},
+                {"id": "c_inc", "name": "工资薪酬", "direction": "INCOME"}
+              ],
+              "recurringRules": [$ruleBodyJson]
+            }
+        """.trimIndent()
+
+        fun assertJsonRejected(raw: String) {
+            shouldThrow<IllegalArgumentException> { PlainBackupCodec.decode(raw) }
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.decodeStream(ByteArrayInputStream(raw.toByteArray(Charsets.UTF_8)))
+            }
+        }
+
+        // 1. Non-TRANSFER (EXPENSE & INCOME): missing/null/empty/whitespace/unknown accountId & empty accounts table.
+        for (kind in listOf(TransactionKind.EXPENSE, TransactionKind.INCOME)) {
+            val catId = if (kind == TransactionKind.EXPENSE) "c_exp" else "c_inc"
+
+            // Omitted accountId key in JSON (exact R09 report repro: schemaVersion=1, 500c, 2027-01-01).
+            val omittedAccountJson = buildRawJson(
+                accountsJson,
+                """{"id":"r_omit_${kind.name}","ledgerId":"l1","kind":"${kind.name}","amountCents":500,"categoryId":"$catId","merchant":"月费","frequency":"MONTHLY","interval":1,"anchorDay":1,"nextDueDateIso":"2027-01-01"}""",
+            )
+            assertJsonRejected(omittedAccountJson)
+
+            // Explicit null, empty, whitespace, and unknown accountId with non-empty accounts.
+            for (badAcc in listOf(null, "", "   ", "unknown-acc")) {
+                val rule = BackupRecurringRule(
+                    id = "r_bad_${kind.name}_${badAcc ?: "null"}",
+                    ledgerId = "l1",
+                    kind = kind,
+                    amountCents = 500L,
+                    categoryId = catId,
+                    accountId = badAcc,
+                    merchant = "月费",
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    interval = 1,
+                    anchorDay = 1,
+                    nextDueDateIso = "2027-01-01",
+                )
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(base.copy(recurringRules = listOf(rule)))
+                }
+                val accFieldJson = if (badAcc == null) "null" else "\"$badAcc\""
+                val raw = buildRawJson(
+                    accountsJson,
+                    """{"id":"${rule.id}","ledgerId":"l1","kind":"${kind.name}","amountCents":500,"categoryId":"$catId","accountId":$accFieldJson,"merchant":"月费","frequency":"MONTHLY","interval":1,"anchorDay":1,"nextDueDateIso":"2027-01-01"}""",
+                )
+                assertJsonRejected(raw)
+            }
+
+            // Empty accounts table MUST reject even a non-blank accountId (as well as null/blank).
+            for (accInEmpty in listOf("a1", "", "   ", null)) {
+                val rule = BackupRecurringRule(
+                    id = "r_empty_acc_${kind.name}_${accInEmpty ?: "null"}",
+                    ledgerId = "l1",
+                    kind = kind,
+                    amountCents = 500L,
+                    categoryId = catId,
+                    accountId = accInEmpty,
+                    merchant = "空账户表规则",
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    interval = 1,
+                    anchorDay = 1,
+                    nextDueDateIso = "2027-01-01",
+                )
+                shouldThrow<IllegalArgumentException> {
+                    PlainBackupCodec.validateSnapshot(
+                        base.copy(accounts = emptyList(), recurringRules = listOf(rule)),
+                    )
+                }
+                val accFieldJson = if (accInEmpty == null) "null" else "\"$accInEmpty\""
+                val raw = buildRawJson(
+                    "[]",
+                    """{"id":"${rule.id}","ledgerId":"l1","kind":"${kind.name}","amountCents":500,"categoryId":"$catId","accountId":$accFieldJson,"merchant":"空账户表规则","frequency":"MONTHLY","interval":1,"anchorDay":1,"nextDueDateIso":"2027-01-01"}""",
+                )
+                assertJsonRejected(raw)
+            }
+        }
+
+        // 2. TRANSFER recurring rules: missing/blank/unknown accountId or toAccountId, and empty accounts table.
+        val badTransferCases = listOf(
+            Triple(accounts, null, "a3"),
+            Triple(accounts, "", "a3"),
+            Triple(accounts, "   ", "a3"),
+            Triple(accounts, "unknown-from", "a3"),
+            Triple(accounts, "a1", null),
+            Triple(accounts, "a1", ""),
+            Triple(accounts, "a1", "   "),
+            Triple(accounts, "a1", "unknown-to"),
+            Triple(emptyList(), "a1", "a3"),
+        )
+        badTransferCases.forEachIndexed { idx, (accs, fromId, toId) ->
+            val rule = BackupRecurringRule(
+                id = "r_tr_bad_$idx",
+                ledgerId = "l1",
+                kind = TransactionKind.TRANSFER,
+                amountCents = 10_000L,
+                categoryId = null,
+                accountId = fromId,
+                toAccountId = toId,
+                merchant = "定投转账",
+                frequency = RecurrenceFrequency.MONTHLY,
+                interval = 1,
+                anchorDay = 5,
+                nextDueDateIso = "2027-01-05",
+            )
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(base.copy(accounts = accs, recurringRules = listOf(rule)))
+            }
+            val accsJson = if (accs.isEmpty()) "[]" else accountsJson
+            val fromJson = if (fromId == null) "null" else "\"$fromId\""
+            val toJson = if (toId == null) "null" else "\"$toId\""
+            val raw = buildRawJson(
+                accsJson,
+                """{"id":"${rule.id}","ledgerId":"l1","kind":"TRANSFER","amountCents":10000,"accountId":$fromJson,"toAccountId":$toJson,"merchant":"定投转账","frequency":"MONTHLY","interval":1,"anchorDay":5,"nextDueDateIso":"2027-01-05"}""",
+            )
+            assertJsonRejected(raw)
+        }
+
+        // 3. Positive controls: valid EXPENSE, INCOME (including archived account UID), TRANSFER,
+        //    and legacy snapshots omitting ledgers/categories while retaining accounts.
+        val validSnapshot = base.copy(
+            recurringRules = listOf(
+                BackupRecurringRule(
+                    id = "r_ok_exp",
+                    ledgerId = "l1",
+                    kind = TransactionKind.EXPENSE,
+                    amountCents = 500L,
+                    categoryId = "c_exp",
+                    accountId = "a1",
+                    merchant = "会员扣费",
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    interval = 1,
+                    anchorDay = 1,
+                    nextDueDateIso = "2027-01-01",
+                ),
+                BackupRecurringRule(
+                    id = "r_ok_inc_archived",
+                    ledgerId = "l1",
+                    kind = TransactionKind.INCOME,
+                    amountCents = 80_000L,
+                    categoryId = "c_inc",
+                    accountId = "a2",
+                    merchant = "历史工资卡",
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    interval = 1,
+                    anchorDay = 10,
+                    nextDueDateIso = "2027-01-10",
+                    enabled = false,
+                ),
+                BackupRecurringRule(
+                    id = "r_ok_tr",
+                    ledgerId = "l1",
+                    kind = TransactionKind.TRANSFER,
+                    amountCents = 20_000L,
+                    categoryId = null,
+                    accountId = "a1",
+                    toAccountId = "a3",
+                    merchant = "自动还卡",
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    interval = 1,
+                    anchorDay = 20,
+                    nextDueDateIso = "2027-01-20",
+                ),
+            ),
+        )
+        PlainBackupCodec.validateSnapshot(validSnapshot)
+        val encoded = PlainBackupCodec.encode(validSnapshot)
+        PlainBackupCodec.decode(encoded).snapshot.recurringRules.size shouldBe 3
+        PlainBackupCodec.decodeStream(ByteArrayInputStream(encoded.toByteArray(Charsets.UTF_8)))
+            .snapshot.recurringRules.size shouldBe 3
+
+        // Legacy fallback compatibility: omitted ledgers/categories with valid account still accepted.
+        val legacyMinimalValid = QingJianBackupSnapshot(
+            exportedAtMs = ts,
+            accounts = listOf(BackupAccount("a1", "微信零钱", AccountType.ASSET, 10_000L)),
+            recurringRules = listOf(
+                BackupRecurringRule(
+                    id = "r_ok_minimal",
+                    ledgerId = "default",
+                    kind = TransactionKind.EXPENSE,
+                    amountCents = 500L,
+                    categoryId = null,
+                    accountId = "a1",
+                    merchant = "简版规则",
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    interval = 1,
+                    anchorDay = 1,
+                    nextDueDateIso = "2027-01-01",
+                ),
+            ),
+        )
+        PlainBackupCodec.validateSnapshot(legacyMinimalValid)
+    }
 }

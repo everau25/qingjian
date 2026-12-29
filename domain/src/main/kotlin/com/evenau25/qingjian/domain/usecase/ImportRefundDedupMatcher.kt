@@ -17,6 +17,12 @@ import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.port.IdentityRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 
+internal data class PreviewEvaluation(
+    val rows: List<ImportPreviewRow>,
+    val duplicateCount: Int,
+    val errorMessages: List<String>,
+)
+
 /**
  * Row identity derivation, duplicate detection, distinct refund ID key matching, and 2-pass DESC-safe
  * preview row evaluation shared by [ImportPreviewSupport].
@@ -109,14 +115,15 @@ internal object ImportRefundDedupMatcher {
         backupSnapshot: QingJianBackupSnapshot?,
         txRepo: TransactionRepositoryPort,
         identityRepo: IdentityRepositoryPort,
-    ): Pair<List<ImportPreviewRow>, Int> {
+    ): PreviewEvaluation {
         val seenUids = HashSet<String>()
         val seenIdentities = HashSet<TransactionIdentity>()
         val dupFlags = BooleanArray(rawRows.size)
+        val excludedFlags = BooleanArray(rawRows.size)
+        val errorMessages = mutableListOf<String>()
         var dupCount = 0
 
-        val parentsByUid = LinkedHashMap<String, List<PreviewParent>>()
-        val parentsByExternalId = LinkedHashMap<String, List<PreviewParent>>()
+        val parentIndex = ImportRefundParentResolver.newParentIndex()
         val seenRefundKeysByParent = HashMap<String, MutableSet<String>>()
         val persistedRefundKeysCache = HashMap<Long, Set<String>>()
 
@@ -129,18 +136,13 @@ internal object ImportRefundDedupMatcher {
                 keys
             }
 
-        fun registerParent(uid: String, externalTxId: String?, parents: List<PreviewParent>) {
-            if (parents.isEmpty()) return
-            parentsByUid.putIfAbsent(uid, parents)
-            externalTxId?.trim()?.ifBlank { null }?.let { extId ->
-                parentsByExternalId.putIfAbsent(extId, parents)
-            }
-        }
-
         // Pass 1: evaluate non-REFUND rows first (mirroring commit ordering) so DESC exports index parents before refunds.
         for (idx in rawRows.indices) {
             val row = rawRows[idx]
-            if (row.kind == TransactionKind.REFUND) continue
+            if (row.kind == TransactionKind.REFUND) {
+                parentIndex.recordNonExpenseUid(row.uid)
+                continue
+            }
             val ids = resolveRowIdentities(row, backupSnapshot)
             val dedupIds = TransactionIdentities.dedupIdentities(ids)
             val dup = isDuplicateRow(row.uid, dedupIds, seenUids, seenIdentities, txRepo, identityRepo)
@@ -148,22 +150,26 @@ internal object ImportRefundDedupMatcher {
                 dupFlags[idx] = true
                 dupCount += 1
                 if (row.kind == TransactionKind.EXPENSE) {
+                    val scopes = dedupIds.mapTo(LinkedHashSet()) { TransactionIdentities.canonicalScope(it.scope) }
                     val existingParents = findExistingExpensesForDuplicatePreview(
                         row = row,
                         identities = dedupIds,
                         txRepo = txRepo,
                         identityRepo = identityRepo,
-                    ).map(PreviewParent::Persisted).ifEmpty {
-                        row.externalTxId?.trim()?.ifBlank { null }?.let { parentsByExternalId[it] }.orEmpty()
+                    ).map { RefundParentRef.Persisted(it, scopes) }.ifEmpty {
+                        findInBatchDuplicateParents(row.uid, dedupIds, parentIndex)
                     }
-                    registerParent(row.uid, row.externalTxId, existingParents)
+                    parentIndex.register(row.uid, row.externalTxId, dedupIds, existingParents)
+                } else {
+                    parentIndex.recordNonExpenseUid(row.uid)
                 }
             } else {
                 seenUids += row.uid
                 seenIdentities += dedupIds
                 if (row.kind == TransactionKind.EXPENSE) {
-                    val batchParent = PreviewParent.BatchOnly(row)
-                    registerParent(row.uid, row.externalTxId, listOf(batchParent))
+                    val scopes = dedupIds.mapTo(LinkedHashSet()) { TransactionIdentities.canonicalScope(it.scope) }
+                    val batchParent = RefundParentRef.BatchOnly(row, scopes)
+                    parentIndex.register(row.uid, row.externalTxId, dedupIds, listOf(batchParent))
                     row.refund?.refundId?.let { inlineRefundId ->
                         val inlineKeys = resolveDistinctRefundId(
                             explicitRefundId = inlineRefundId,
@@ -174,11 +180,13 @@ internal object ImportRefundDedupMatcher {
                             seenRefundKeysByParent.getOrPut(batchParent.key) { HashSet() } += inlineKeys
                         }
                     }
+                } else {
+                    parentIndex.recordNonExpenseUid(row.uid)
                 }
             }
         }
 
-        // Pass 2: evaluate standalone REFUND rows (uid dedup + distinct refund ID dedup against persisted & same-batch refunds).
+        // Pass 2: evaluate standalone REFUND rows (uid dedup + explicit parent check + distinct refund ID dedup).
         for (idx in rawRows.indices) {
             val row = rawRows[idx]
             if (row.kind != TransactionKind.REFUND) continue
@@ -188,13 +196,19 @@ internal object ImportRefundDedupMatcher {
                 dupCount += 1
                 continue
             }
-            val parents = resolvePreviewParentsForRefund(
+            val lookup = ImportRefundParentResolver.resolveRefundParent(
                 row = row,
-                parentsByUid = parentsByUid,
-                parentsByExternalId = parentsByExternalId,
+                targetLedgerId = null,
+                parentIndex = parentIndex,
                 txRepo = txRepo,
                 identityRepo = identityRepo,
             )
+            if (lookup is RefundParentLookupResult.ExplicitParentMissing) {
+                excludedFlags[idx] = true
+                errorMessages += ImportRefundParentResolver.formatMissingExplicitParentError(row.uid, lookup)
+                continue
+            }
+            val parents = (lookup as? RefundParentLookupResult.Matched)?.parents.orEmpty()
             val refundIdDup = parents.isNotEmpty() && parents.all { parent ->
                 val rowKeys = resolveDistinctRefundIdKeys(row, parent.externalTxId)
                 if (rowKeys.isEmpty()) {
@@ -202,8 +216,8 @@ internal object ImportRefundDedupMatcher {
                 } else {
                     val inBatchKeys = seenRefundKeysByParent[parent.key].orEmpty()
                     val persistedKeys = when (parent) {
-                        is PreviewParent.Persisted -> persistedRefundKeysFor(parent.tx)
-                        is PreviewParent.BatchOnly -> emptySet()
+                        is RefundParentRef.Persisted -> persistedRefundKeysFor(parent.tx)
+                        is RefundParentRef.BatchOnly -> emptySet()
                     }
                     rowKeys.any { it in inBatchKeys || it in persistedKeys }
                 }
@@ -222,8 +236,30 @@ internal object ImportRefundDedupMatcher {
             }
         }
 
-        val evaluatedRows = rawRows.mapIndexed { idx, row -> row.copy(isDuplicate = dupFlags[idx]) }
-        return evaluatedRows to dupCount
+        val evaluatedRows = buildList(rawRows.size) {
+            for (idx in rawRows.indices) {
+                if (!excludedFlags[idx]) {
+                    add(rawRows[idx].copy(isDuplicate = dupFlags[idx]))
+                }
+            }
+        }
+        return PreviewEvaluation(evaluatedRows, dupCount, errorMessages)
+    }
+
+    private fun findInBatchDuplicateParents(
+        uid: String,
+        dedupIds: List<TransactionIdentity>,
+        parentIndex: RefundParentIndex,
+    ): List<RefundParentRef> {
+        val found = LinkedHashMap<String, RefundParentRef>()
+        for (ref in parentIndex.findByUid(uid)) found.putIfAbsent(ref.key, ref)
+        for (id in dedupIds) {
+            val canonical = TransactionIdentities.canonicalScope(id.scope)
+            for (ref in parentIndex.findByCanonicalScope(canonical, id.value)) {
+                found.putIfAbsent(ref.key, ref)
+            }
+        }
+        return found.values.toList()
     }
 
     private fun resolveDistinctRefundId(
@@ -249,21 +285,6 @@ internal object ImportRefundDedupMatcher {
         return setOf(distinctId, suffix)
     }
 
-    private sealed class PreviewParent {
-        abstract val key: String
-        abstract val externalTxId: String?
-
-        data class Persisted(val tx: Transaction) : PreviewParent() {
-            override val key: String = "db:${tx.id}"
-            override val externalTxId: String? = tx.externalTxId
-        }
-
-        data class BatchOnly(val row: ImportPreviewRow) : PreviewParent() {
-            override val key: String = "batch:${row.uid}"
-            override val externalTxId: String? = row.externalTxId
-        }
-    }
-
     private suspend fun findExistingExpensesForDuplicatePreview(
         row: ImportPreviewRow,
         identities: List<TransactionIdentity>,
@@ -286,45 +307,5 @@ internal object ImportRefundDedupMatcher {
             }
         }
         return found.values.toList()
-    }
-
-    private suspend fun resolvePreviewParentsForRefund(
-        row: ImportPreviewRow,
-        parentsByUid: Map<String, List<PreviewParent>>,
-        parentsByExternalId: Map<String, List<PreviewParent>>,
-        txRepo: TransactionRepositoryPort,
-        identityRepo: IdentityRepositoryPort,
-    ): List<PreviewParent> {
-        fun isRootExpense(tx: Transaction): Boolean =
-            tx.type == TransactionKind.EXPENSE && tx.refundOfId == null
-
-        val parentUid = row.refundOfUid?.trim()?.ifBlank { null }
-        if (parentUid != null) {
-            parentsByUid[parentUid]?.let { if (it.isNotEmpty()) return it }
-            val existingByUid = txRepo.getByUid(parentUid)
-            if (existingByUid != null) {
-                return existingByUid.takeIf(::isRootExpense)?.let { listOf(PreviewParent.Persisted(it)) }.orEmpty()
-            }
-        }
-        val rawId = row.externalTxId?.trim()?.ifBlank { null } ?: return emptyList()
-        val candidates = linkedSetOf(rawId, rawId.substringBefore('_')).filter { it.isNotBlank() }
-        val scope = DuplicateDetector.identityScope(Capture(row.source, row.origin, "", row.occurredAtMs))
-        for (candidateId in candidates) {
-            parentsByExternalId[candidateId]?.let { if (it.isNotEmpty()) return it }
-            val existingByExt = txRepo.findByExternalTxId(candidateId).filter(::isRootExpense)
-            if (existingByExt.isNotEmpty()) {
-                return existingByExt.map(PreviewParent::Persisted)
-            }
-            if (scope != null) {
-                val existingByIdentity = TransactionIdentities.lookupScopes(scope)
-                    .mapNotNull { lookupScope -> identityRepo.findTransactionIdByIdentity(lookupScope, candidateId) }
-                    .distinct()
-                    .mapNotNull { txId -> txRepo.getById(txId)?.takeIf(::isRootExpense) }
-                if (existingByIdentity.isNotEmpty()) {
-                    return existingByIdentity.map(PreviewParent::Persisted)
-                }
-            }
-        }
-        return emptyList()
     }
 }

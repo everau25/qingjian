@@ -13,6 +13,7 @@ import com.evenau25.qingjian.core.bookkeeping.BackupLedger
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
 import com.evenau25.qingjian.core.bookkeeping.PlainBackupCodec
 import com.evenau25.qingjian.core.bookkeeping.QingJianBackupSnapshot
+import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.BackupRestoreSummary
 import com.evenau25.qingjian.domain.model.Budget
@@ -226,7 +227,14 @@ class BackupRestoreUseCase(
             var recurringCount = 0
             val recurringRuleIdByUid = LinkedHashMap<String, Long>()
             snapshot.recurringRules.forEach { r ->
-                val accId = r.accountId?.let(accountIdByUid::get) ?: return@forEach
+                val accId = r.accountId?.let(accountIdByUid::get)
+                    ?: throw DomainValidationException("周期规则缺少有效关联账户：${r.id}")
+                val toAccId = if (r.kind == TransactionKind.TRANSFER) {
+                    r.toAccountId?.let(accountIdByUid::get)
+                        ?: throw DomainValidationException("周期转账规则缺少有效转入账户：${r.id}")
+                } else {
+                    null
+                }
                 val nextDueDay = runCatching { LocalDate.parse(r.nextDueDateIso).toEpochDay() }
                     .getOrElse { throw DomainValidationException("周期规则下次执行日期无效：${r.nextDueDateIso}") }
                 val resolvedStartDay = r.startEpochDay ?: minOf(nextDueDay, r.endEpochDay ?: nextDueDay)
@@ -243,7 +251,7 @@ class BackupRestoreUseCase(
                         amountCents = r.amountCents,
                         categoryId = r.categoryId?.let(categoryIdByUid::get),
                         accountId = accId,
-                        toAccountId = r.toAccountId?.let(accountIdByUid::get),
+                        toAccountId = toAccId,
                         merchant = r.merchant,
                         note = r.note,
                         frequency = r.frequency,
