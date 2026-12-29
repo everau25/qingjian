@@ -160,6 +160,8 @@ fun StatsScreen(
             val totalCents = if (isIncome) summary.totalIncomeCents else summary.netExpenseCents
             val changePct = if (isIncome) summary.incomeChangePct else summary.expenseChangePct
             val breakdown = if (isIncome) summary.incomeCategoryBreakdown else summary.categoryBreakdown
+            val netRefundBreakdown = if (isIncome) emptyList() else summary.netRefundCategoryBreakdown
+            val donutTotalCents = if (isIncome) summary.totalIncomeCents else summary.positiveExpenseTotalCents
             val daysInPeriod = countPeriodDays(periodType, anchorDate)
             val dailyAvgCents = if (daysInPeriod > 0) totalCents / daysInPeriod else 0L
             val trendAvgRef = resolveTrendAverageReference(periodType, totalCents, anchorDate)
@@ -175,7 +177,7 @@ fun StatsScreen(
                 )
             }
 
-            if (totalCents == 0L && breakdown.isEmpty()) {
+            if (totalCents == 0L && breakdown.isEmpty() && netRefundBreakdown.isEmpty()) {
                 item(key = "stats_empty") {
                     EmptyStateCard(
                         icon = Icons.Rounded.BarChart,
@@ -185,25 +187,27 @@ fun StatsScreen(
                     )
                 }
             } else {
-                item(key = "stats_trend") {
-                    PaperCard {
-                        Column(modifier = Modifier.padding(JadeSpacing.lg)) {
-                            Text(
-                                text = "${if (isIncome) "收入" else "支出"}趋势",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Spacer(modifier = Modifier.height(JadeSpacing.sm))
-                            TrendBarOrLineChart(
-                                points = summary.trendPoints,
-                                periodType = periodType,
-                                isIncome = isIncome,
-                                privacyMask = privacyMask,
-                                selectedIndex = selectedTrendIdx,
-                                onSelectIndex = { selectedTrendIdx = it },
-                                dailyAvgCents = trendAvgRef.averageCents,
-                                avgLabelPrefix = trendAvgRef.labelPrefix,
-                            )
+                if (isIncome || totalCents > 0L || breakdown.isNotEmpty()) {
+                    item(key = "stats_trend") {
+                        PaperCard {
+                            Column(modifier = Modifier.padding(JadeSpacing.lg)) {
+                                Text(
+                                    text = "${if (isIncome) "收入" else "支出"}趋势",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Spacer(modifier = Modifier.height(JadeSpacing.sm))
+                                TrendBarOrLineChart(
+                                    points = summary.trendPoints,
+                                    periodType = periodType,
+                                    isIncome = isIncome,
+                                    privacyMask = privacyMask,
+                                    selectedIndex = selectedTrendIdx,
+                                    onSelectIndex = { selectedTrendIdx = it },
+                                    dailyAvgCents = trendAvgRef.averageCents,
+                                    avgLabelPrefix = trendAvgRef.labelPrefix,
+                                )
+                            }
                         }
                     }
                 }
@@ -217,14 +221,17 @@ fun StatsScreen(
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.padding(horizontal = JadeSpacing.lg),
                             )
-                            CategoryDonutChart(
-                                items = breakdown,
-                                totalCents = totalCents,
-                                isIncome = isIncome,
-                                privacyMask = privacyMask,
-                                selectedIndex = selectedSliceIdx,
-                                onSelectIndex = { selectedSliceIdx = it },
-                            )
+                            if (breakdown.isNotEmpty() || netRefundBreakdown.isEmpty()) {
+                                CategoryDonutChart(
+                                    items = breakdown,
+                                    totalCents = donutTotalCents,
+                                    isIncome = isIncome,
+                                    privacyMask = privacyMask,
+                                    selectedIndex = selectedSliceIdx,
+                                    onSelectIndex = { selectedSliceIdx = it },
+                                    centerLabel = if (!isIncome && netRefundBreakdown.isNotEmpty()) "分类支出" else null,
+                                )
+                            }
                             if (breakdown.isNotEmpty()) {
                                 CategoryDonutLegendRow(
                                     items = breakdown,
@@ -246,6 +253,17 @@ fun StatsScreen(
                                         PaperHairlineDivider(startIndent = 70.dp, endIndent = JadeSpacing.lg)
                                     }
                                 }
+                            }
+                            if (netRefundBreakdown.isNotEmpty()) {
+                                NetRefundCategorySection(
+                                    items = netRefundBreakdown,
+                                    hasPositiveCategories = breakdown.isNotEmpty(),
+                                    positiveTotalCents = summary.positiveExpenseTotalCents,
+                                    netExpenseCents = summary.netExpenseCents,
+                                    netRefundExcessCents = summary.netRefundExcessCents,
+                                    privacyMask = privacyMask,
+                                    onOpenCategoryDetail = onOpenCategoryDetail,
+                                )
                             }
                         }
                     }

@@ -32,11 +32,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.R
-import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.model.Transaction
-import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.usecase.ComputeStatsUseCase
 import com.evenau25.qingjian.ui.components.ClampedFontScale
 import com.evenau25.qingjian.ui.components.CleanTopBar
 import com.evenau25.qingjian.ui.components.EmptyStateCard
@@ -51,12 +50,10 @@ import com.evenau25.qingjian.ui.state.LedgerViewModel
 import com.evenau25.qingjian.ui.state.MainUiState
 import com.evenau25.qingjian.ui.state.formatDisplayMoney
 import com.evenau25.qingjian.ui.state.formatPeriodLabel
-import com.evenau25.qingjian.ui.state.resolveStatsWindow
 import com.evenau25.qingjian.ui.theme.JadeRadii
 import com.evenau25.qingjian.ui.theme.JadeSpacing
 import com.evenau25.qingjian.ui.theme.LocalJadeColors
 import com.evenau25.qingjian.ui.theme.MoneyHero
-import java.math.BigInteger
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
@@ -164,7 +161,7 @@ fun CategoryStatsDetailScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "$periodLabel · ${if (isIncome) "收入" else "支出"}",
+                                        text = resolveCategoryDetailHeaderLabel(periodLabel, isIncome, detail.totalCents),
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -179,7 +176,11 @@ fun CategoryStatsDetailScreen(
                                     Text(
                                         text = formatDisplayMoney(detail.totalCents, privacyMask),
                                         style = MoneyHero,
-                                        color = if (isIncome) jade.income else MaterialTheme.colorScheme.onSurface,
+                                        color = when {
+                                            isIncome -> jade.income
+                                            detail.totalCents < 0L -> jade.refund
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        },
                                         maxLines = 1,
                                     )
                                 }
@@ -233,12 +234,9 @@ internal data class CategoryStatsDetailSummary(
 )
 
 /**
- * Pure category drill-down aggregator aligned 1:1 with `ComputeStatsUseCase` / `StatsBreakdownBuilder`:
- * - Matches `POSTED` transactions within [resolveStatsWindow].
- * - Maps unknown/deleted `categoryId !in categoriesById` to `null` (`"未分类"`).
- * - Counts ONLY primary `EXPENSE` / `INCOME` rows in [CategoryStatsDetailSummary.primaryCount]
- *   so the header matches the Stats category card, while tracking `REFUND` rows separately in
- *   [CategoryStatsDetailSummary.refundCount] and keeping them visible in the drill-down list.
+ * Pure category drill-down aggregator delegating directly to [ComputeStatsUseCase.computeCategoryDetail]
+ * so ranking and detail share a single source of truth (including exact signed negative totals for
+ * cross-month net-refund categories).
  */
 internal fun computeCategoryStatsDetailSummary(
     allLedgerTransactions: List<Transaction>,
@@ -250,40 +248,32 @@ internal fun computeCategoryStatsDetailSummary(
     zoneId: ZoneId,
     weekStartsOn: DayOfWeek,
 ): CategoryStatsDetailSummary {
-    val (startMs, endMs) = resolveStatsWindow(periodType, anchorDate, zoneId, weekStartsOn)
-    val matching = allLedgerTransactions.filter { tx ->
-        if (tx.reviewState != TransactionReviewState.POSTED) return@filter false
-        if (tx.occurredAtMs !in startMs until endMs) return@filter false
-        val matchesKind = if (isIncome) {
-            tx.type == TransactionKind.INCOME
-        } else {
-            tx.type == TransactionKind.EXPENSE || tx.type == TransactionKind.REFUND
-        }
-        if (!matchesKind) return@filter false
-        val effectiveCategoryId = tx.categoryId?.takeIf { it in categoriesById }
-        effectiveCategoryId == categoryId
-    }
-
-    var primaryCount = 0
-    var refundCount = 0
-    var total = BigInteger.ZERO
-    for (tx in matching) {
-        val amt = BigInteger.valueOf(tx.amountCents.coerceAtLeast(0L))
-        if (!isIncome && tx.type == TransactionKind.REFUND) {
-            refundCount += 1
-            total = total.subtract(amt)
-        } else {
-            primaryCount += 1
-            total = total.add(amt)
-        }
-    }
-    val clampedTotal = total.max(BigInteger.ZERO).min(BigInteger.valueOf(Long.MAX_VALUE)).toLong()
-    return CategoryStatsDetailSummary(
-        transactions = matching,
-        primaryCount = primaryCount,
-        refundCount = refundCount,
-        totalCents = clampedTotal,
+    val agg = ComputeStatsUseCase.computeCategoryDetail(
+        transactions = allLedgerTransactions,
+        categoriesById = categoriesById,
+        categoryId = categoryId,
+        periodType = periodType,
+        anchorDate = anchorDate,
+        isIncome = isIncome,
+        zoneId = zoneId,
+        weekStartsOn = weekStartsOn,
     )
+    return CategoryStatsDetailSummary(
+        transactions = agg.transactions,
+        primaryCount = agg.primaryCount,
+        refundCount = agg.refundCount,
+        totalCents = agg.totalCents,
+    )
+}
+
+internal fun resolveCategoryDetailHeaderLabel(
+    periodLabel: String,
+    isIncome: Boolean,
+    totalCents: Long,
+): String = when {
+    isIncome -> "$periodLabel · 收入"
+    totalCents < 0L -> "$periodLabel · 净退款"
+    else -> "$periodLabel · 支出"
 }
 
 internal fun formatCategoryDetailCountLabel(

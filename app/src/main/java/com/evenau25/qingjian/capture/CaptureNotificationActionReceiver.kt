@@ -56,14 +56,23 @@ class CaptureNotificationActionReceiver internal constructor(
         }
     }
 
+    private sealed class UndoOutcome {
+        data object Undone : UndoOutcome()
+        data object Unavailable : UndoOutcome()
+        data object Locked : UndoOutcome()
+        data object ConfigError : UndoOutcome()
+    }
+
     companion object {
         const val ACTION_UNDO = "com.evenau25.qingjian.action.UNDO_CAPTURED_TX"
         const val EXTRA_TX_ID = "extra_tx_id"
         const val EXTRA_TX_UID = "extra_tx_uid"
         const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
         internal const val UNDO_TIMEOUT_MS = 6_000L
-        internal const val MSG_UNDO_SUCCESS = "已撤销该笔账单"
+        internal const val MSG_UNDO_SUCCESS = "已撤销并移入回收站（30 天内可恢复）"
         internal const val MSG_UNDO_UNAVAILABLE = "该账单已删除或无法撤销"
+        internal const val MSG_UNDO_LOCKED = "应用已锁定，请解锁后在账单页删除"
+        internal const val MSG_UNDO_CONFIG_ERROR = "无法读取应用锁配置，请打开青笺记处理"
         internal const val MSG_UNDO_FAILED = "撤销失败，请在账单页手动删除"
 
         internal suspend fun executeUndo(
@@ -73,16 +82,31 @@ class CaptureNotificationActionReceiver internal constructor(
             timeoutMs: Long = UNDO_TIMEOUT_MS,
         ): Boolean {
             return try {
-                val undone = withTimeoutOrNull(timeoutMs) {
-                    if (!host.awaitDatabaseReady()) return@withTimeoutOrNull false
-                    host.captureLedger.undoTransaction(txId, txUid)
-                } == true
-                val message = if (undone) MSG_UNDO_SUCCESS else MSG_UNDO_UNAVAILABLE
+                val outcome = withTimeoutOrNull(timeoutMs) {
+                    if (!host.awaitDatabaseReady()) return@withTimeoutOrNull UndoOutcome.Unavailable
+                    when (host.evaluateNotificationUndoAccess()) {
+                        NotificationUndoAccess.LOCKED -> UndoOutcome.Locked
+                        NotificationUndoAccess.CONFIG_ERROR -> UndoOutcome.ConfigError
+                        NotificationUndoAccess.ALLOWED -> {
+                            if (host.captureLedger.undoTransaction(txId, txUid)) {
+                                UndoOutcome.Undone
+                            } else {
+                                UndoOutcome.Unavailable
+                            }
+                        }
+                    }
+                } ?: UndoOutcome.Unavailable
+                val message = when (outcome) {
+                    UndoOutcome.Undone -> MSG_UNDO_SUCCESS
+                    UndoOutcome.Unavailable -> MSG_UNDO_UNAVAILABLE
+                    UndoOutcome.Locked -> MSG_UNDO_LOCKED
+                    UndoOutcome.ConfigError -> MSG_UNDO_CONFIG_ERROR
+                }
                 runCatching { host.captureFeedback.showTerminalNotice(message) }
-                if (undone) {
+                if (outcome == UndoOutcome.Undone) {
                     runCatching { host.onCaptureStateChanged() }
                 }
-                undone
+                outcome == UndoOutcome.Undone
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {

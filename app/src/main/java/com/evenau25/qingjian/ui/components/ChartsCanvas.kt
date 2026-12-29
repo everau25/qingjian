@@ -224,6 +224,7 @@ fun CategoryDonutChart(
     onSelectIndex: (Int?) -> Unit,
     modifier: Modifier = Modifier,
     showLegend: Boolean = false,
+    centerLabel: String? = null,
 ) {
     val jade = LocalJadeColors.current
     val activeIdx = selectedIndex?.takeIf { it in items.indices }
@@ -298,6 +299,7 @@ fun CategoryDonutChart(
                 itemCount = items.size,
                 isIncome = isIncome,
                 privacyMask = privacyMask,
+                centerLabel = centerLabel,
             )
         }
         if (showLegend && items.isNotEmpty()) {
@@ -319,10 +321,11 @@ private fun DonutCenterLabel(
     itemCount: Int,
     isIncome: Boolean,
     privacyMask: Boolean,
+    centerLabel: String? = null,
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 26.dp)) {
         Text(
-            text = activeItem?.categoryName ?: if (isIncome) "总收入" else "支出",
+            text = activeItem?.categoryName ?: centerLabel ?: if (isIncome) "总收入" else "支出",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,

@@ -321,6 +321,7 @@ class FakeDomainDatabase {
             commitTransaction = commit,
             clock = clock,
             merchantRuleRepo = merchantRuleRepo,
+            trashRepo = trashRepo,
         )
         val manage = LedgerManagementUseCase(
             txRunner = txRunner,

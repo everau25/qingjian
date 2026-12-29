@@ -57,12 +57,21 @@ class AppLockUseCase(
     private val sessionLock = Any()
     private var sessionUnlocked: Boolean = false
     private var lockGeneration: Long = 0L
+    private var lastObservedStorageFailure: AppLockStorageFailureKind? = null
 
     private var monotonicLockoutUntilMs: Long = 0L
 
     fun currentLockGeneration(): Long = synchronized(sessionLock) { lockGeneration }
 
+    fun isSessionUnlockedSnapshot(): Boolean = isSessionUnlocked()
+
+    fun hasObservedStorageFailure(): Boolean = synchronized(sessionLock) { lastObservedStorageFailure != null }
+
     private fun isSessionUnlocked(): Boolean = synchronized(sessionLock) { sessionUnlocked }
+
+    private fun setObservedStorageFailure(failure: AppLockStorageFailureKind?) {
+        synchronized(sessionLock) { lastObservedStorageFailure = failure }
+    }
 
     private fun clearSessionUnlocked() {
         synchronized(sessionLock) { sessionUnlocked = false }
@@ -86,6 +95,7 @@ class AppLockUseCase(
         } catch (error: IOException) {
             return failClosedStorageState(classifyStorageFailure(error))
         }
+        setObservedStorageFailure(null)
         if (!snapshot.isEnabled) {
             monotonicLockoutUntilMs = 0L
             return AppLockState(
@@ -134,6 +144,7 @@ class AppLockUseCase(
         }
         try {
             val snapshot = repo.readSnapshot()
+            setObservedStorageFailure(null)
             if (!snapshot.isEnabled) {
                 monotonicLockoutUntilMs = 0L
                 tryUnlockIfGenerationMatches(expectedLockGeneration)
@@ -246,6 +257,7 @@ class AppLockUseCase(
         }
         try {
             val snapshot = repo.readSnapshot()
+            setObservedStorageFailure(null)
             if (!snapshot.isEnabled) {
                 monotonicLockoutUntilMs = 0L
                 tryUnlockIfGenerationMatches(expectedLockGeneration)
@@ -340,6 +352,7 @@ class AppLockUseCase(
         if (canUseBiometric || currentLockGeneration() != expectedLockGeneration) return@withLock false
         try {
             val snapshot = repo.readSnapshot()
+            setObservedStorageFailure(null)
             if (!snapshot.isEnabled) {
                 monotonicLockoutUntilMs = 0L
                 tryUnlockIfGenerationMatches(expectedLockGeneration)
@@ -434,16 +447,19 @@ class AppLockUseCase(
         }
     }
 
-    private fun failClosedStorageState(failure: AppLockStorageFailureKind): AppLockState = AppLockState(
-        isEnabled = true,
-        isLocked = true,
-        failedAttempts = 0,
-        lockoutUntilMs = 0L,
-        remainingLockoutMs = 0L,
-        maxAttemptsBeforeLockout = maxAttempts,
-        hasPin = false,
-        storageFailure = failure,
-    )
+    private fun failClosedStorageState(failure: AppLockStorageFailureKind): AppLockState {
+        setObservedStorageFailure(failure)
+        return AppLockState(
+            isEnabled = true,
+            isLocked = true,
+            failedAttempts = 0,
+            lockoutUntilMs = 0L,
+            remainingLockoutMs = 0L,
+            maxAttemptsBeforeLockout = maxAttempts,
+            hasPin = false,
+            storageFailure = failure,
+        )
+    }
 
     private fun classifyStorageFailure(error: IOException): AppLockStorageFailureKind =
         if (error is AppLockStorageException) error.kind else AppLockStorageFailureKind.IO_ERROR

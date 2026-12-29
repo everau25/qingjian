@@ -185,6 +185,7 @@ class QingJianDataLayer(
         commitTransaction = commitTransactionUseCase,
         clock = clock,
         merchantRuleRepo = merchantRuleRepository,
+        trashRepo = trashedTransactionRepository,
     )
     val ledgerManagementUseCase = LedgerManagementUseCase(
         txRunner = txRunner,

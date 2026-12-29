@@ -46,10 +46,14 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 import java.util.UUID
+import kotlin.math.abs
 
 /**
- * `BUG-DOM-05`: Stats & budget safety across `WEEK` / `MONTH` / `YEAR`:
- * - `Σ(categoryBreakdown) == netExpenseCents` and `Σ(incomeCategoryBreakdown) == totalIncomeCents`.
+ * `BUG-DOM-05` & `B09`: Stats & budget safety across `WEEK` / `MONTH` / `YEAR`:
+ * - Exact signed cent conservation without cross-category deduction:
+ *   `Σ(categoryBreakdown) + Σ(netRefundCategoryBreakdown) == signedNetExpenseCents == gross - refunded`,
+ *   `signedNetExpenseCents.coerceAtLeast(0L) == netExpenseCents`, and
+ *   `Σ(incomeCategoryBreakdown) == totalIncomeCents`.
  * - Zero `NaN` / `Infinity` in all ratios and change percentages.
  * - `previous == 0L -> changePct == null`.
  * - Unknown / deleted / null `categoryId` resolves cleanly to `"未分类"`.
@@ -137,11 +141,36 @@ class StatsAndBudgetPropertyTest {
                 weekStartsOn = weekStart,
             )
 
-            // Exact cent conservation across expense & income breakdowns.
+            // Exact signed cent conservation across positive expense, net-refund, and income breakdowns
+            // with zero cross-category deduction.
+            val categoriesById = categories.associateBy { it.id }
             summary.netExpenseCents shouldBeLongGreaterThanOrEqual 0L
-            summary.netExpenseCents shouldBe (summary.grossExpenseCents - summary.refundedCents).coerceAtLeast(0L)
-            summary.categoryBreakdown.sumOf { it.amountCents } shouldBe summary.netExpenseCents
+            summary.signedNetExpenseCents shouldBe (summary.grossExpenseCents - summary.refundedCents)
+            summary.netExpenseCents shouldBe summary.signedNetExpenseCents.coerceAtLeast(0L)
+            summary.netRefundExcessCents shouldBe (-summary.signedNetExpenseCents).coerceAtLeast(0L)
+            summary.categoryBreakdown.all { it.amountCents > 0L }.shouldBeTrue()
+            summary.netRefundCategoryBreakdown.all { it.amountCents < 0L && it.ratio == 0.0 }.shouldBeTrue()
+            summary.positiveExpenseTotalCents shouldBe summary.categoryBreakdown.sumOf { it.amountCents }
+            (summary.categoryBreakdown + summary.netRefundCategoryBreakdown)
+                .sumOf { it.amountCents } shouldBe summary.signedNetExpenseCents
             summary.incomeCategoryBreakdown.sumOf { it.amountCents } shouldBe summary.totalIncomeCents
+
+            // Every breakdown item matches its own independent category detail (never distorted by other categories).
+            for (item in summary.categoryBreakdown + summary.netRefundCategoryBreakdown) {
+                val detail = ComputeStatsUseCase.computeCategoryDetail(
+                    transactions = allCurrent,
+                    categoriesById = categoriesById,
+                    categoryId = item.categoryId,
+                    periodType = periodType,
+                    anchorDate = anchor,
+                    isIncome = false,
+                    zoneId = zone,
+                    weekStartsOn = weekStart,
+                )
+                detail.totalCents shouldBe item.amountCents
+                detail.primaryCount shouldBe item.transactionCount
+                detail.refundCount shouldBe item.refundCount
+            }
 
             // Trend point bucket count matches calendar period.
             val expectedBuckets = when (periodType) {
@@ -165,7 +194,7 @@ class StatsAndBudgetPropertyTest {
             }
 
             // Unknown / deleted categories collapse into "未分类" with categoryId == null.
-            for (item in summary.categoryBreakdown + summary.incomeCategoryBreakdown) {
+            for (item in summary.categoryBreakdown + summary.netRefundCategoryBreakdown + summary.incomeCategoryBreakdown) {
                 item.ratio.isFinite().shouldBeTrue()
                 item.ratio shouldBeGreaterThanOrEqual 0.0
                 if (item.categoryId == null) {
@@ -763,6 +792,277 @@ class StatsAndBudgetPropertyTest {
                     ),
                 )
                 db.budgetRepo.getByLedger(secondLedgerId).single().id shouldBe otherId
+            }
+        }
+
+    @Test
+    fun `B09 cross-month net refund in one category never deducts from unrelated positive categories`() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val anchor = LocalDate.of(2026, 6, 15)
+        fun atDay(date: LocalDate): Long = date.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+
+        val food = Category(id = 1L, uid = "b09_food", name = "餐饮美食", direction = Direction.EXPENSE)
+        val shopping = Category(id = 2L, uid = "b09_shop", name = "购物消费", direction = Direction.EXPENSE)
+        val categories = listOf(food, shopping)
+
+        // Last month Shopping expense ¥100 refunded ¥40 this month; this month Food expense ¥100.
+        val txs = listOf(
+            Transaction(
+                id = 1L,
+                uid = "b09-prev-shop",
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 10_000L,
+                categoryId = shopping.id,
+                occurredAtMs = atDay(LocalDate.of(2026, 5, 28)),
+                reviewState = TransactionReviewState.POSTED,
+            ),
+            Transaction(
+                id = 2L,
+                uid = "b09-curr-shop-ref",
+                ledgerId = 1L,
+                type = TransactionKind.REFUND,
+                amountCents = 4_000L,
+                categoryId = shopping.id,
+                refundOfId = 1L,
+                occurredAtMs = atDay(LocalDate.of(2026, 6, 2)),
+                reviewState = TransactionReviewState.POSTED,
+            ),
+            Transaction(
+                id = 3L,
+                uid = "b09-curr-food",
+                ledgerId = 1L,
+                type = TransactionKind.EXPENSE,
+                amountCents = 10_000L,
+                categoryId = food.id,
+                occurredAtMs = atDay(LocalDate.of(2026, 6, 5)),
+                reviewState = TransactionReviewState.POSTED,
+            ),
+        )
+
+        val db = FakeDomainDatabase()
+        val statsUc = ComputeStatsUseCase(db.txRepo, db.categoryRepo, db.budgetRepo, TestClockPort(zone = zone))
+        val summary = statsUc.compute(
+            periodType = StatsPeriodType.MONTH,
+            anchorDate = anchor,
+            currentTransactions = txs,
+            categories = categories,
+            zoneId = zone,
+        )
+
+        summary.grossExpenseCents shouldBe 10_000L
+        summary.refundedCents shouldBe 4_000L
+        summary.netExpenseCents shouldBe 6_000L
+        summary.signedNetExpenseCents shouldBe 6_000L
+        summary.netRefundExcessCents shouldBe 0L
+        summary.positiveExpenseTotalCents shouldBe 10_000L
+
+        val foodItem = summary.categoryBreakdown.single { it.categoryId == food.id }
+        foodItem.amountCents shouldBe 10_000L
+        foodItem.ratio shouldBe 1.0
+        foodItem.transactionCount shouldBe 1
+        foodItem.refundCount shouldBe 0
+
+        val shoppingItem = summary.netRefundCategoryBreakdown.single { it.categoryId == shopping.id }
+        shoppingItem.amountCents shouldBe -4_000L
+        shoppingItem.ratio shouldBe 0.0
+        shoppingItem.transactionCount shouldBe 0
+        shoppingItem.refundCount shouldBe 1
+
+        val categoriesById = categories.associateBy { it.id }
+        ComputeStatsUseCase.computeCategoryDetail(txs, categoriesById, food.id, StatsPeriodType.MONTH, anchor, false, zone)
+            .totalCents shouldBe 10_000L
+        ComputeStatsUseCase.computeCategoryDetail(txs, categoriesById, shopping.id, StatsPeriodType.MONTH, anchor, false, zone)
+            .totalCents shouldBe -4_000L
+    }
+
+    @Test
+    fun `B09 two categories simultaneously net-refund leave all positive categories and ratios untouched`() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val anchor = LocalDate.of(2026, 6, 15)
+        fun atDay(date: LocalDate): Long = date.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+
+        val food = Category(id = 1L, uid = "b09_food2", name = "餐饮美食", direction = Direction.EXPENSE)
+        val transport = Category(id = 2L, uid = "b09_trans2", name = "交通出行", direction = Direction.EXPENSE)
+        val shopping = Category(id = 3L, uid = "b09_shop2", name = "购物消费", direction = Direction.EXPENSE)
+        val electronics = Category(id = 4L, uid = "b09_elec2", name = "数码电器", direction = Direction.EXPENSE)
+        val categories = listOf(food, transport, shopping, electronics)
+
+        val txs = listOf(
+            // Last-month originals
+            Transaction(id = 1L, uid = "b09-2-p1", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 10_000L, categoryId = shopping.id, occurredAtMs = atDay(LocalDate.of(2026, 5, 25))),
+            Transaction(id = 2L, uid = "b09-2-p2", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 10_000L, categoryId = electronics.id, occurredAtMs = atDay(LocalDate.of(2026, 5, 26))),
+            // This month: Shopping -40 (0 exp + 40 ref), Electronics -30 (10 exp + 40 ref), Food +100, Transport +50
+            Transaction(id = 3L, uid = "b09-2-sr", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = 4_000L, categoryId = shopping.id, refundOfId = 1L, occurredAtMs = atDay(LocalDate.of(2026, 6, 2))),
+            Transaction(id = 4L, uid = "b09-2-ee", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 1_000L, categoryId = electronics.id, occurredAtMs = atDay(LocalDate.of(2026, 6, 3))),
+            Transaction(id = 5L, uid = "b09-2-er", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = 4_000L, categoryId = electronics.id, refundOfId = 2L, occurredAtMs = atDay(LocalDate.of(2026, 6, 4))),
+            Transaction(id = 6L, uid = "b09-2-fe", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 10_000L, categoryId = food.id, occurredAtMs = atDay(LocalDate.of(2026, 6, 5))),
+            Transaction(id = 7L, uid = "b09-2-te", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 5_000L, categoryId = transport.id, occurredAtMs = atDay(LocalDate.of(2026, 6, 6))),
+        )
+
+        val db = FakeDomainDatabase()
+        val statsUc = ComputeStatsUseCase(db.txRepo, db.categoryRepo, db.budgetRepo, TestClockPort(zone = zone))
+        val summary = statsUc.compute(
+            periodType = StatsPeriodType.MONTH,
+            anchorDate = anchor,
+            currentTransactions = txs,
+            categories = categories,
+            zoneId = zone,
+        )
+
+        summary.grossExpenseCents shouldBe 16_000L
+        summary.refundedCents shouldBe 8_000L
+        summary.netExpenseCents shouldBe 8_000L
+        summary.signedNetExpenseCents shouldBe 8_000L
+        summary.netRefundExcessCents shouldBe 0L
+        summary.positiveExpenseTotalCents shouldBe 15_000L
+        summary.categoryBreakdown.map { it.categoryId } shouldBe listOf(food.id, transport.id)
+
+        val foodItem = summary.categoryBreakdown[0]
+        val transportItem = summary.categoryBreakdown[1]
+        foodItem.amountCents shouldBe 10_000L
+        transportItem.amountCents shouldBe 5_000L
+        (abs(foodItem.ratio - (10_000.0 / 15_000.0)) < 1e-4).shouldBeTrue()
+        (abs(transportItem.ratio - (5_000.0 / 15_000.0)) < 1e-4).shouldBeTrue()
+        (abs((foodItem.ratio + transportItem.ratio) - 1.0) < 1e-4).shouldBeTrue()
+
+        summary.netRefundCategoryBreakdown.map { it.categoryId } shouldBe listOf(shopping.id, electronics.id)
+        val shopItem = summary.netRefundCategoryBreakdown[0]
+        val elecItem = summary.netRefundCategoryBreakdown[1]
+        shopItem.amountCents shouldBe -4_000L
+        shopItem.transactionCount shouldBe 0
+        shopItem.refundCount shouldBe 1
+        shopItem.ratio shouldBe 0.0
+        elecItem.amountCents shouldBe -3_000L
+        elecItem.transactionCount shouldBe 1
+        elecItem.refundCount shouldBe 1
+        elecItem.ratio shouldBe 0.0
+        (summary.categoryBreakdown + summary.netRefundCategoryBreakdown).sumOf { it.amountCents } shouldBe 8_000L
+    }
+
+    @Test
+    fun `B09 whole-period zero and negative net expense preserve positive categories instead of returning empty breakdown`() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val anchor = LocalDate.of(2026, 6, 15)
+        fun atDay(date: LocalDate): Long = date.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+
+        val food = Category(id = 1L, uid = "b09_food3", name = "餐饮美食", direction = Direction.EXPENSE)
+        val shopping = Category(id = 2L, uid = "b09_shop3", name = "购物消费", direction = Direction.EXPENSE)
+        val electronics = Category(id = 3L, uid = "b09_elec3", name = "数码电器", direction = Direction.EXPENSE)
+        val categories = listOf(food, shopping, electronics)
+        val db = FakeDomainDatabase()
+        val statsUc = ComputeStatsUseCase(db.txRepo, db.categoryRepo, db.budgetRepo, TestClockPort(zone = zone))
+
+        // (a) Exact net == 0 across two categories: Food +100, Shopping cross-month refund 100.
+        val zeroNetTxs = listOf(
+            Transaction(id = 1L, uid = "b09-3-prev", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 10_000L, categoryId = shopping.id, occurredAtMs = atDay(LocalDate.of(2026, 5, 29))),
+            Transaction(id = 2L, uid = "b09-3-ref", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = 10_000L, categoryId = shopping.id, refundOfId = 1L, occurredAtMs = atDay(LocalDate.of(2026, 6, 2))),
+            Transaction(id = 3L, uid = "b09-3-food", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 10_000L, categoryId = food.id, occurredAtMs = atDay(LocalDate.of(2026, 6, 5))),
+        )
+        val zeroSummary = statsUc.compute(StatsPeriodType.MONTH, anchor, zeroNetTxs, categories = categories, zoneId = zone)
+        zeroSummary.grossExpenseCents shouldBe 10_000L
+        zeroSummary.refundedCents shouldBe 10_000L
+        zeroSummary.netExpenseCents shouldBe 0L
+        zeroSummary.signedNetExpenseCents shouldBe 0L
+        zeroSummary.netRefundExcessCents shouldBe 0L
+        zeroSummary.positiveExpenseTotalCents shouldBe 10_000L
+        zeroSummary.categoryBreakdown.single().categoryId shouldBe food.id
+        zeroSummary.categoryBreakdown.single().amountCents shouldBe 10_000L
+        zeroSummary.categoryBreakdown.single().ratio shouldBe 1.0
+        zeroSummary.netRefundCategoryBreakdown.single().categoryId shouldBe shopping.id
+        zeroSummary.netRefundCategoryBreakdown.single().amountCents shouldBe -10_000L
+        zeroSummary.netRefundCategoryBreakdown.single().ratio shouldBe 0.0
+
+        // (b) Negative unclamped period net (mixed): Food +40, Shopping cross-month refund 100 (net clamped to 0).
+        val negNetTxs = listOf(
+            Transaction(id = 1L, uid = "b09-3b-prev", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 10_000L, categoryId = shopping.id, occurredAtMs = atDay(LocalDate.of(2026, 5, 29))),
+            Transaction(id = 2L, uid = "b09-3b-ref", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = 10_000L, categoryId = shopping.id, refundOfId = 1L, occurredAtMs = atDay(LocalDate.of(2026, 6, 2))),
+            Transaction(id = 3L, uid = "b09-3b-food", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 4_000L, categoryId = food.id, occurredAtMs = atDay(LocalDate.of(2026, 6, 5))),
+        )
+        val negSummary = statsUc.compute(StatsPeriodType.MONTH, anchor, negNetTxs, categories = categories, zoneId = zone)
+        negSummary.grossExpenseCents shouldBe 4_000L
+        negSummary.refundedCents shouldBe 10_000L
+        negSummary.netExpenseCents shouldBe 0L
+        negSummary.signedNetExpenseCents shouldBe -6_000L
+        negSummary.netRefundExcessCents shouldBe 6_000L
+        negSummary.positiveExpenseTotalCents shouldBe 4_000L
+        negSummary.categoryBreakdown.single().categoryId shouldBe food.id
+        negSummary.categoryBreakdown.single().amountCents shouldBe 4_000L
+        negSummary.categoryBreakdown.single().ratio shouldBe 1.0
+        negSummary.netRefundCategoryBreakdown.single().categoryId shouldBe shopping.id
+        negSummary.netRefundCategoryBreakdown.single().amountCents shouldBe -10_000L
+
+        // (c) Refund-only month (gross == 0, two net-refund categories): clamped net == 0, signed net == -60.
+        val refundOnlyTxs = listOf(
+            Transaction(id = 1L, uid = "b09-3r-ref1", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = 4_000L, categoryId = shopping.id, occurredAtMs = atDay(LocalDate.of(2026, 6, 2))),
+            Transaction(id = 2L, uid = "b09-3r-ref2", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = 2_000L, categoryId = electronics.id, occurredAtMs = atDay(LocalDate.of(2026, 6, 3))),
+        )
+        val refundOnlySummary = statsUc.compute(StatsPeriodType.MONTH, anchor, refundOnlyTxs, categories = categories, zoneId = zone)
+        refundOnlySummary.grossExpenseCents shouldBe 0L
+        refundOnlySummary.refundedCents shouldBe 6_000L
+        refundOnlySummary.netExpenseCents shouldBe 0L
+        refundOnlySummary.signedNetExpenseCents shouldBe -6_000L
+        refundOnlySummary.netRefundExcessCents shouldBe 6_000L
+        refundOnlySummary.positiveExpenseTotalCents shouldBe 0L
+        refundOnlySummary.categoryBreakdown shouldBe emptyList()
+        refundOnlySummary.netRefundCategoryBreakdown.map { it.categoryId to it.amountCents } shouldBe listOf(
+            shopping.id to -4_000L,
+            electronics.id to -2_000L,
+        )
+
+        // (d) Same-category full refund: Food +100 and Food -100 cancel cleanly to empty breakdowns.
+        val sameCatTxs = listOf(
+            Transaction(id = 1L, uid = "b09-3c-exp", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = 10_000L, categoryId = food.id, occurredAtMs = atDay(LocalDate.of(2026, 6, 1))),
+            Transaction(id = 2L, uid = "b09-3c-ref", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = 10_000L, categoryId = food.id, refundOfId = 1L, occurredAtMs = atDay(LocalDate.of(2026, 6, 2))),
+        )
+        val sameCatSummary = statsUc.compute(StatsPeriodType.MONTH, anchor, sameCatTxs, categories = categories, zoneId = zone)
+        sameCatSummary.netExpenseCents shouldBe 0L
+        sameCatSummary.signedNetExpenseCents shouldBe 0L
+        sameCatSummary.categoryBreakdown shouldBe emptyList()
+        sameCatSummary.netRefundCategoryBreakdown shouldBe emptyList()
+    }
+
+    @Test
+    fun `B09 adding unrelated cross-month refunds never mutates positive category breakdown amounts or ratios`() =
+        runBugProperty(
+            bugId = "B09",
+            testName = "unrelated_cross_month_refunds_preserve_positive_categories_and_ratios",
+        ) { config ->
+            val zone = ZoneId.of("Asia/Shanghai")
+            val anchor = LocalDate.of(2026, 6, 15)
+            val ts = anchor.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+            val categories = listOf(
+                Category(id = 1L, uid = "c1", name = "餐饮", direction = Direction.EXPENSE),
+                Category(id = 2L, uid = "c2", name = "交通", direction = Direction.EXPENSE),
+                Category(id = 3L, uid = "c3", name = "购物", direction = Direction.EXPENSE),
+                Category(id = 4L, uid = "c4", name = "数码", direction = Direction.EXPENSE),
+            )
+            val db = FakeDomainDatabase()
+            val statsUc = ComputeStatsUseCase(db.txRepo, db.categoryRepo, db.budgetRepo, TestClockPort(zone = zone))
+            checkAll(
+                config,
+                Arb.long(100L..500_000L),
+                Arb.long(100L..500_000L),
+                Arb.long(100L..800_000L),
+                Arb.long(100L..800_000L),
+            ) { foodAmt, transAmt, shopRef, elecRef ->
+                val baseTxs = listOf(
+                    Transaction(id = 1L, uid = "u1", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = foodAmt, categoryId = 1L, occurredAtMs = ts),
+                    Transaction(id = 2L, uid = "u2", ledgerId = 1L, type = TransactionKind.EXPENSE, amountCents = transAmt, categoryId = 2L, occurredAtMs = ts),
+                )
+                val withRefunds = baseTxs + listOf(
+                    Transaction(id = 3L, uid = "u3", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = shopRef, categoryId = 3L, occurredAtMs = ts),
+                    Transaction(id = 4L, uid = "u4", ledgerId = 1L, type = TransactionKind.REFUND, amountCents = elecRef, categoryId = 4L, occurredAtMs = ts),
+                )
+                val baseSummary = statsUc.compute(StatsPeriodType.MONTH, anchor, baseTxs, categories = categories, zoneId = zone)
+                val refundSummary = statsUc.compute(StatsPeriodType.MONTH, anchor, withRefunds, categories = categories, zoneId = zone)
+
+                refundSummary.categoryBreakdown shouldBe baseSummary.categoryBreakdown
+                refundSummary.positiveExpenseTotalCents shouldBe (foodAmt + transAmt)
+                refundSummary.signedNetExpenseCents shouldBe (foodAmt + transAmt - shopRef - elecRef)
+                refundSummary.netExpenseCents shouldBe refundSummary.signedNetExpenseCents.coerceAtLeast(0L)
+                refundSummary.netRefundCategoryBreakdown.sumOf { it.amountCents } shouldBe -(shopRef + elecRef)
+                (abs(refundSummary.categoryBreakdown.sumOf { it.ratio } - 1.0) < 1e-4).shouldBeTrue()
             }
         }
 }

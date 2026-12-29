@@ -16,9 +16,12 @@ import com.evenau25.qingjian.capture.CaptureDiagnosticSink
 import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
 import com.evenau25.qingjian.capture.FullEditHandoffCoordinator
+import com.evenau25.qingjian.capture.NotificationUndoAccess
 import com.evenau25.qingjian.capture.PaymentRecognitionQueue
 import com.evenau25.qingjian.capture.PendingOverlayDedupCoordinator
 import com.evenau25.qingjian.capture.RecognitionLiveUpdate
+import com.evenau25.qingjian.capture.evaluateHostNotificationUndoAccess
+import com.evenau25.qingjian.capture.isHostNotificationUndoActionAllowed
 import com.evenau25.qingjian.data.AndroidClockPort
 import com.evenau25.qingjian.data.DataOpenResult
 import com.evenau25.qingjian.data.QingJianDataLayer
@@ -29,7 +32,6 @@ import com.evenau25.qingjian.diag.CrashLogStore
 import com.evenau25.qingjian.diag.ManualDebugRecorder
 import com.evenau25.qingjian.diag.ManualDebugSessionBundle
 import com.evenau25.qingjian.diag.ManualDebugSessionController
-import com.evenau25.qingjian.domain.model.DiagnosticEvent
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
 import com.evenau25.qingjian.domain.port.CaptureLedgerPort
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
@@ -46,7 +48,6 @@ import com.evenau25.qingjian.root.RootHealthWatchdog
 import com.evenau25.qingjian.root.RootPrivilegeManager
 import com.evenau25.qingjian.ui.overlay.DebugFloatingPillController
 import com.evenau25.qingjian.ui.overlay.OverlayFeedbackController
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -260,25 +261,12 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
             if (targetId > 0L && data.ledgerRepository.getById(targetId) != null) targetId else null
         }
         activeRecognitionTasks = data.recognitionTaskPort
-        activeDiagnostics = CaptureDiagnosticSink { category, stage, outcome, detailJson ->
-            applicationScope.launch(Dispatchers.IO) {
-                try {
-                    data.diagnosticRepository.append(
-                        DiagnosticEvent(
-                            atMs = clock.nowMillis(),
-                            channel = category,
-                            stage = stage,
-                            outcome = outcome,
-                            detailsJson = detailJson,
-                        ),
-                    )
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (error: Throwable) {
-                    logDiagnosticFallback("diag_append/$stage ${formatSanitizedErrorJson(error)}", error)
-                }
-            }
-        }
+        activeDiagnostics = createAppDiagnosticSink(
+            applicationScope = applicationScope,
+            clock = clock,
+            diagnosticRepository = data.diagnosticRepository,
+            onFallbackLog = ::logDiagnosticFallback,
+        )
         activeAlarmRescheduler = AlarmRescheduleCallback { data.rescheduleAllAlarms() }
         readyData = data
         relockTracker.onLockUseCaseReady(data.appLockUseCase)
@@ -347,6 +335,12 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
     }
 
     override fun arePreferencesLoaded(): Boolean = preferencesRepository.isLoaded.value
+
+    override fun isNotificationUndoActionAllowed(): Boolean =
+        isHostNotificationUndoActionAllowed(preferencesRepository, readyData, relockTracker, clock)
+
+    override suspend fun evaluateNotificationUndoAccess(): NotificationUndoAccess =
+        evaluateHostNotificationUndoAccess(preferencesRepository, readyData, relockTracker, clock)
 
     override fun setDebugPillTemporarilyHidden(hidden: Boolean) {
         if (::debugFloatingPill.isInitialized) {

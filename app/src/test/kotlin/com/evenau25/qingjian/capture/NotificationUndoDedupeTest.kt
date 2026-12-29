@@ -7,17 +7,25 @@
 package com.evenau25.qingjian.capture
 
 import android.content.Intent
+import com.evenau25.qingjian.BackgroundRelockTracker
 import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.data.prefs.FeedbackStyle
+import com.evenau25.qingjian.domain.model.AppLockState
+import com.evenau25.qingjian.domain.model.AppLockStorageException
+import com.evenau25.qingjian.domain.model.AppLockStorageFailureKind
+import com.evenau25.qingjian.domain.port.AppLockRepositoryPort
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CaptureLedgerPort
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
+import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.domain.usecase.AppLockUseCase
+import com.evenau25.qingjian.domain.usecase.PinVerifyResult
 import com.evenau25.qingjian.ocr.OcrClient
 import com.evenau25.qingjian.root.RootHealthWatchdog
 import io.kotest.assertions.throwables.shouldThrow
@@ -35,6 +43,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
 import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -105,9 +116,12 @@ class NotificationUndoDedupeTest {
     private class SpyUndoRuntimeHost(
         override val captureLedger: CaptureLedgerPort,
         override val captureFeedback: CaptureFeedbackPort,
+        private val onEvaluateUndoAccess: suspend () -> NotificationUndoAccess = { NotificationUndoAccess.ALLOWED },
     ) : CaptureRuntimeHost {
         val liveUpdateAccessCount = AtomicInteger(0)
         val stateChangedCount = AtomicInteger(0)
+
+        override suspend fun evaluateNotificationUndoAccess(): NotificationUndoAccess = onEvaluateUndoAccess()
 
         override val applicationScope: CoroutineScope
             get() = error("Unexpected applicationScope access")
@@ -278,6 +292,173 @@ class NotificationUndoDedupeTest {
         source shouldNotContain "host.liveUpdate"
         source shouldContain "host.captureFeedback.showTerminalNotice"
     }
+
+    @Test
+    fun `B04 B2b receiver blocks undo fail-closed on LOCKED, CONFIG_ERROR, timeout, and error without touching liveUpdate`() =
+        runTest {
+            // 1. LOCKED -> refuses undo, zero ledger calls, single feedback notice.
+            val lockedLedger = StubUndoLedgerPort { _, _ -> true }
+            val lockedFeedback = RecordingFeedback()
+            val lockedHost = SpyUndoRuntimeHost(lockedLedger, lockedFeedback) { NotificationUndoAccess.LOCKED }
+            CaptureNotificationActionReceiver.executeUndo(lockedHost, 42L, "tx-42").shouldBeFalse()
+            lockedLedger.undoCalls.shouldBeEmpty()
+            lockedFeedback.terminalNotices shouldContainExactly listOf(CaptureNotificationActionReceiver.MSG_UNDO_LOCKED)
+            lockedHost.liveUpdateAccessCount.get() shouldBe 0
+            lockedHost.stateChangedCount.get() shouldBe 0
+
+            // 2. B02 CONFIG_ERROR -> refuses undo fail-closed, zero ledger calls, single config-error notice.
+            val errCfgLedger = StubUndoLedgerPort { _, _ -> true }
+            val errCfgFeedback = RecordingFeedback()
+            val errCfgHost = SpyUndoRuntimeHost(errCfgLedger, errCfgFeedback) { NotificationUndoAccess.CONFIG_ERROR }
+            CaptureNotificationActionReceiver.executeUndo(errCfgHost, 43L, "tx-43").shouldBeFalse()
+            errCfgLedger.undoCalls.shouldBeEmpty()
+            errCfgFeedback.terminalNotices shouldContainExactly listOf(
+                CaptureNotificationActionReceiver.MSG_UNDO_CONFIG_ERROR,
+            )
+            errCfgHost.liveUpdateAccessCount.get() shouldBe 0
+            errCfgHost.stateChangedCount.get() shouldBe 0
+
+            // 3. Access check timeout -> treated as unavailable without invoking undoTransaction.
+            val timeoutLedger = StubUndoLedgerPort { _, _ -> true }
+            val timeoutFeedback = RecordingFeedback()
+            val timeoutHost = SpyUndoRuntimeHost(timeoutLedger, timeoutFeedback) {
+                delay(2_000L)
+                NotificationUndoAccess.ALLOWED
+            }
+            CaptureNotificationActionReceiver.executeUndo(timeoutHost, 44L, "tx-44", timeoutMs = 150L).shouldBeFalse()
+            timeoutLedger.undoCalls.shouldBeEmpty()
+            timeoutFeedback.terminalNotices shouldContainExactly listOf(
+                CaptureNotificationActionReceiver.MSG_UNDO_UNAVAILABLE,
+            )
+
+            // 4. Non-cancellation exception during access check -> fails closed; CancellationException propagates.
+            val failLedger = StubUndoLedgerPort { _, _ -> true }
+            val failFeedback = RecordingFeedback()
+            val failHost = SpyUndoRuntimeHost(failLedger, failFeedback) { throw IllegalStateException("lock read boom") }
+            CaptureNotificationActionReceiver.executeUndo(failHost, 45L, "tx-45").shouldBeFalse()
+            failLedger.undoCalls.shouldBeEmpty()
+            failFeedback.terminalNotices shouldContainExactly listOf(CaptureNotificationActionReceiver.MSG_UNDO_FAILED)
+
+            val cancelLedger = StubUndoLedgerPort { _, _ -> true }
+            val cancelFeedback = RecordingFeedback()
+            val cancelHost = SpyUndoRuntimeHost(cancelLedger, cancelFeedback) { throw CancellationException("cancelled") }
+            shouldThrow<CancellationException> {
+                CaptureNotificationActionReceiver.executeUndo(cancelHost, 46L, "tx-46")
+            }
+            cancelLedger.undoCalls.shouldBeEmpty()
+            cancelFeedback.terminalNotices.shouldBeEmpty()
+        }
+
+    @Test
+    fun `B04 B2b pure policy matrix enforces fail-closed visibility and access across unloaded prefs, B02 storageFailure, and B03 relock`() =
+        runTest {
+            val bools = listOf(false, true)
+            for (prefsLoaded in bools) {
+                for (lockEnabled in bools) {
+                    for (hasLockUseCase in bools) {
+                        for (sessionUnlocked in bools) {
+                            for (bgRelockPending in bools) {
+                                for (observedStorageFailure in bools) {
+                                    val expected = prefsLoaded &&
+                                        !observedStorageFailure &&
+                                        (!lockEnabled || (hasLockUseCase && sessionUnlocked && !bgRelockPending))
+                                    shouldIncludeNotificationUndoAction(
+                                        preferencesLoaded = prefsLoaded,
+                                        lockEnabled = lockEnabled,
+                                        hasLockUseCase = hasLockUseCase,
+                                        sessionUnlocked = sessionUnlocked,
+                                        backgroundRelockPending = bgRelockPending,
+                                        hasObservedStorageFailure = observedStorageFailure,
+                                    ) shouldBe expected
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // resolveNotificationUndoAccess matrix (null, IO_ERROR, CORRUPTED, locked, unlocked, disabled).
+            resolveNotificationUndoAccess(null, lockSettingEnabled = true) shouldBe NotificationUndoAccess.LOCKED
+            resolveNotificationUndoAccess(null, lockSettingEnabled = false) shouldBe NotificationUndoAccess.ALLOWED
+            for (kind in AppLockStorageFailureKind.entries) {
+                val errState = AppLockState(true, true, 0, 0L, 0L, storageFailure = kind)
+                resolveNotificationUndoAccess(errState, lockSettingEnabled = false) shouldBe NotificationUndoAccess.CONFIG_ERROR
+                resolveNotificationUndoAccess(errState, lockSettingEnabled = true) shouldBe NotificationUndoAccess.CONFIG_ERROR
+            }
+            resolveNotificationUndoAccess(AppLockState(true, true, 0, 0L, 0L), lockSettingEnabled = true) shouldBe
+                NotificationUndoAccess.LOCKED
+            resolveNotificationUndoAccess(AppLockState(true, false, 0, 0L, 0L), lockSettingEnabled = true) shouldBe
+                NotificationUndoAccess.ALLOWED
+            resolveNotificationUndoAccess(AppLockState(false, false, 0, 0L, 0L), lockSettingEnabled = false) shouldBe
+                NotificationUndoAccess.ALLOWED
+
+            // Real AppLockUseCase B02 storageFailure tracking (IO_ERROR & CORRUPTED) + recovery clear.
+            var injectedFailure: AppLockStorageFailureKind? = AppLockStorageFailureKind.IO_ERROR
+            val clock = object : ClockPort {
+                var elapsedMs: Long = 100_000L
+                override fun nowMillis(): Long = 1_785_000_000_000L + elapsedMs
+                override fun today(zoneId: ZoneId): LocalDate = Instant.ofEpochMilli(nowMillis()).atZone(zoneId).toLocalDate()
+                override fun zoneId(): ZoneId = ZoneId.of("UTC")
+                override fun elapsedRealtimeMs(): Long = elapsedMs
+            }
+            val dynamicRepo = object : AppLockRepositoryPort {
+                override suspend fun isLockEnabled(): Boolean {
+                    injectedFailure?.let { throw AppLockStorageException(it, "simulated $it") }
+                    return true
+                }
+                override suspend fun getFailedAttempts(): Int = 0
+                override suspend fun getLockoutUntilMs(): Long = 0L
+                override suspend fun saveFailureState(failedAttempts: Int, lockoutUntilMs: Long) = Unit
+                override suspend fun resetFailures() = Unit
+                override suspend fun verifyPin(pin: String): Boolean = pin == "1234"
+            }
+            val lockUseCase = AppLockUseCase(repo = dynamicRepo, clock = clock)
+
+            for (kind in listOf(AppLockStorageFailureKind.IO_ERROR, AppLockStorageFailureKind.CORRUPTED)) {
+                injectedFailure = kind
+                val st = lockUseCase.currentState()
+                st.storageFailure shouldBe kind
+                lockUseCase.hasObservedStorageFailure().shouldBeTrue()
+                resolveNotificationUndoAccess(st, lockSettingEnabled = false) shouldBe NotificationUndoAccess.CONFIG_ERROR
+            }
+
+            // Once storage recovers and PIN unlocks, storage failure flag clears and 30s background expiry still gates undo.
+            injectedFailure = null
+            (lockUseCase.verifyPin("1234") is PinVerifyResult.Unlocked).shouldBeTrue()
+            lockUseCase.hasObservedStorageFailure().shouldBeFalse()
+            lockUseCase.isSessionUnlockedSnapshot().shouldBeTrue()
+
+            val tracker = BackgroundRelockTracker()
+            tracker.onActivityStart(clock.elapsedRealtimeMs(), lockUseCase, instanceId = 1L)
+            tracker.onActivityStop(
+                elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                isChangingConfigurations = false,
+                isBiometricPromptActive = false,
+                isScreenInteractive = true,
+                isFinishing = false,
+                lockUseCase = lockUseCase,
+                instanceId = 1L,
+            )
+            clock.elapsedMs += BackgroundRelockTracker.DEFAULT_GRACE_PERIOD_MS - 1L
+            tracker.isBackgroundRelockPending(clock.elapsedRealtimeMs()).shouldBeFalse()
+            tracker.enforceRelockIfBackgroundExpired(clock.elapsedRealtimeMs(), lockUseCase).shouldBeFalse()
+            lockUseCase.isSessionUnlockedSnapshot().shouldBeTrue()
+
+            clock.elapsedMs += 1L
+            tracker.isBackgroundRelockPending(clock.elapsedRealtimeMs()).shouldBeTrue()
+            tracker.enforceRelockIfBackgroundExpired(clock.elapsedRealtimeMs(), lockUseCase).shouldBeTrue()
+            lockUseCase.isSessionUnlockedSnapshot().shouldBeFalse()
+            resolveNotificationUndoAccess(lockUseCase.currentState(), lockSettingEnabled = true) shouldBe
+                NotificationUndoAccess.LOCKED
+
+            // Cold-start pendingScreenOffRelock with null lockUseCase fails closed & relocks once ready.
+            (lockUseCase.verifyPin("1234") is PinVerifyResult.Unlocked).shouldBeTrue()
+            val coldTracker = BackgroundRelockTracker()
+            coldTracker.onScreenOff(lockUseCase = null).shouldBeFalse()
+            coldTracker.isBackgroundRelockPending(clock.elapsedRealtimeMs()).shouldBeTrue()
+            coldTracker.enforceRelockIfBackgroundExpired(clock.elapsedRealtimeMs(), lockUseCase).shouldBeTrue()
+            lockUseCase.isSessionUnlockedSnapshot().shouldBeFalse()
+        }
 
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile

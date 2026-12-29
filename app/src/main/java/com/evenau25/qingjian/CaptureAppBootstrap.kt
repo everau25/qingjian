@@ -20,6 +20,7 @@ import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.data.DataOpenResult
 import com.evenau25.qingjian.data.QingJianDataLayer
 import com.evenau25.qingjian.diag.PiiScrubber
+import com.evenau25.qingjian.domain.model.DiagnosticEvent
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
@@ -30,16 +31,20 @@ import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
 import com.evenau25.qingjian.domain.port.ClockPort
+import com.evenau25.qingjian.domain.port.DiagnosticRepositoryPort
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -97,6 +102,31 @@ internal fun buildCaptureAddPrefill(
         },
         captureHandoff = captureHandoff,
     )
+}
+
+internal fun createAppDiagnosticSink(
+    applicationScope: CoroutineScope,
+    clock: ClockPort,
+    diagnosticRepository: DiagnosticRepositoryPort,
+    onFallbackLog: (String, Throwable) -> Unit,
+): CaptureDiagnosticSink = CaptureDiagnosticSink { category, stage, outcome, detailJson ->
+    applicationScope.launch(Dispatchers.IO) {
+        try {
+            diagnosticRepository.append(
+                DiagnosticEvent(
+                    atMs = clock.nowMillis(),
+                    channel = category,
+                    stage = stage,
+                    outcome = outcome,
+                    detailsJson = detailJson,
+                ),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (error: Throwable) {
+            onFallbackLog("diag_append/$stage ${formatSanitizedErrorJson(error)}", error)
+        }
+    }
 }
 
 internal fun createAppFullEditHandoffCoordinator(

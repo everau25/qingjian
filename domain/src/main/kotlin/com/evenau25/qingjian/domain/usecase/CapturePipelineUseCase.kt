@@ -34,6 +34,7 @@ import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.SystemClockPort
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
+import com.evenau25.qingjian.domain.port.TrashedTransactionRepositoryPort
 
 /**
  * Pure-JVM implementation of [CaptureLedgerPort]:
@@ -57,6 +58,7 @@ class CapturePipelineUseCase(
     private val commitTransaction: CommitTransactionUseCase,
     private val clock: ClockPort = SystemClockPort,
     private val merchantRuleRepo: MerchantRuleRepositoryPort? = null,
+    private val trashRepo: TrashedTransactionRepositoryPort? = null,
 ) : CaptureLedgerPort {
 
     private val merchantSupport = CaptureMerchantSupport(
@@ -414,7 +416,20 @@ class CapturePipelineUseCase(
     }
 
     override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean =
-        commitTransaction.undo(transactionId = transactionId, expectedUid = expectedUid, cascadeRefunds = false)
+        txRunner.inTransaction {
+            undoTransactionToTrashInTx(
+                transactionId = transactionId,
+                expectedUid = expectedUid,
+                nowMs = clock.nowMillis(),
+                ledgerRepo = ledgerRepo,
+                accountRepo = accountRepo,
+                categoryRepo = categoryRepo,
+                txRepo = txRepo,
+                identityRepo = identityRepo,
+                trashRepo = trashRepo,
+                commitTransaction = commitTransaction,
+            )
+        }
 
     /** Atomically commits or reconciles an overlay full-edit handoff inside a single DB transaction. */
     suspend fun commitFullEditHandoff(

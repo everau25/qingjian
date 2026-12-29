@@ -13,7 +13,7 @@ import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import java.io.IOException
 import java.time.LocalDate
 
-/** Category aggregation row for expense or income breakdowns. */
+/** Category aggregation row for expense, net-refund, or income breakdowns. */
 data class CategoryStatItem(
     val categoryId: Long?,
     val categoryName: String,
@@ -22,6 +22,15 @@ data class CategoryStatItem(
     val amountCents: Long,
     val ratio: Double,
     val transactionCount: Int,
+    val refundCount: Int = 0,
+)
+
+/** Period-scoped single-category drill-down aggregation aligned 1:1 with stats breakdown rows. */
+data class CategoryPeriodDetailSummary(
+    val transactions: List<Transaction>,
+    val primaryCount: Int,
+    val refundCount: Int,
+    val totalCents: Long,
 )
 
 /** Single time bucket in a WEEK / MONTH / YEAR trend series. */
@@ -70,7 +79,18 @@ data class PeriodStatsSummary(
     val budgetStatuses: List<BudgetStatusItem>,
     val transactionCount: Int,
     val totalDiscountCents: Long = 0L,
-)
+    val netRefundCategoryBreakdown: List<CategoryStatItem> = emptyList(),
+    val signedNetExpenseCents: Long = grossExpenseCents - refundedCents,
+    val positiveExpenseTotalCents: Long = netExpenseCents,
+) {
+    /** Excess refund magnitude when period refunds exceed period gross spend (`0L` otherwise). */
+    val netRefundExcessCents: Long
+        get() = if (signedNetExpenseCents < 0L) {
+            if (signedNetExpenseCents == Long.MIN_VALUE) Long.MAX_VALUE else -signedNetExpenseCents
+        } else {
+            0L
+        }
+}
 
 /** Result of an atomic account reconciliation. */
 data class ReconcileResult(

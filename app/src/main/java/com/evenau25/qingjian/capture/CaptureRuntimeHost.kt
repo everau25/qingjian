@@ -116,6 +116,10 @@ interface CaptureRuntimeHost {
 
     fun arePreferencesLoaded(): Boolean = true
 
+    fun isNotificationUndoActionAllowed(): Boolean = true
+
+    suspend fun evaluateNotificationUndoAccess(): NotificationUndoAccess = NotificationUndoAccess.ALLOWED
+
     fun setDebugPillTemporarilyHidden(hidden: Boolean) {}
 
     suspend fun cleanupTerminalTaskImage(taskId: Long) {}

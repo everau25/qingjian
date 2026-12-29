@@ -41,6 +41,9 @@ class RecognitionLiveUpdate(
             ?: CaptureRuntimeHost.defaultMainActivityIntent(context)
     },
     private val privacyMaskProvider: () -> Boolean = { false },
+    private val undoActionAllowedProvider: () -> Boolean = {
+        CaptureRuntimeHost.from(context)?.isNotificationUndoActionAllowed() ?: true
+    },
 ) {
     private val appContext = context.applicationContext
     private val manager: NotificationManager? = appContext.getSystemService(NotificationManager::class.java)
@@ -78,6 +81,7 @@ class RecognitionLiveUpdate(
         summary: CapturedTxSummary,
         editIntent: Intent? = null,
         privacyMask: Boolean = privacyMaskProvider(),
+        allowUndoAction: Boolean = undoActionAllowedProvider(),
     ): Boolean {
         val nm = manager ?: return false
         if (!nm.areNotificationsEnabled()) return false
@@ -91,11 +95,9 @@ class RecognitionLiveUpdate(
                 ?: CaptureRuntimeHost.from(appContext)?.createEditTransactionIntent(summary.transactionId)
                 ?: CaptureRuntimeHost.defaultEditTransactionIntent(appContext, summary.transactionId)
             val editPending = activityPendingIntent(EDIT_ACTION_REQUEST_CODE, targetEditIntent)
-            val undoPending = buildUndoPendingIntent(summary.transactionId, summary.uid)
-            val undoAction = Notification.Action.Builder(null as Icon?, "撤销", undoPending).build()
             val editAction = Notification.Action.Builder(null as Icon?, "修改", editPending).build()
 
-            val notification = baseBuilder(
+            val builder = baseBuilder(
                 channelId = channel.id,
                 title = title,
                 subtitle = subtitle,
@@ -104,11 +106,13 @@ class RecognitionLiveUpdate(
                 ongoing = promote,
                 promote = promote,
                 criticalText = formatShortCriticalText(summary, privacyMask),
-            )
-                .setAutoCancel(!promote)
-                .addAction(undoAction)
-                .addAction(editAction)
-                .build()
+            ).setAutoCancel(!promote)
+            if (allowUndoAction) {
+                val undoPending = buildUndoPendingIntent(summary.transactionId, summary.uid)
+                val undoAction = Notification.Action.Builder(null as Icon?, "撤销", undoPending).build()
+                builder.addAction(undoAction)
+            }
+            val notification = builder.addAction(editAction).build()
 
             nm.cancel(PROGRESS_NOTIFICATION_ID)
             nm.notify(SAVED_NOTIFICATION_ID, notification)

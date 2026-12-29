@@ -22,14 +22,23 @@ import java.time.ZoneId
 
 /**
  * Internal pure aggregation helper for [ComputeStatsUseCase]:
- * - Cent-conserving expense & income category breakdowns (deleted/unknown category -> `"未分类"`).
+ * - Non-distorting expense, net-refund, and income category breakdowns
+ *   (deleted/unknown category -> `"未分类"`; negative net-refund categories are reported separately
+ *   and NEVER deducted from unrelated positive categories).
  * - Period trend bucket aggregation (`WEEK` daily, `MONTH` daily, `YEAR` monthly).
  */
+internal data class ExpenseCategoryBreakdownResult(
+    val positiveCategories: List<CategoryStatItem>,
+    val netRefundCategories: List<CategoryStatItem>,
+    val positiveTotalCents: Long,
+)
+
 internal object StatsBreakdownBuilder {
     private data class MutableCategoryAmount(
         val categoryId: Long?,
-        var amount: BigInteger,
+        val amount: BigInteger,
         val txCount: Int,
+        val refundCount: Int,
     )
 
     private data class BucketSpec(
@@ -41,13 +50,11 @@ internal object StatsBreakdownBuilder {
     fun buildExpenseCategoryBreakdown(
         transactions: List<Transaction>,
         categoriesById: Map<Long, Category>,
-        netExpenseCents: Long,
-    ): List<CategoryStatItem> {
-        if (netExpenseCents <= 0L) return emptyList()
-
+    ): ExpenseCategoryBreakdownResult {
         val grossByKey = LinkedHashMap<Long?, BigInteger>()
         val refundByKey = LinkedHashMap<Long?, BigInteger>()
         val countByKey = LinkedHashMap<Long?, Int>()
+        val refundCountByKey = LinkedHashMap<Long?, Int>()
 
         for (tx in transactions) {
             if (tx.type != TransactionKind.EXPENSE && tx.type != TransactionKind.REFUND) continue
@@ -58,42 +65,46 @@ internal object StatsBreakdownBuilder {
                 countByKey[key] = countByKey.getOrDefault(key, 0) + 1
             } else {
                 refundByKey[key] = refundByKey.getOrDefault(key, BigInteger.ZERO).add(amount)
+                refundCountByKey[key] = refundCountByKey.getOrDefault(key, 0) + 1
             }
         }
 
         val allKeys = (grossByKey.keys + refundByKey.keys).toSet()
         val positiveEntries = mutableListOf<MutableCategoryAmount>()
+        val netRefundEntries = mutableListOf<MutableCategoryAmount>()
         var positiveSum = BigInteger.ZERO
         for (key in allKeys) {
             val rawNet = grossByKey.getOrDefault(key, BigInteger.ZERO)
                 .subtract(refundByKey.getOrDefault(key, BigInteger.ZERO))
-            if (rawNet > BigInteger.ZERO) {
-                positiveEntries += MutableCategoryAmount(
-                    categoryId = key,
-                    amount = rawNet,
-                    txCount = countByKey.getOrDefault(key, 0),
-                )
-                positiveSum = positiveSum.add(rawNet)
+            val expCount = countByKey.getOrDefault(key, 0)
+            val refCount = refundCountByKey.getOrDefault(key, 0)
+            when {
+                rawNet > BigInteger.ZERO -> {
+                    positiveEntries += MutableCategoryAmount(
+                        categoryId = key,
+                        amount = rawNet,
+                        txCount = expCount,
+                        refundCount = refCount,
+                    )
+                    positiveSum = positiveSum.add(rawNet)
+                }
+                rawNet < BigInteger.ZERO -> {
+                    netRefundEntries += MutableCategoryAmount(
+                        categoryId = key,
+                        amount = rawNet,
+                        txCount = expCount,
+                        refundCount = refCount,
+                    )
+                }
             }
         }
 
-        // Preserve exact cent conservation even if a cross-period refund exceeds a single category's gross spend.
-        val target = BigInteger.valueOf(netExpenseCents)
-        var excess = positiveSum.subtract(target)
-        if (excess > BigInteger.ZERO) {
-            positiveEntries.sortByDescending { it.amount }
-            for (entry in positiveEntries) {
-                if (excess <= BigInteger.ZERO) break
-                val deduction = entry.amount.min(excess)
-                entry.amount = entry.amount.subtract(deduction)
-                excess = excess.subtract(deduction)
-            }
-        }
-
-        return positiveEntries
+        val positiveCategories = positiveEntries
             .asSequence()
-            .filter { it.amount > BigInteger.ZERO }
-            .sortedByDescending { it.amount }
+            .sortedWith(
+                compareByDescending<MutableCategoryAmount> { it.amount }
+                    .thenBy { it.categoryId ?: Long.MAX_VALUE },
+            )
             .map { entry ->
                 val cents = clampBigIntToLong(entry.amount)
                 val category = entry.categoryId?.let(categoriesById::get)
@@ -103,11 +114,40 @@ internal object StatsBreakdownBuilder {
                     iconKey = category?.iconKey ?: ComputeStatsUseCase.UNKNOWN_CATEGORY_ICON,
                     colorHex = category?.colorHex ?: ComputeStatsUseCase.UNKNOWN_CATEGORY_COLOR,
                     amountCents = cents,
-                    ratio = safeRatio(cents, netExpenseCents),
+                    ratio = safeRatio(entry.amount, positiveSum),
                     transactionCount = entry.txCount,
+                    refundCount = entry.refundCount,
                 )
             }
             .toList()
+
+        val netRefundCategories = netRefundEntries
+            .asSequence()
+            .sortedWith(
+                compareBy<MutableCategoryAmount> { it.amount }
+                    .thenBy { it.categoryId ?: Long.MAX_VALUE },
+            )
+            .map { entry ->
+                val cents = clampBigIntToLong(entry.amount)
+                val category = entry.categoryId?.let(categoriesById::get)
+                CategoryStatItem(
+                    categoryId = category?.id,
+                    categoryName = category?.name ?: ComputeStatsUseCase.UNKNOWN_CATEGORY_NAME,
+                    iconKey = category?.iconKey ?: ComputeStatsUseCase.UNKNOWN_CATEGORY_ICON,
+                    colorHex = category?.colorHex ?: ComputeStatsUseCase.UNKNOWN_CATEGORY_COLOR,
+                    amountCents = cents,
+                    ratio = 0.0,
+                    transactionCount = entry.txCount,
+                    refundCount = entry.refundCount,
+                )
+            }
+            .toList()
+
+        return ExpenseCategoryBreakdownResult(
+            positiveCategories = positiveCategories,
+            netRefundCategories = netRefundCategories,
+            positiveTotalCents = clampBigIntToLong(positiveSum),
+        )
     }
 
     fun buildIncomeCategoryBreakdown(
@@ -118,17 +158,22 @@ internal object StatsBreakdownBuilder {
         if (totalIncomeCents <= 0L) return emptyList()
         val sumByKey = LinkedHashMap<Long?, BigInteger>()
         val countByKey = LinkedHashMap<Long?, Int>()
+        var incomeSum = BigInteger.ZERO
         for (tx in transactions) {
             if (tx.type != TransactionKind.INCOME) continue
             val key = tx.categoryId?.takeIf { it in categoriesById }
             val amount = BigInteger.valueOf(tx.amountCents.coerceAtLeast(0L))
             sumByKey[key] = sumByKey.getOrDefault(key, BigInteger.ZERO).add(amount)
             countByKey[key] = countByKey.getOrDefault(key, 0) + 1
+            incomeSum = incomeSum.add(amount)
         }
         return sumByKey.entries
             .asSequence()
             .filter { it.value > BigInteger.ZERO }
-            .sortedByDescending { it.value }
+            .sortedWith(
+                compareByDescending<Map.Entry<Long?, BigInteger>> { it.value }
+                    .thenBy { it.key ?: Long.MAX_VALUE },
+            )
             .map { (key, amount) ->
                 val cents = clampBigIntToLong(amount)
                 val category = key?.let(categoriesById::get)
@@ -138,7 +183,7 @@ internal object StatsBreakdownBuilder {
                     iconKey = category?.iconKey ?: ComputeStatsUseCase.UNKNOWN_CATEGORY_ICON,
                     colorHex = category?.colorHex ?: ComputeStatsUseCase.UNKNOWN_CATEGORY_COLOR,
                     amountCents = cents,
-                    ratio = safeRatio(cents, totalIncomeCents),
+                    ratio = safeRatio(amount, incomeSum),
                     transactionCount = countByKey.getOrDefault(key, 0),
                 )
             }
@@ -209,10 +254,10 @@ internal object StatsBreakdownBuilder {
         .min(BigInteger.valueOf(Long.MAX_VALUE))
         .longValueExact()
 
-    private fun safeRatio(partCents: Long, totalCents: Long): Double {
-        if (totalCents <= 0L || partCents <= 0L) return 0.0
-        return BigDecimal.valueOf(partCents)
-            .divide(BigDecimal.valueOf(totalCents), 6, RoundingMode.HALF_UP)
+    private fun safeRatio(part: BigInteger, total: BigInteger): Double {
+        if (total <= BigInteger.ZERO || part <= BigInteger.ZERO) return 0.0
+        return BigDecimal(part)
+            .divide(BigDecimal(total), 6, RoundingMode.HALF_UP)
             .toDouble()
             .coerceIn(0.0, 1.0)
     }

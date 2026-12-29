@@ -6,7 +6,11 @@
  */
 package com.evenau25.qingjian.domain
 
+import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.ParsedBill
+import com.evenau25.qingjian.core.PaymentApps
+import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
@@ -21,7 +25,11 @@ import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.model.decodeTrashedIdentities
 import com.evenau25.qingjian.domain.model.encodeTrashedIdentities
 import com.evenau25.qingjian.domain.model.remainingTrashDays
+import com.evenau25.qingjian.domain.port.CaptureIngestResult
+import com.evenau25.qingjian.domain.port.CapturePrepOutcome
+import com.evenau25.qingjian.domain.usecase.CapturePipelineUseCase
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
+import io.kotest.matchers.types.shouldBeInstanceOf
 import com.evenau25.qingjian.pbt.runBugProperty
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.booleans.shouldBeFalse
@@ -740,4 +748,120 @@ class TrashBinLifecyclePropertyTest {
         db.trashRepo.getAll().shouldBeEmpty()
         db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 95_000L
     }
+
+    @Test
+    fun `B04 B1 capture undo archives to 30-day trash bin preserves capture_events rejects linked refunds and restores cleanly`() =
+        runTest {
+            val clock = TestClockPort(baseMs)
+            val db = FakeDomainDatabase()
+            val fixture = db.useCases(clock)
+            val basics = db.seedBasicLedgerAndCategories()
+            val acc = db.seedAccount("acc_wechat", "微信零钱", AccountType.ASSET, 100_000L)
+            db.channelDefaultRepo.setChannelDefault("wechat", acc.id)
+
+            val eventKey = "b04-domain-ev-1"
+            val extId = "420000202612299001"
+            val capture = Capture(
+                source = Source.OCR,
+                origin = "payment_auto:${PaymentApps.WECHAT}",
+                text = "支付成功\n¥28.50\n瑞幸咖啡\n交易单号 $extId",
+                receivedAt = baseMs,
+            )
+            val bill = ParsedBill(
+                amountCents = 2_850L,
+                direction = Direction.EXPENSE,
+                merchant = "瑞幸咖啡",
+                category = "餐饮美食",
+                occurredAt = baseMs,
+                transactionId = extId,
+                reliable = true,
+                reason = "ok",
+                timeExplicit = true,
+                discountCents = 350L,
+            )
+            val ready = fixture.capture.prepareCandidate(capture, bill, eventKey, requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+            val saved = fixture.capture.commitCandidate(ready.candidate)
+                .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+            val expectedIds = listOf(TransactionIdentity("wechat", extId))
+
+            // Blank or mismatched UID writes zero trash rows and preserves live row.
+            fixture.capture.undoTransaction(saved.summary.transactionId, "").shouldBeFalse()
+            fixture.capture.undoTransaction(saved.summary.transactionId, "wrong-uid").shouldBeFalse()
+            db.txRepo.getById(saved.summary.transactionId).shouldNotBeNull()
+            db.trashRepo.getAll().shouldBeEmpty()
+
+            // Matching UID moves bill into 30-day Trash Bin, reverses balance, and keeps capture_events remembered.
+            fixture.capture.undoTransaction(saved.summary.transactionId, saved.summary.uid).shouldBeTrue()
+            db.txRepo.getById(saved.summary.transactionId).shouldBeNull()
+            db.identityRepo.getByTransactionId(saved.summary.transactionId).shouldBeEmpty()
+            db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 100_000L
+            db.captureEventRepo.exists(eventKey).shouldBeTrue()
+
+            val trashed = db.trashRepo.getAll()
+            trashed shouldHaveSize 1
+            val item = trashed.single()
+            item.uid shouldBe saved.summary.uid
+            item.amountCents shouldBe 2_850L
+            item.discountCents shouldBe 350L
+            item.accountNameSnapshot shouldBe "微信零钱"
+            item.categoryNameSnapshot shouldBe "餐饮美食"
+            item.identities shouldBe expectedIds
+
+            // Restore from Trash Bin recovers exact transaction, identities, and balance.
+            val restored = fixture.manage.restoreFromTrash(item.id)
+            restored.transaction.uid shouldBe saved.summary.uid
+            restored.transaction.discountCents shouldBe 350L
+            db.identityRepo.getByTransactionId(restored.transaction.id) shouldBe expectedIds
+            db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 97_150L
+            db.trashRepo.getAll().shouldBeEmpty()
+
+            // Linked refund attached -> undo rejects with DomainValidationException and writes ZERO orphan trash rows.
+            fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.REFUND,
+                    amountCents = 850L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    refundOfId = restored.transaction.id,
+                    merchant = "瑞幸咖啡",
+                    occurredAtMs = baseMs + 60_000L,
+                ),
+            )
+            shouldThrow<DomainValidationException> {
+                fixture.capture.undoTransaction(restored.transaction.id, restored.transaction.uid)
+            }.message.shouldNotBeNull().shouldContain("关联退款")
+            db.txRepo.getById(restored.transaction.id).shouldNotBeNull()
+            db.trashRepo.getAll().shouldBeEmpty()
+
+            // Optional trashRepo = null remains backward-compatible for callers without trash wiring.
+            val noTrashCapture = CapturePipelineUseCase(
+                txRunner = db.txRunner,
+                ledgerRepo = db.ledgerRepo,
+                accountRepo = db.accountRepo,
+                categoryRepo = db.categoryRepo,
+                channelDefaultRepo = db.channelDefaultRepo,
+                txRepo = db.txRepo,
+                identityRepo = db.identityRepo,
+                captureEventRepo = db.captureEventRepo,
+                commitTransaction = fixture.commit,
+                clock = clock,
+                merchantRuleRepo = db.merchantRuleRepo,
+            )
+            val standalone = fixture.commit.add(
+                TransactionDraft(
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 1_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    merchant = "无回收站测试",
+                    occurredAtMs = baseMs + 120_000L,
+                ),
+            )
+            noTrashCapture.undoTransaction(standalone.id, standalone.uid).shouldBeTrue()
+            db.txRepo.getById(standalone.id).shouldBeNull()
+            db.trashRepo.getAll().shouldBeEmpty()
+        }
 }

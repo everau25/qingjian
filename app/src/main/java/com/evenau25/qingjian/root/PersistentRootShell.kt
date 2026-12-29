@@ -71,25 +71,28 @@ internal class PersistentRootShell(
             val effectiveTimeoutMs = timeoutMs.coerceAtLeast(100L)
             mutex.withLock {
                 currentCoroutineContext().ensureActive()
-                val active = acquireSession() ?: return@withLock null
+                beginUse()
                 try {
-                    executeInSession(active, command, effectiveTimeoutMs)
-                } catch (cancelled: CancellationException) {
-                    invalidateSession(active)
-                    throw cancelled
-                } catch (_: IOException) {
-                    invalidateSession(active)
-                    currentCoroutineContext().ensureActive()
-                    // Retry once on a fresh shell if the prior session died silently while idle.
-                    val fresh = acquireSession() ?: return@withLock null
+                    val active = ensureSession() ?: return@withLock null
                     try {
-                        executeInSession(fresh, command, effectiveTimeoutMs)
-                    } catch (retryCancel: CancellationException) {
-                        invalidateSession(fresh)
-                        throw retryCancel
+                        executeInSession(active, command, effectiveTimeoutMs)
+                    } catch (cancelled: CancellationException) {
+                        invalidateSession(active)
+                        throw cancelled
                     } catch (_: IOException) {
-                        invalidateSession(fresh)
-                        null
+                        invalidateSession(active)
+                        currentCoroutineContext().ensureActive()
+                        // Retry once on a fresh shell if the prior session died silently while idle.
+                        val fresh = ensureSession() ?: return@withLock null
+                        try {
+                            executeInSession(fresh, command, effectiveTimeoutMs)
+                        } catch (retryCancel: CancellationException) {
+                            invalidateSession(fresh)
+                            throw retryCancel
+                        } catch (_: IOException) {
+                            invalidateSession(fresh)
+                            null
+                        }
                     }
                 } finally {
                     releaseUseAndScheduleIdle()
@@ -123,31 +126,41 @@ internal class PersistentRootShell(
         session?.process?.isAlive == true
     }
 
-    private fun acquireSession(): Session? {
+    private fun beginUse() {
         synchronized(stateLock) {
             idleFuture?.cancel(false)
             idleFuture = null
             closePending = false
             inUse = true
+        }
+    }
+
+    private fun ensureSession(): Session? {
+        val staleToTerminate = synchronized(stateLock) {
             val existing = session
             if (existing != null && existing.process.isAlive) {
                 return existing
             }
             session = null
             if (existing != null && existing.terminated.compareAndSet(false, true)) {
-                terminator(existing.process)
+                existing.process
+            } else {
+                null
             }
         }
-        val proc = processFactory() ?: run {
-            synchronized(stateLock) { inUse = false }
-            return null
+        staleToTerminate?.let(terminator)
+        val proc = processFactory() ?: return null
+        val created = try {
+            Session(
+                process = proc,
+                writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8)),
+                stdout = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)),
+                stderr = BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)),
+            )
+        } catch (t: Throwable) {
+            terminator(proc)
+            throw t
         }
-        val created = Session(
-            process = proc,
-            writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8)),
-            stdout = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)),
-            stderr = BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)),
-        )
         synchronized(stateLock) {
             session = created
         }

@@ -96,6 +96,46 @@ internal suspend fun archiveTransactionToTrashInTx(
 }
 
 /**
+ * UID-verified notification undo inside an active DB transaction:
+ * - Rejects blank UID, missing row, or UID mismatch with zero side effects.
+ * - Checks linked refunds BEFORE archiving so no orphan trash row is ever written even on failure.
+ * - Archives the full snapshot into [trashRepo] (when wired) and deletes the live row + reverses
+ *   balances atomically through [CommitTransactionUseCase.deleteInTransaction].
+ */
+internal suspend fun undoTransactionToTrashInTx(
+    transactionId: Long,
+    expectedUid: String,
+    nowMs: Long,
+    ledgerRepo: LedgerRepositoryPort,
+    accountRepo: AccountRepositoryPort,
+    categoryRepo: CategoryRepositoryPort,
+    txRepo: TransactionRepositoryPort,
+    identityRepo: IdentityRepositoryPort,
+    trashRepo: TrashedTransactionRepositoryPort?,
+    commitTransaction: CommitTransactionUseCase,
+): Boolean {
+    if (expectedUid.isBlank()) return false
+    val existing = txRepo.getById(transactionId) ?: return false
+    if (existing.uid != expectedUid) return false
+    if (trashRepo != null) {
+        if (txRepo.getLinkedRefunds(existing.id).isNotEmpty()) {
+            throw DomainValidationException("该支出存在关联退款，请先删除退款或选择级联删除")
+        }
+        archiveTransactionToTrashInTx(
+            tx = existing,
+            nowMs = nowMs,
+            ledgerRepo = ledgerRepo,
+            accountRepo = accountRepo,
+            categoryRepo = categoryRepo,
+            txRepo = txRepo,
+            identityRepo = identityRepo,
+            trashRepo = trashRepo,
+        )
+    }
+    return commitTransaction.deleteInTransaction(transactionId, cascadeRefunds = false)
+}
+
+/**
  * Single source of truth preventing trash/undo restore from silently re-UIDing or duplicating
  * a bill whose original non-blank UID already exists in the live ledger (e.g. re-imported via JSON/CSV).
  */

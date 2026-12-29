@@ -66,10 +66,33 @@ private val STATS_HERO_POSITIVE = Color(0xFF86F5C4)
 private val STATS_HERO_NEGATIVE = Color(0xFFFFB0AA)
 private val STATS_HERO_CORAL = Color(0xFFFF9B95)
 
+internal fun resolveStatsHeroRefundPillText(
+    isIncome: Boolean,
+    refundedCents: Long,
+    netRefundExcessCents: Long,
+    privacyMask: Boolean,
+): String? {
+    if (isIncome) return null
+    return when {
+        netRefundExcessCents > 0L -> if (privacyMask) {
+            "本期净退"
+        } else {
+            "本期净退 ${formatDisplayMoney(netRefundExcessCents, privacyMask = false)}"
+        }
+        refundedCents > 0L -> if (privacyMask) {
+            "已扣退款"
+        } else {
+            "已扣退款 ${formatDisplayMoney(refundedCents, privacyMask = false)}"
+        }
+        else -> null
+    }
+}
+
 /**
  * Jade-gradient analytics hero card matching [com.evenau25.qingjian.ui.home.HomeSummaryCard]
  * and [com.evenau25.qingjian.ui.assets.NetWorthHeroCard] with `art_hero_stats_wave` ink accent.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun StatsHeroCard(
     periodType: StatsPeriodType,
@@ -123,15 +146,22 @@ internal fun StatsHeroCard(
                     .alpha(if (jade.isDark) 0.16f else 0.14f),
             )
             Column(modifier = Modifier.padding(JadeSpacing.lg)) {
-                Row(
+                val refundPillText = resolveStatsHeroRefundPillText(
+                    isIncome = isIncome,
+                    refundedCents = summary.refundedCents,
+                    netRefundExcessCents = summary.netRefundExcessCents,
+                    privacyMask = privacyMask,
+                )
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = if (isIncome) "本期总收入" else "本期支出",
                         style = MaterialTheme.typography.bodyMedium,
                         color = onHero.copy(alpha = 0.84f),
+                        modifier = Modifier.align(Alignment.CenterVertically),
                     )
                     if (changePct != null && changePct.isFinite()) {
                         val sign = if (changePct > 0.0) "+" else ""
@@ -152,6 +182,16 @@ internal fun StatsHeroCard(
                             "本期已省 ${formatDisplayMoney(summary.totalDiscountCents, privacyMask = false)}"
                         }
                         StatsHeroFrostedPill(text = savedText, textColor = STATS_HERO_MINT)
+                    }
+                    if (refundPillText != null) {
+                        StatsHeroFrostedPill(
+                            text = refundPillText,
+                            textColor = if (summary.netRefundExcessCents > 0L) {
+                                STATS_HERO_MINT
+                            } else {
+                                onHero.copy(alpha = 0.92f)
+                            },
+                        )
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))

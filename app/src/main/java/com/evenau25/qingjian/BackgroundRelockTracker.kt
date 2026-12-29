@@ -52,6 +52,61 @@ internal class BackgroundRelockTracker(
     @Synchronized
     fun currentAuthGeneration(): Long = authGeneration
 
+    /**
+     * Non-mutating snapshot indicating whether a screen-off relock or background grace expiry
+     * (`>= gracePeriodMs` or backward clock jump) is currently pending while no Activity is started.
+     */
+    @Synchronized
+    fun isBackgroundRelockPending(elapsedRealtimeMs: Long): Boolean {
+        if (pendingScreenOffRelock) return true
+        if (startedInstanceIds.isNotEmpty()) return false
+        if (forceImmediateRelock) return true
+        val bgAt = backgroundedAtElapsedMs ?: return false
+        val awayMs = elapsedRealtimeMs - bgAt
+        return awayMs >= gracePeriodMs || awayMs < 0L
+    }
+
+    /**
+     * Evaluates pending background/screen-off relock even before the next `MainActivity.onStart()`
+     * (e.g. when a background notification receiver checks lock state after >= 30s in background).
+     * Leaves active `< gracePeriodMs` windows untouched.
+     */
+    fun enforceRelockIfBackgroundExpired(
+        elapsedRealtimeMs: Long,
+        lockUseCase: AppLockUseCase?,
+    ): Boolean {
+        var invalidatedGen: Long? = null
+        var relockReason: RelockReason? = null
+        val relocked = synchronized(this) {
+            if (startedInstanceIds.isNotEmpty() && !pendingScreenOffRelock) return@synchronized false
+            val reason = when {
+                pendingScreenOffRelock || forceImmediateRelock -> RelockReason.SCREEN_OFF
+                else -> {
+                    val bgAt = backgroundedAtElapsedMs ?: return@synchronized false
+                    val awayMs = elapsedRealtimeMs - bgAt
+                    if (awayMs >= gracePeriodMs || awayMs < 0L) {
+                        RelockReason.BACKGROUND_TIMEOUT
+                    } else {
+                        return@synchronized false
+                    }
+                }
+            }
+            if (lockUseCase == null) return@synchronized false
+            relockReason = reason
+            pendingScreenOffRelock = false
+            forceImmediateRelock = false
+            backgroundedAtElapsedMs = null
+            authGeneration += 1L
+            invalidatedGen = authGeneration
+            lockUseCase.lockSession()
+            _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
+            true
+        }
+        invalidatedGen?.let(::notifyAuthInvalidated)
+        if (relocked) relockReason?.let(::notifyRelocked)
+        return relocked
+    }
+
     fun addAuthInvalidationListener(listener: (Long) -> Unit) {
         authInvalidationListeners.add(listener)
     }
