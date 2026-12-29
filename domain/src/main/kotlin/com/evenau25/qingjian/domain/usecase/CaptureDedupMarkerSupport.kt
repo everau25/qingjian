@@ -69,7 +69,7 @@ internal object CaptureDedupMarkerSupport {
         val explicitNonBank = inMemoryExplicitNonBankIds.toMutableSet()
         for (tx in recentTxs) {
             if (tx.id in confirmed && tx.id in explicitNonBank) continue
-            if (tx.type != TransactionKind.EXPENSE && tx.type != TransactionKind.INCOME) continue
+            if (tx.type == TransactionKind.TRANSFER) continue
             val ids = identityRepo.getByTransactionId(tx.id)
             if (hasBankConfirmedMarker(ids)) confirmed.add(tx.id)
             if (hasExplicitNonBankMarker(ids)) explicitNonBank.add(tx.id)

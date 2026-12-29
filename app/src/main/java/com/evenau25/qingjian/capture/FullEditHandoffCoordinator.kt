@@ -90,7 +90,8 @@ class FullEditHandoffCoordinator internal constructor(
 
     private val prefillSeq = AtomicLong(0L)
     private val pendingPrefill = AtomicReference<Pair<Long, CaptureAddPrefill>?>(null)
-    private val activeHandoffs = ConcurrentHashMap<Long, CaptureFullEditHandoff>()
+    /** Tracks every handoff whose recognition task has not yet reached a terminal status (decoupled from dedup TTL/relock). */
+    private val unfinalizedHandoffs = ConcurrentHashMap<Long, CaptureFullEditHandoff>()
     private val expiryTimers = ConcurrentHashMap<Long, Job>()
     private val appLocked = AtomicBoolean(false)
 
@@ -130,7 +131,7 @@ class FullEditHandoffCoordinator internal constructor(
     ): Boolean {
         val handoff = CaptureFullEditHandoff(dedupToken, candidate, taskId, decisionMeta)
         val prefill = buildCaptureAddPrefill(candidate, overrides, captureHandoff = handoff)
-        activeHandoffs[dedupToken] = handoff
+        unfinalizedHandoffs[dedupToken] = handoff
 
         val prefillToken = prefillSeq.incrementAndGet()
         val displaced = pendingPrefill.getAndSet(prefillToken to prefill)
@@ -150,7 +151,7 @@ class FullEditHandoffCoordinator internal constructor(
 
         if (taskId != null && taskId > 0L) {
             runtimeScope.launch(Dispatchers.IO) {
-                if (activeHandoffs.containsKey(dedupToken)) {
+                if (unfinalizedHandoffs.containsKey(dedupToken)) {
                     runSuspendCatching { tasksProvider().markPendingOverlay(taskId, "已转入完整编辑") }
                     onStateChanged()
                 }
@@ -177,8 +178,8 @@ class FullEditHandoffCoordinator internal constructor(
     }
 
     override fun onSheetOpened(handoff: CaptureFullEditHandoff) {
+        unfinalizedHandoffs.putIfAbsent(handoff.dedupToken, handoff)
         if (pendingOverlayDedup.activateFullEdit(handoff.dedupToken, nowMs())) {
-            activeHandoffs.putIfAbsent(handoff.dedupToken, handoff)
             scheduleExpiryTimer(handoff.dedupToken, PendingOverlayDedupCoordinator.FULL_EDIT_TTL_MS)
         }
     }
@@ -186,19 +187,21 @@ class FullEditHandoffCoordinator internal constructor(
     override fun onSheetCancelled(handoff: CaptureFullEditHandoff, wasSaving: Boolean) {
         if (wasSaving) return
         cancelTimer(handoff.dedupToken)
-        val removedMeta = activeHandoffs.remove(handoff.dedupToken)
+        val removedMeta = unfinalizedHandoffs.remove(handoff.dedupToken)
         val settled = pendingOverlayDedup.finishFullEditCancelled(handoff.dedupToken)
         if (removedMeta == null && settled == null) return
         val followUps = settled?.followUps.orEmpty()
         runtimeScope.launch(Dispatchers.IO) {
             val ledger = ledgerProvider()
             val tasks = tasksProvider()
-            CaptureNoticeFormatter.guardOverlayRecovery {
-                ledger.dismissCandidate(handoff.originCandidate.eventKey, handoff.originCandidate.capture.receivedAt)
-            }
-            handoff.taskId?.let { id ->
+            if (removedMeta != null) {
                 CaptureNoticeFormatter.guardOverlayRecovery {
-                    tasks.markTerminal(id, RecognitionTaskStatus.DISMISSED, "已取消完整编辑", decisionJson = handoff.decisionMeta)
+                    ledger.dismissCandidate(handoff.originCandidate.eventKey, handoff.originCandidate.capture.receivedAt)
+                }
+                handoff.taskId?.let { id ->
+                    CaptureNoticeFormatter.guardOverlayRecovery {
+                        tasks.markTerminal(id, RecognitionTaskStatus.DISMISSED, "已取消完整编辑", decisionJson = handoff.decisionMeta)
+                    }
                 }
             }
             for (fu in followUps) {
@@ -241,10 +244,11 @@ class FullEditHandoffCoordinator internal constructor(
         for (entry in settled) {
             cancelTimer(entry.token)
             val clearedPrefill = clearPrefillIfMatchesDedupToken(entry.token)
-            val removedMeta = activeHandoffs.remove(entry.token)
+            // Keep open-sheet task tracking alive when prefill was already consumed so post-unlock cancel/replace still finalizes it (R06).
+            val dismissedMeta = if (clearedPrefill) unfinalizedHandoffs.remove(entry.token) else null
             replayAbandonedFollowUpsAsync(
                 followUps = entry.followUps,
-                dismissTask = if (clearedPrefill) removedMeta else null,
+                dismissTask = dismissedMeta,
             )
         }
     }
@@ -255,10 +259,10 @@ class FullEditHandoffCoordinator internal constructor(
         for (exp in expired) {
             cancelTimer(exp.token)
             val clearedPrefill = clearPrefillIfMatchesDedupToken(exp.token)
-            val removedMeta = activeHandoffs.remove(exp.token)
+            val dismissedMeta = if (clearedPrefill) unfinalizedHandoffs.remove(exp.token) else null
             replayAbandonedFollowUpsAsync(
                 followUps = exp.followUps,
-                dismissTask = if (clearedPrefill) removedMeta else null,
+                dismissTask = dismissedMeta,
             )
         }
     }
@@ -280,11 +284,11 @@ class FullEditHandoffCoordinator internal constructor(
         pendingOverlayDedup.markFullEditCommitting(handoff.dedupToken)
         val outcome = try {
             commitFullEdit(draft, request.context) ?: run {
-                abandonToken(handoff.dedupToken, handoff.taskId, handoff.decisionMeta, markTaskDismissed = false)
+                abandonToken(handoff.dedupToken, handoff.taskId, handoff.decisionMeta, markTaskDismissed = !isSheetStillActive())
                 return null
             }
         } catch (cancel: CancellationException) {
-            abandonToken(handoff.dedupToken, handoff.taskId, handoff.decisionMeta, markTaskDismissed = false)
+            abandonToken(handoff.dedupToken, handoff.taskId, handoff.decisionMeta, markTaskDismissed = !isSheetStillActive())
             throw cancel
         } catch (error: Throwable) {
             if (isSheetStillActive() && !appLocked.get() &&
@@ -292,12 +296,12 @@ class FullEditHandoffCoordinator internal constructor(
             ) {
                 scheduleExpiryTimer(handoff.dedupToken, PendingOverlayDedupCoordinator.FULL_EDIT_TTL_MS)
             } else {
-                abandonToken(handoff.dedupToken, handoff.taskId, handoff.decisionMeta, markTaskDismissed = false)
+                abandonToken(handoff.dedupToken, handoff.taskId, handoff.decisionMeta, markTaskDismissed = !isSheetStillActive())
             }
             throw error
         }
 
-        activeHandoffs.remove(handoff.dedupToken)
+        unfinalizedHandoffs.remove(handoff.dedupToken)
         val followUps = pendingOverlayDedup.finishFullEditCommitted(handoff.dedupToken, nowMs())
         var finalTx = outcome.transaction
         val tasks = tasksProvider()
@@ -306,53 +310,66 @@ class FullEditHandoffCoordinator internal constructor(
         val zone = zoneId()
 
         for (fu in followUps) {
-            if (fu.samePayment) {
-                val absorbed = runSuspendCatching {
-                    absorbFollowUp(finalTx.id, request.context, fu.capture, fu.bill, fu.eventKey)
-                }.getOrNull()
-                if (absorbed != null) finalTx = absorbed.transaction
-                val dupMsg = CaptureNoticeFormatter.duplicateTaskMessage(
-                    record = null,
-                    enrichedMerchant = absorbed?.enrichedMerchant,
-                    nowMs = now,
-                    zone = zone,
-                    correctedAmountCents = absorbed?.correctedAmountCents,
-                    enrichedDiscountCents = absorbed?.enrichedDiscountCents,
-                )
-                CaptureNoticeFormatter.guardOverlayRecovery {
-                    CaptureNoticeFormatter.recordOrMarkTerminalTask(
-                        tasks = tasks,
-                        taskId = fu.taskId,
-                        capture = fu.capture,
-                        allowIncome = fu.bill.direction == Direction.INCOME,
-                        paymentIdentity = fu.eventKey,
-                        occurredAtMs = fu.bill.occurredAt,
-                        status = RecognitionTaskStatus.DUPLICATE,
-                        message = dupMsg,
-                        transactionId = finalTx.id,
-                        decisionJson = fu.decisionMeta,
-                    )
+            when (fu.attachmentKind) {
+                FollowUpAttachmentKind.SAME_PAYMENT -> {
+                    val absorbed = runSuspendCatching {
+                        absorbFollowUp(finalTx.id, request.context, fu.capture, fu.bill, fu.eventKey)
+                    }.getOrNull()
+                    if (absorbed != null) {
+                        finalTx = absorbed.transaction
+                        val dupMsg = CaptureNoticeFormatter.duplicateTaskMessage(
+                            record = null,
+                            enrichedMerchant = absorbed.enrichedMerchant,
+                            nowMs = now,
+                            zone = zone,
+                            correctedAmountCents = absorbed.correctedAmountCents,
+                            enrichedDiscountCents = absorbed.enrichedDiscountCents,
+                        )
+                        CaptureNoticeFormatter.guardOverlayRecovery {
+                            CaptureNoticeFormatter.recordOrMarkTerminalTask(
+                                tasks = tasks,
+                                taskId = fu.taskId,
+                                capture = fu.capture,
+                                allowIncome = fu.bill.direction == Direction.INCOME,
+                                paymentIdentity = fu.eventKey,
+                                occurredAtMs = fu.bill.occurredAt,
+                                status = RecognitionTaskStatus.DUPLICATE,
+                                message = dupMsg,
+                                transactionId = finalTx.id,
+                                decisionJson = fu.decisionMeta,
+                            )
+                        }
+                    } else {
+                        // Layer-2 rejected or failed absorption: never mark DUPLICATE; replay cleanly through full dedup.
+                        CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, true, false) }
+                    }
                 }
-            } else if (finalTx.type == TransactionKind.TRANSFER && finalTx.amountCents == fu.bill.amountCents) {
-                fu.eventKey?.let { key ->
-                    CaptureNoticeFormatter.guardOverlayRecovery { ledger.rememberCaptureEvent(key, fu.capture.receivedAt) }
+                FollowUpAttachmentKind.TRANSFER_PAIR -> {
+                    if (finalTx.type == TransactionKind.TRANSFER && finalTx.amountCents == fu.bill.amountCents) {
+                        fu.eventKey?.let { key ->
+                            CaptureNoticeFormatter.guardOverlayRecovery { ledger.rememberCaptureEvent(key, fu.capture.receivedAt) }
+                        }
+                        CaptureNoticeFormatter.guardOverlayRecovery {
+                            CaptureNoticeFormatter.recordOrMarkTerminalTask(
+                                tasks = tasks,
+                                taskId = fu.taskId,
+                                capture = fu.capture,
+                                allowIncome = fu.bill.direction == Direction.INCOME,
+                                paymentIdentity = fu.eventKey,
+                                occurredAtMs = fu.bill.occurredAt,
+                                status = RecognitionTaskStatus.DUPLICATE,
+                                message = CaptureNoticeFormatter.MERGED_TRANSFER_MESSAGE,
+                                transactionId = finalTx.id,
+                                decisionJson = fu.decisionMeta,
+                            )
+                        }
+                    } else {
+                        CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, true, false) }
+                    }
                 }
-                CaptureNoticeFormatter.guardOverlayRecovery {
-                    CaptureNoticeFormatter.recordOrMarkTerminalTask(
-                        tasks = tasks,
-                        taskId = fu.taskId,
-                        capture = fu.capture,
-                        allowIncome = fu.bill.direction == Direction.INCOME,
-                        paymentIdentity = fu.eventKey,
-                        occurredAtMs = fu.bill.occurredAt,
-                        status = RecognitionTaskStatus.DUPLICATE,
-                        message = CaptureNoticeFormatter.MERGED_TRANSFER_MESSAGE,
-                        transactionId = finalTx.id,
-                        decisionJson = fu.decisionMeta,
-                    )
+                FollowUpAttachmentKind.DEFERRED_REPLAY -> {
+                    CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, true, false) }
                 }
-            } else {
-                CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, true, false) }
             }
         }
 
@@ -383,12 +400,12 @@ class FullEditHandoffCoordinator internal constructor(
     ) {
         cancelTimer(dedupToken)
         clearPrefillIfMatchesDedupToken(dedupToken)
-        val removedMeta = activeHandoffs.remove(dedupToken)
+        val removedMeta = if (markTaskDismissed) unfinalizedHandoffs.remove(dedupToken) else null
         val settled = pendingOverlayDedup.finishFullEditAbandoned(dedupToken)
         if (removedMeta == null && settled == null) return
         val followUps = settled?.followUps.orEmpty()
         runtimeScope.launch(Dispatchers.IO) {
-            if (markTaskDismissed && taskId != null && taskId > 0L) {
+            if (removedMeta != null && taskId != null && taskId > 0L) {
                 CaptureNoticeFormatter.guardOverlayRecovery {
                     tasksProvider().markTerminal(taskId, RecognitionTaskStatus.DISMISSED, "已结束完整编辑", decisionJson = decisionMeta)
                 }

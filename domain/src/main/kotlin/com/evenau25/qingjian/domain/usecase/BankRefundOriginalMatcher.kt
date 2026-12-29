@@ -33,7 +33,11 @@ import kotlin.math.abs
 
 internal sealed class NotificationRefundMatchResult {
     data class Matched(val original: Transaction) : NotificationRefundMatchResult()
-    data class Duplicate(val existing: Transaction, val silentMerge: Boolean = true) : NotificationRefundMatchResult()
+    data class Duplicate(
+        val existing: Transaction,
+        val silentMerge: Boolean = true,
+        val markBankConfirmed: Boolean = false,
+    ) : NotificationRefundMatchResult()
     data object NotFound : NotificationRefundMatchResult()
 }
 
@@ -72,11 +76,14 @@ internal object BankRefundOriginalMatcher {
         incomingRefundId: String?,
         incomingOccurredAtMs: Long,
         incomingReceivedAtMs: Long,
+        bankConfirmedRefundIds: Set<Long> = emptySet(),
     ): Transaction? {
         if (incomingRefundId != null) {
             linkedRefunds.firstOrNull { it.externalRefundId == incomingRefundId }?.let { return it }
         }
+        val incomingIsBankTier = CrossAppDedupCoordinator.isBankTierOrigin(incomingOrigin)
         return linkedRefunds.firstOrNull { existing ->
+            if (incomingIsBankTier && existing.id in bankConfirmedRefundIds) return@firstOrNull false
             existing.amountCents == amountCents &&
                 existing.origin != incomingOrigin &&
                 isWithinDualPathWindow(existing, incomingOccurredAtMs, incomingReceivedAtMs)
@@ -102,6 +109,7 @@ internal object BankRefundOriginalMatcher {
         txRepo: TransactionRepositoryPort,
         channelDefaultRepo: ChannelDefaultRepositoryPort?,
         accountRepo: AccountRepositoryPort?,
+        identityRepo: IdentityRepositoryPort? = null,
     ): NotificationRefundMatchResult {
         val pkg = capture.origin.removePrefix(ParsedBankNotification.ORIGIN_PREFIX)
         val carrier = BankNotificationApp.byPackage(pkg)
@@ -159,7 +167,19 @@ internal object BankRefundOriginalMatcher {
 
         // Pass 1: Short-window dual-path / idempotent dedup across ALL matching originals BEFORE
         // allocating to another unrefunded same-amount expense (prevents cross-order double-refunds).
+        val incomingIsBankTier = CrossAppDedupCoordinator.isBankTierOrigin(capture.origin)
         for ((_, linked) in candidatesWithLinked) {
+            val confirmedIds = if (incomingIsBankTier && identityRepo != null && linked.isNotEmpty()) {
+                linked.mapNotNullTo(HashSet()) { ref ->
+                    if (CaptureDedupMarkerSupport.hasBankConfirmedMarker(identityRepo.getByTransactionId(ref.id))) {
+                        ref.id
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                emptySet()
+            }
             val dup = findDualPathDuplicateInLinked(
                 linkedRefunds = linked,
                 amountCents = refund.refundedCents,
@@ -167,8 +187,15 @@ internal object BankRefundOriginalMatcher {
                 incomingRefundId = refund.refundId,
                 incomingOccurredAtMs = bill.occurredAt,
                 incomingReceivedAtMs = capture.receivedAt,
+                bankConfirmedRefundIds = confirmedIds,
             )
-            if (dup != null) return NotificationRefundMatchResult.Duplicate(dup, silentMerge = true)
+            if (dup != null) {
+                return NotificationRefundMatchResult.Duplicate(
+                    existing = dup,
+                    silentMerge = true,
+                    markBankConfirmed = incomingIsBankTier && dup.type == TransactionKind.REFUND,
+                )
+            }
         }
 
         // Pass 2: Pick highest-affinity / newest root expense with remaining refundable balance.
@@ -305,11 +332,18 @@ internal object BankRefundOriginalMatcher {
             )
             when (
                 val match = matchNotificationRefund(
-                    capture, bill, refund, recent, txRepo, channelDefaultRepo, accountRepo,
+                    capture, bill, refund, recent, txRepo, channelDefaultRepo, accountRepo, identityRepo,
                 )
             ) {
                 NotificationRefundMatchResult.NotFound -> return CapturePrepOutcome.Skipped("未找到对应的原支出账单")
                 is NotificationRefundMatchResult.Duplicate -> {
+                    if (match.markBankConfirmed) {
+                        CapturePipelineSupport.mergeIdentitiesSafely(
+                            txId = match.existing.id,
+                            incoming = listOf(CaptureDedupMarkerSupport.BANK_CONFIRMED_IDENTITY),
+                            identityRepo = identityRepo,
+                        )
+                    }
                     eventKey?.let { captureEventRepo?.remember(it, capture.receivedAt) }
                     return CapturePrepOutcome.DuplicateSkipped(
                         existing = CapturePipelineSupport.buildSummary(match.existing, categoryRepo, accountRepo),

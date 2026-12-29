@@ -308,7 +308,7 @@ object CrossAppDedupCoordinator {
             val pkg = trimmed.removePrefix(BANK_NOTIFY_PREFIX).trim()
             val app = BankNotificationApp.byPackage(pkg)
             return when {
-                app?.isWalletNotify == true -> CrossSourceChannel.WALLET_NOTIFY
+                app?.isWalletNotify == true || app?.isEcommerceNotify == true -> CrossSourceChannel.WALLET_NOTIFY
                 app?.isSmsCarrier == true -> CrossSourceChannel.BANK_SMS
                 else -> CrossSourceChannel.BANK_APP
             }
@@ -342,7 +342,7 @@ object CrossAppDedupCoordinator {
     private fun normalizeCardTail(raw: String?): String? =
         raw?.trim()?.takeIf { it.length == 4 && it.all(Char::isDigit) }
 
-    internal fun resolveConcreteBankId(explicitBankId: String?, origin: String, merchant: String): String? {
+    fun resolveConcreteBankId(explicitBankId: String?, origin: String, merchant: String): String? {
         val explicit = explicitBankId?.trim()?.takeIf {
             it.isNotBlank() &&
                 !it.startsWith("notify_") &&

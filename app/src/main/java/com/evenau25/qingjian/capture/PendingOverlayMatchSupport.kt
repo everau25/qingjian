@@ -29,7 +29,11 @@ import com.evenau25.qingjian.core.platforms.MeituanFamilySupport
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import kotlin.math.abs
 
-internal enum class OverlayMatchKind { SAME_PAYMENT, TRANSFER_PAIR }
+internal enum class OverlayMatchKind {
+    SAME_PAYMENT,
+    TRANSFER_PAIR,
+    DEFERRED_REPLAY,
+}
 
 /**
  * Pure `:core`-SSOT candidate matching helpers extracted from [PendingOverlayDedupCoordinator]
@@ -42,23 +46,83 @@ internal object PendingOverlayMatchSupport {
         existing: PendingCaptureCandidate,
         incoming: PendingCaptureCandidate,
         includeTransfer: Boolean,
+        attachedSamePayments: List<PendingCaptureCandidate> = emptyList(),
     ): OverlayMatchKind? {
-        if (!incoming.eventKey.isNullOrBlank() && incoming.eventKey == existing.eventKey) {
-            return OverlayMatchKind.SAME_PAYMENT
+        val allExisting = if (attachedSamePayments.isEmpty()) {
+            listOf(existing)
+        } else {
+            buildList(1 + attachedSamePayments.size) {
+                add(existing)
+                addAll(attachedSamePayments)
+            }
         }
-        if (hasOverlappingScopedIdentity(existing, incoming)) {
-            return OverlayMatchKind.SAME_PAYMENT
+        val hasIdentityConflict = allExisting.any {
+            TransactionIdentities.hasSameScopeConflict(it.identities, incoming.identities)
+        }
+        if (!hasIdentityConflict) {
+            for (item in allExisting) {
+                if (!incoming.eventKey.isNullOrBlank() && incoming.eventKey == item.eventKey) {
+                    return OverlayMatchKind.SAME_PAYMENT
+                }
+                if (hasOverlappingScopedIdentity(item, incoming)) {
+                    return OverlayMatchKind.SAME_PAYMENT
+                }
+                if (isSameChannelExactDuplicate(item, incoming)) {
+                    return OverlayMatchKind.SAME_PAYMENT
+                }
+            }
         }
         if (existing.type == TransactionKind.REFUND || incoming.type == TransactionKind.REFUND) {
-            return if (matchesDualPathRefund(existing, incoming)) OverlayMatchKind.SAME_PAYMENT else null
+            if (!matchesDualPathRefund(existing, incoming)) return null
+            val incomingIsBank = CrossAppDedupCoordinator.isBankTierOrigin(incoming.capture.origin)
+            val entryHasBank = allExisting.any { CrossAppDedupCoordinator.isBankTierOrigin(it.capture.origin) }
+            val incomingChannel = CrossAppDedupCoordinator.classifySourceChannel(incoming.capture.origin)
+            val sameChannelAttached = attachedSamePayments.any {
+                CrossAppDedupCoordinator.classifySourceChannel(it.capture.origin) == incomingChannel
+            }
+            return if (hasIdentityConflict || (incomingIsBank && entryHasBank) || sameChannelAttached) {
+                OverlayMatchKind.DEFERRED_REPLAY
+            } else {
+                OverlayMatchKind.SAME_PAYMENT
+            }
         }
         if (existing.type == TransactionKind.TRANSFER || incoming.type == TransactionKind.TRANSFER) {
             return null
         }
 
+        val incomingChannel = CrossAppDedupCoordinator.classifySourceChannel(incoming.capture.origin)
+        val sameChannelAttached = attachedSamePayments.any {
+            CrossAppDedupCoordinator.classifySourceChannel(it.capture.origin) == incomingChannel
+        }
+        val effectiveMatch = if (!hasIdentityConflict && !sameChannelAttached) {
+            evaluateStandardMatch(existing, attachedSamePayments, incoming, includeTransfer)
+        } else if (includeTransfer) {
+            evaluateTransferPairOnly(existing, incoming)
+        } else {
+            null
+        }
+        if (effectiveMatch != null) return effectiveMatch
+
+        // R01: When attached same-payment evidence prevented a 2nd distinct event from merging as
+        // SAME_PAYMENT, defer it behind the reservation if it would otherwise collide with the raw
+        // uncommitted candidate in DB before primary + 1st bank evidence settle.
+        if (attachedSamePayments.isNotEmpty() &&
+            evaluateStandardMatch(existing, emptyList(), incoming, includeTransfer = false) == OverlayMatchKind.SAME_PAYMENT
+        ) {
+            return OverlayMatchKind.DEFERRED_REPLAY
+        }
+        return null
+    }
+
+    private fun evaluateStandardMatch(
+        existing: PendingCaptureCandidate,
+        attachedSamePayments: List<PendingCaptureCandidate>,
+        incoming: PendingCaptureCandidate,
+        includeTransfer: Boolean,
+    ): OverlayMatchKind? {
         val existingDir = if (existing.type == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
         val incomingDir = if (incoming.type == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
-        val existingPayment = toConfirmedExternalPayment(existing, existingDir)
+        val existingPayment = toConfirmedExternalPayment(existing, existingDir, attachedSamePayments)
 
         // 1. Cross-app post-cashier dedup ({meituan/taobao/jd/pdd/douyin} <-> {wechat/alipay}).
         val existingIsBank = existing.capture.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX)
@@ -108,25 +172,17 @@ internal object PendingOverlayMatchSupport {
         )
         if (bankDecision is BankCrossSourceDecision.MergeIntoExisting) return OverlayMatchKind.SAME_PAYMENT
 
-        // 3. Same-channel exact duplicate detector.
-        val existingBill = ExistingBill(
-            id = 1L,
-            source = existing.capture.source,
-            origin = existing.capture.origin,
-            text = "",
-            amountCents = existing.amountCents,
-            direction = existingDir,
-            merchant = existing.merchant,
-            occurredAt = existing.occurredAtMs,
-            transactionId = existing.bill.transactionId,
-            timeExplicit = existing.timeExplicit,
-        )
-        if (DuplicateDetector.find(incoming.capture, incoming.bill, listOf(existingBill)) is Duplicate.Exact) {
-            return OverlayMatchKind.SAME_PAYMENT
-        }
+        // 3. Optional 5-minute opposite-leg internal transfer pair (pending only; never suppressed on dismiss).
+        return if (includeTransfer) evaluateTransferPairOnly(existing, incoming) else null
+    }
 
-        // 4. Optional 5-minute opposite-leg internal transfer pair (pending only; never suppressed on dismiss).
-        if (includeTransfer && existing.accountId != null && incoming.accountId != null &&
+    private fun evaluateTransferPairOnly(
+        existing: PendingCaptureCandidate,
+        incoming: PendingCaptureCandidate,
+    ): OverlayMatchKind? {
+        val existingDir = if (existing.type == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
+        val incomingDir = if (incoming.type == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
+        if (existing.accountId != null && incoming.accountId != null &&
             existing.accountId != incoming.accountId && existingDir != incomingDir &&
             existing.amountCents == incoming.amountCents
         ) {
@@ -159,8 +215,28 @@ internal object PendingOverlayMatchSupport {
             )
             if (transfer is TransferMatchDecision.MergeIntoTransfer) return OverlayMatchKind.TRANSFER_PAIR
         }
-
         return null
+    }
+
+    private fun isSameChannelExactDuplicate(
+        existing: PendingCaptureCandidate,
+        incoming: PendingCaptureCandidate,
+    ): Boolean {
+        if (existing.type == TransactionKind.TRANSFER || incoming.type == TransactionKind.TRANSFER) return false
+        val existingDir = if (existing.type == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
+        val existingBill = ExistingBill(
+            id = 1L,
+            source = existing.capture.source,
+            origin = existing.capture.origin,
+            text = "",
+            amountCents = existing.amountCents,
+            direction = existingDir,
+            merchant = existing.merchant,
+            occurredAt = existing.occurredAtMs,
+            transactionId = existing.bill.transactionId,
+            timeExplicit = existing.timeExplicit,
+        )
+        return DuplicateDetector.find(incoming.capture, incoming.bill, listOf(existingBill)) is Duplicate.Exact
     }
 
     private fun hasOverlappingScopedIdentity(
@@ -195,32 +271,51 @@ internal object PendingOverlayMatchSupport {
     private fun toConfirmedExternalPayment(
         existing: PendingCaptureCandidate,
         direction: Direction,
+        attachedSamePayments: List<PendingCaptureCandidate> = emptyList(),
     ): ConfirmedExternalPayment {
-        val isBank = existing.capture.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX)
-        val pkg = existing.capture.origin.removePrefix(ParsedBankNotification.ORIGIN_PREFIX).takeIf { isBank }
-        val hintText = listOf(existing.accountName, existing.merchant, existing.note, existing.capture.text)
-            .filter(String::isNotBlank)
-            .joinToString("\n")
-        val hint = BankCardHintExtractor.extract(hintText, originPackage = pkg)
-        val bankId = hint?.bankId
-            ?: pkg?.let(BankNotificationApp::byPackage)
-                ?.takeUnless { it.isSmsCarrier || it.isWalletNotify }?.id
-        val explicitNonBank = hasExplicitNonBankMethod(existing)
+        val all = if (attachedSamePayments.isEmpty()) listOf(existing) else listOf(existing) + attachedSamePayments
+        var resolvedTail: String? = null
+        var resolvedBankId: String? = null
+        for (item in all) {
+            val isBank = item.capture.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX)
+            val pkg = item.capture.origin.removePrefix(ParsedBankNotification.ORIGIN_PREFIX).takeIf { isBank }
+            val hintText = listOf(item.accountName, item.merchant, item.note, item.capture.text)
+                .filter(String::isNotBlank)
+                .joinToString("\n")
+            val hint = BankCardHintExtractor.extract(hintText, originPackage = pkg)
+            val bankId = hint?.bankId
+                ?: pkg?.let(BankNotificationApp::byPackage)
+                    ?.takeUnless { it.isSmsCarrier || it.isWalletNotify }?.id
+            if (resolvedTail == null && hint?.cardTail != null) resolvedTail = hint.cardTail
+            if (resolvedBankId == null && bankId != null) resolvedBankId = bankId
+        }
+        val alreadyBankConfirmed = attachedSamePayments.any {
+            CrossAppDedupCoordinator.isBankTierOrigin(it.capture.origin)
+        } || (CrossAppDedupCoordinator.isBankTierOrigin(existing.capture.origin) && attachedSamePayments.isNotEmpty())
+        val explicitNonBank = all.any(::hasExplicitNonBankMethod)
+        val effectiveMerchant = if (CrossAppDedupCoordinator.isGenericExternalMerchant(existing.merchant)) {
+            attachedSamePayments.firstOrNull { !CrossAppDedupCoordinator.isGenericExternalMerchant(it.merchant) }
+                ?.merchant ?: existing.merchant
+        } else {
+            existing.merchant
+        }
+        val maxDiscount = all.maxOf { it.discountCents }
         val explicitTransfer = InternalTransferMatcher.detectExplicitLabel(
-            "${existing.merchant} ${existing.note}",
+            "${effectiveMerchant} ${existing.note}",
         ) != null
         return ConfirmedExternalPayment(
             txId = 1L,
             provider = existing.capture.origin,
             amountCents = existing.amountCents,
             occurredAtMs = existing.occurredAtMs,
-            merchant = existing.merchant,
+            merchant = effectiveMerchant,
             direction = direction,
-            cardTail = hint?.cardTail,
-            bankId = bankId,
+            cardTail = resolvedTail,
+            bankId = resolvedBankId,
             capturedAtMs = existing.capture.receivedAt,
             hasExplicitNonBankMethod = explicitNonBank,
-            discountCents = existing.discountCents,
+            alreadyBankConfirmed = alreadyBankConfirmed,
+            discountCents = maxDiscount,
             isExplicitTransfer = explicitTransfer,
         )
     }

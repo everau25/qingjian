@@ -19,8 +19,6 @@ import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.SubChannelResolver
 import com.evenau25.qingjian.core.TransactionIdentities
-import com.evenau25.qingjian.core.bank.BankCardHintExtractor
-import com.evenau25.qingjian.core.bank.BankNotificationApp
 import com.evenau25.qingjian.core.bank.ParsedBankNotification
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
@@ -36,37 +34,11 @@ import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
 import com.evenau25.qingjian.domain.util.runSuspendCatching
 
-/** Provenance & user-edit flags carried from overlay "完整编辑" into atomic DB commit/reconciliation. */
-data class FullEditCaptureContext(
-    val originCandidate: PendingCaptureCandidate,
-    val userEditedAmount: Boolean = false,
-    val userEditedAccount: Boolean = false,
-    val userEditedMerchant: Boolean = false,
-    val userEditedType: Boolean = false,
-    val userEditedTime: Boolean = false,
-)
-
-/** Outcome of committing an overlay full-edit handoff atomically inside a DB transaction. */
-data class FullEditCommitOutcome(
-    val transaction: Transaction,
-    val reconciledExistingTxId: Long? = null,
-    val mergedExistingWasBankTier: Boolean = false,
-)
-
-/** Outcome of absorbing an already-attached `samePayment` follow-up onto a full-edit saved transaction. */
-data class FullEditFollowUpResult(
-    val transaction: Transaction,
-    val upgradedAccountName: String? = null,
-    val enrichedMerchant: String? = null,
-    val correctedAmountCents: Long? = null,
-    val enrichedDiscountCents: Long? = null,
-    val bankConfirmed: Boolean = false,
-)
-
 /**
  * Pure-JVM atomic DB committer & cross-source reconciler for overlay -> full-edit handoff saves.
  * Reconciles concurrent persisted bank/wallet/cross-app captures in-place instead of double-booking,
- * while strictly enforcing A04 bank-tier confirmation gating and A07 bidirectional non-bank guards.
+ * while strictly enforcing A04 bank-tier confirmation gating, A07 bidirectional non-bank guards,
+ * and R01 Layer-2 follow-up absorption guards.
  */
 internal class FullEditCaptureCommitter(
     private val txRunner: TransactionRunner,
@@ -142,10 +114,30 @@ internal class FullEditCaptureCommitter(
         val markers = dedupResolver.loadPersistedMarkers(listOf(existing))
         val alreadyConfirmedBefore = markers.bankConfirmedIds
         val explicitWalletIds = markers.explicitNonBankIds
-        val accountsById = accountRepo.getAll(includeArchived = true).associateBy { it.id }
-
         val incomingIsBankTier = CrossAppDedupCoordinator.isBankTierOrigin(capture.origin)
         val bankConfirmed = incomingIsBankTier || CrossAppDedupCoordinator.isBankTierOrigin(existing.origin)
+        if (eventKey != null && captureEventRepo.exists(eventKey)) {
+            return@inTransaction FullEditFollowUpResult(
+                transaction = existing,
+                bankConfirmed = bankConfirmed || existing.id in alreadyConfirmedBefore,
+            )
+        }
+        val accountsById = accountRepo.getAll(includeArchived = true).associateBy { it.id }
+        val existingIds = identityRepo.getByTransactionId(existing.id)
+        val incomingIds = TransactionIdentities.from(capture, bill)
+        if (!FullEditCaptureSupport.canAbsorbFollowUp(
+                existing = existing,
+                existingIds = existingIds,
+                incomingIds = incomingIds,
+                capture = capture,
+                existingAccount = existing.accountId?.let(accountsById::get),
+                alreadyConfirmedBefore = alreadyConfirmedBefore,
+                explicitWalletIds = explicitWalletIds,
+            )
+        ) {
+            return@inTransaction null
+        }
+
         val markExplicitNonBank = !bankConfirmed && existing.id !in alreadyConfirmedBefore &&
             CaptureDedupMarkerSupport.isExplicitNonBankCapture(existing.type, capture.origin, capture.text)
 
@@ -154,7 +146,7 @@ internal class FullEditCaptureCommitter(
         )
 
         val mergedIds = CaptureDedupMarkerSupport.withInternalMarkers(
-            TransactionIdentities.from(capture, bill), bankConfirmed, markExplicitNonBank,
+            incomingIds, bankConfirmed, markExplicitNonBank,
         )
         CapturePipelineSupport.mergeIdentitiesSafely(existing.id, mergedIds, identityRepo)
         if (bankConfirmed) dedupResolver.markBankConfirmedTx(existing.id)
@@ -212,7 +204,7 @@ internal class FullEditCaptureCommitter(
         val origin = context.originCandidate
         val existingOrigin = existing.origin.ifBlank { origin.capture.origin }
         val acc = existing.accountId?.let(accountsById::get)
-        val (existingTail, existingBankId) = extractCardHint(existingOrigin, acc?.name, acc?.note, existing.merchant, existing.note, origin.capture.text)
+        val (existingTail, existingBankId) = FullEditCaptureSupport.extractCardHint(existingOrigin, acc?.name, acc?.note, existing.merchant, existing.note, origin.capture.text)
         val hasRefunds = existing.amountCents > billAmount && txRepo.getLinkedRefunds(existing.id).isNotEmpty()
         val existingPayment = ConfirmedExternalPayment(
             txId = existing.id, provider = existingOrigin, amountCents = existing.amountCents,
@@ -226,7 +218,7 @@ internal class FullEditCaptureCommitter(
             hasLinkedRefunds = hasRefunds, discountCents = existing.discountCents,
             isExplicitTransfer = InternalTransferMatcher.detectExplicitLabel("${existing.merchant} ${existing.note}") != null,
         )
-        val (incomingTail, incomingBankId) = extractCardHint(capture.origin, capture.text)
+        val (incomingTail, incomingBankId) = FullEditCaptureSupport.extractCardHint(capture.origin, capture.text)
         val bankDec = CrossAppDedupCoordinator.evaluateBankCrossSource(
             incomingIsBankNotification = capture.origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX),
             incomingOrigin = capture.origin, incomingDirection = Direction.EXPENSE, incomingAmountCents = billAmount,
@@ -388,7 +380,7 @@ internal class FullEditCaptureCommitter(
             accountNote = originAcc?.note.orEmpty().ifBlank { originCandidate.note },
         )
         if (originExplicitNonBank) return null
-        val (originTail, originBankId) = extractCardHint(
+        val (originTail, originBankId) = FullEditCaptureSupport.extractCardHint(
             originCandidate.capture.origin, originCandidate.accountName, merchant, originCandidate.note, originCandidate.capture.text,
         )
         val originPayment = ConfirmedExternalPayment(
@@ -403,7 +395,7 @@ internal class FullEditCaptureCommitter(
             if (tx.id in lookup.bankConfirmedIds || !CrossAppDedupCoordinator.isBankTierOrigin(tx.origin)) continue
             if (tx.createdAtMs < originCandidate.capture.receivedAt - CONCURRENT_CAPTURE_SKEW_MS) continue
             val acc = tx.accountId?.let(lookup.accountsById::get)
-            val (txTail, txBankId) = extractCardHint(tx.origin, acc?.name, acc?.note, tx.merchant, tx.note)
+            val (txTail, txBankId) = FullEditCaptureSupport.extractCardHint(tx.origin, acc?.name, acc?.note, tx.merchant, tx.note)
             val decision = CrossAppDedupCoordinator.evaluateBankCrossSource(
                 incomingIsBankNotification = true, incomingOrigin = tx.origin,
                 incomingDirection = Direction.EXPENSE, incomingAmountCents = tx.amountCents,
@@ -416,16 +408,6 @@ internal class FullEditCaptureCommitter(
             }
         }
         return null
-    }
-
-    private fun extractCardHint(origin: String, vararg textParts: String?): Pair<String?, String?> {
-        val pkg = origin.removePrefix(ParsedBankNotification.ORIGIN_PREFIX)
-            .takeIf { origin.startsWith(ParsedBankNotification.ORIGIN_PREFIX) }
-        val text = textParts.asSequence().filterNotNull().filter(String::isNotBlank).joinToString("\n")
-        val hint = BankCardHintExtractor.extract(text, originPackage = pkg)
-        val bankId = hint?.bankId ?: pkg?.let(BankNotificationApp::byPackage)
-            ?.takeUnless { it.isSmsCarrier || it.isWalletNotify }?.id
-        return hint?.cardTail to bankId
     }
 
     private suspend fun reconcileExistingInTx(

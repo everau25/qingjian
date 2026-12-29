@@ -19,6 +19,13 @@ import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
 import java.time.ZoneId
 
+/** Attachment relationship between a deferred follow-up and its active overlay/full-edit reservation. */
+internal enum class FollowUpAttachmentKind {
+    SAME_PAYMENT,
+    TRANSFER_PAIR,
+    DEFERRED_REPLAY,
+}
+
 /** Incoming capture attached to an uncommitted overlay or full-edit candidate so it reconciles/replays on settlement. */
 internal data class DeferredOverlayFollowUp(
     val taskId: Long?,
@@ -27,8 +34,11 @@ internal data class DeferredOverlayFollowUp(
     val eventKey: String?,
     val requireReview: Boolean,
     val decisionMeta: String,
-    val samePayment: Boolean = true,
-)
+    val attachmentKind: FollowUpAttachmentKind = FollowUpAttachmentKind.SAME_PAYMENT,
+) {
+    val samePayment: Boolean
+        get() = attachmentKind == FollowUpAttachmentKind.SAME_PAYMENT
+}
 
 /** Explicit lifecycle phase of a pending dedup reservation in [PendingOverlayDedupCoordinator]. */
 internal enum class PendingEntryPhase {
@@ -81,6 +91,7 @@ class PendingOverlayDedupCoordinator {
         var phase: PendingEntryPhase = PendingEntryPhase.OVERLAY,
         var expiresAtMs: Long? = null,
         val followUps: ArrayDeque<DeferredOverlayFollowUp> = ArrayDeque(),
+        val attachedSamePayments: MutableList<PendingCaptureCandidate> = mutableListOf(),
     )
 
     private data class DismissedEntry(
@@ -111,11 +122,13 @@ class PendingOverlayDedupCoordinator {
             expired = drainExpiredHandoffsLocked(nowMs)
 
             for (entry in pendingEntries.values) {
-                val match = PendingOverlayMatchSupport.matchCandidates(entry.candidate, candidate, includeTransfer = true)
-                    ?: continue
-                val isSamePayment = match == OverlayMatchKind.SAME_PAYMENT
-                entry.followUps.addLast(followUp.copy(samePayment = isSamePayment))
-                return@synchronized OverlayClaimDecision.AttachedToPending(entry.candidate, isSamePayment)
+                val match = PendingOverlayMatchSupport.matchCandidates(
+                    existing = entry.candidate,
+                    incoming = candidate,
+                    includeTransfer = true,
+                    attachedSamePayments = entry.attachedSamePayments,
+                ) ?: continue
+                return@synchronized attachToEntryLocked(entry, candidate, followUp, match)
             }
 
             if (checkRecentCommitted) {
@@ -156,11 +169,13 @@ class PendingOverlayDedupCoordinator {
             if (pendingEntries.isEmpty()) return@synchronized null
             expired = drainExpiredHandoffsLocked(nowMs)
             for (entry in pendingEntries.values) {
-                val match = PendingOverlayMatchSupport.matchCandidates(entry.candidate, candidate, includeTransfer = true)
-                    ?: continue
-                val isSamePayment = match == OverlayMatchKind.SAME_PAYMENT
-                entry.followUps.addLast(followUp.copy(samePayment = isSamePayment))
-                return@synchronized OverlayClaimDecision.AttachedToPending(entry.candidate, isSamePayment)
+                val match = PendingOverlayMatchSupport.matchCandidates(
+                    existing = entry.candidate,
+                    incoming = candidate,
+                    includeTransfer = true,
+                    attachedSamePayments = entry.attachedSamePayments,
+                ) ?: continue
+                return@synchronized attachToEntryLocked(entry, candidate, followUp, match)
             }
             null
         }
@@ -360,6 +375,29 @@ class PendingOverlayDedupCoordinator {
                 onReplayIndependent(fu)
             }
         }
+    }
+
+    private fun attachToEntryLocked(
+        entry: PendingEntry,
+        incoming: PendingCaptureCandidate,
+        followUp: DeferredOverlayFollowUp,
+        match: OverlayMatchKind,
+    ): OverlayClaimDecision.AttachedToPending {
+        val kind = when (match) {
+            OverlayMatchKind.SAME_PAYMENT -> {
+                val alreadyTrackedByKey = !incoming.eventKey.isNullOrBlank() &&
+                    (entry.candidate.eventKey == incoming.eventKey ||
+                        entry.attachedSamePayments.any { it.eventKey == incoming.eventKey })
+                if (!alreadyTrackedByKey) {
+                    entry.attachedSamePayments.add(incoming)
+                }
+                FollowUpAttachmentKind.SAME_PAYMENT
+            }
+            OverlayMatchKind.TRANSFER_PAIR -> FollowUpAttachmentKind.TRANSFER_PAIR
+            OverlayMatchKind.DEFERRED_REPLAY -> FollowUpAttachmentKind.DEFERRED_REPLAY
+        }
+        entry.followUps.addLast(followUp.copy(attachmentKind = kind))
+        return OverlayClaimDecision.AttachedToPending(entry.candidate, kind == FollowUpAttachmentKind.SAME_PAYMENT)
     }
 
     private fun drainExpiredHandoffsLocked(nowMs: Long): List<ExpiredPendingHandoff> {
