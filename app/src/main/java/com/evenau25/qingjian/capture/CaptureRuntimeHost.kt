@@ -115,7 +115,7 @@ interface CaptureRuntimeHost {
 
     fun setDebugPillTemporarilyHidden(hidden: Boolean) {}
 
-    fun purgeUnusedTaskImages(keepTaskIds: Set<Long>) {}
+    suspend fun cleanupTerminalTaskImage(taskId: Long) {}
 
     fun autoGeneration(packageName: String): Long = 0L
 

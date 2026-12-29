@@ -20,12 +20,17 @@ import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
 import com.evenau25.qingjian.domain.port.SystemClockPort
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 /** Ephemeral image storage contract for active OCR tasks under `cacheDir/ocr_queue/task_<id>.jpg`. */
 interface TaskImageStorage {
@@ -76,7 +81,7 @@ class FileTaskImageStorage(
 
     companion object {
         const val QUEUE_DIR_NAME: String = "ocr_queue"
-        private val TASK_FILE_REGEX: Regex = Regex("""^task_(\d+)\.jpg$""")
+        private val TASK_FILE_REGEX: Regex = Regex("""^task_(\d+)\.jpg(?:\.tmp)?$""")
     }
 }
 
@@ -89,15 +94,22 @@ class RoomRecognitionTaskPort(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : RecognitionTaskPort {
 
+    private val lifecycleMutex = Mutex()
+    private val sessionFirstTaskId = AtomicLong(Long.MAX_VALUE)
+
+    /**
+     * Inserts a new `CAPTURING` task and records the current session's lower task-id watermark
+     * atomically under [lifecycleMutex]. Must not be called from inside an active Room transaction.
+     */
     override suspend fun create(
         source: Source,
         origin: String,
         allowIncome: Boolean,
         paymentIdentity: String?,
         livePaymentAtMs: Long?,
-    ): Long {
+    ): Long = lifecycleMutex.withLock {
         val nowMs = clock.nowMillis()
-        return dao.insert(
+        val id = dao.insert(
             RecognitionTaskEntity(
                 source = source.name,
                 origin = origin,
@@ -110,6 +122,8 @@ class RoomRecognitionTaskPort(
                 updatedAtMs = nowMs,
             ),
         )
+        sessionFirstTaskId.updateAndGet { prev -> minOf(prev, id) }
+        id
     }
 
     override suspend fun markQueued(taskId: Long, jpegBytes: ByteArray): Boolean {
@@ -119,11 +133,19 @@ class RoomRecognitionTaskPort(
         val written = withContext(ioDispatcher) { imageStorage.write(taskId, jpegBytes) }
         if (!written) return false
 
-        val updated = dao.transitionCapturingToQueued(
-            taskId = taskId,
-            message = "等待识别",
-            updatedAtMs = clock.nowMillis(),
-        )
+        val updated = try {
+            dao.transitionCapturingToQueued(
+                taskId = taskId,
+                message = "等待识别",
+                updatedAtMs = clock.nowMillis(),
+            )
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable + ioDispatcher) { imageStorage.delete(taskId) }
+            throw cancelled
+        } catch (error: Throwable) {
+            withContext(NonCancellable + ioDispatcher) { imageStorage.delete(taskId) }
+            throw error
+        }
         if (updated == 0) {
             withContext(ioDispatcher) { imageStorage.delete(taskId) }
             return false
@@ -174,19 +196,34 @@ class RoomRecognitionTaskPort(
     override suspend fun readImage(taskId: Long): ByteArray? =
         withContext(ioDispatcher) { imageStorage.read(taskId) }
 
-    override suspend fun recoverInterrupted(sessionMinTaskId: Long?) {
+    /**
+     * Deletes ONLY [taskId]'s ephemeral image if the task is already terminal (or absent in DB).
+     * Never scans the directory or touches any other in-flight or DB-queued task's image.
+     */
+    suspend fun cleanupTerminalImage(taskId: Long) {
+        val row = dao.getById(taskId)
+        val status = row?.let { raw ->
+            RecognitionTaskStatus.entries.firstOrNull { it.name == raw.status }
+        }
+        if (row == null || status == null || status.isTerminal) {
+            withContext(ioDispatcher) { imageStorage.delete(taskId) }
+        }
+    }
+
+    override suspend fun recoverInterrupted(sessionMinTaskId: Long?) = lifecycleMutex.withLock {
         val nowMs = clock.nowMillis()
+        val recordedMin = sessionFirstTaskId.get().takeIf { it != Long.MAX_VALUE }
+        val effectiveMinTaskId = when {
+            sessionMinTaskId != null && recordedMin != null -> minOf(sessionMinTaskId, recordedMin)
+            sessionMinTaskId != null -> sessionMinTaskId
+            else -> recordedMin
+        }
         val keepIds = database.withTransaction {
             val active = dao.getNonTerminal()
             val survivingQueued = LinkedHashSet<Long>()
             for (task in active) {
-                if (sessionMinTaskId != null && task.id >= sessionMinTaskId) {
-                    if (task.status == RecognitionTaskStatus.QUEUED.name ||
-                        task.status == RecognitionTaskStatus.RECOGNIZING.name ||
-                        task.status == RecognitionTaskStatus.CAPTURING.name
-                    ) {
-                        survivingQueued += task.id
-                    }
+                if (effectiveMinTaskId != null && task.id >= effectiveMinTaskId) {
+                    survivingQueued += task.id
                     continue
                 }
                 val hasImage = imageStorage.exists(task.id)
@@ -253,8 +290,9 @@ class RoomRecognitionTaskPort(
     }
 
     /** Deletes all recognition task rows and purges every cached ephemeral task image. */
-    suspend fun clearAll() {
+    suspend fun clearAll() = lifecycleMutex.withLock {
         dao.clearAll()
+        sessionFirstTaskId.set(Long.MAX_VALUE)
         withContext(ioDispatcher) { imageStorage.purgeExcept(emptySet()) }
     }
 

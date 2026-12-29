@@ -28,6 +28,8 @@ import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -119,6 +121,50 @@ internal fun formatSanitizedErrorJson(error: Throwable, stage: String? = null): 
         """"stage":"${escapeDiagJsonString(safeStage)}","""
     }.orEmpty()
     return """{$stagePart"errorType":"${escapeDiagJsonString(type)}","summary":"${escapeDiagJsonString(summary)}"}"""
+}
+
+/**
+ * Runs startup task recovery while guaranteeing [recoverySignal] (and any [previousSignal]
+ * handed over from pre-open startup) always settles without deadlock:
+ * - Completes both signals normally once [block] finishes (or throws a non-cancellation error,
+ *   which is logged by callers via [runGuardedStep]).
+ * - Cancels both signals and rethrows on [CancellationException].
+ */
+internal suspend inline fun runTaskRecoveryGate(
+    recoverySignal: CompletableDeferred<Unit>,
+    previousSignal: CompletableDeferred<Unit>? = null,
+    block: suspend () -> Unit,
+) {
+    try {
+        block()
+        recoverySignal.complete(Unit)
+        previousSignal?.complete(Unit)
+    } catch (ce: CancellationException) {
+        recoverySignal.cancel(ce)
+        previousSignal?.cancel(ce)
+        throw ce
+    } finally {
+        if (!recoverySignal.isCompleted) recoverySignal.complete(Unit)
+        if (previousSignal != null && !previousSignal.isCompleted) previousSignal.complete(Unit)
+    }
+}
+
+/**
+ * Awaits startup [recovery] before creating a new capture task.
+ * Returns `false` if [recovery] itself was cancelled, rethrows caller [CancellationException],
+ * and never deadlocks if [recovery] completed exceptionally with a non-cancellation failure.
+ */
+internal suspend fun awaitTaskRecoveryGate(recovery: Deferred<Unit>): Boolean {
+    return try {
+        recovery.await()
+        !recovery.isCancelled
+    } catch (ce: CancellationException) {
+        if (recovery.isCancelled) false else throw ce
+    } catch (_: Throwable) {
+        // Non-cancellation failure (completeExceptionally with non-CancellationException):
+        // do not deadlock or permanently block new captures.
+        true
+    }
 }
 
 /**

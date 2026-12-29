@@ -507,6 +507,70 @@ class AsyncDbStartupGuardPropertyTest {
             prep.shouldBeInstanceOf<CapturePrepOutcome.Skipped>()
         }
 
+    @Test
+    fun `A06 taskRecovery gate settles without deadlock on success failure cancel and QingJianApp publishes activeTaskRecovery before readyData`(): Unit =
+        runBlocking {
+            // 1. Normal completion settles both recoverySignal and previousSignal.
+            val prev1 = CompletableDeferred<Unit>()
+            val sig1 = CompletableDeferred<Unit>()
+            com.evenau25.qingjian.runTaskRecoveryGate(sig1, prev1) { /* ok */ }
+            sig1.isCompleted.shouldBeTrue()
+            sig1.isCancelled.shouldBeFalse()
+            prev1.isCompleted.shouldBeTrue()
+            com.evenau25.qingjian.awaitTaskRecoveryGate(sig1).shouldBeTrue()
+
+            // 2. Non-cancellation exception settles signals without deadlock (never leaves waiters hung).
+            val prev2 = CompletableDeferred<Unit>()
+            val sig2 = CompletableDeferred<Unit>()
+            var threwIo = false
+            try {
+                com.evenau25.qingjian.runTaskRecoveryGate(sig2, prev2) {
+                    throw IOException("disk hiccup")
+                }
+            } catch (_: IOException) {
+                threwIo = true
+            }
+            threwIo.shouldBeTrue()
+            sig2.isCompleted.shouldBeTrue()
+            sig2.isCancelled.shouldBeFalse()
+            prev2.isCompleted.shouldBeTrue()
+            com.evenau25.qingjian.awaitTaskRecoveryGate(sig2).shouldBeTrue()
+
+            // 3. Cancellation cancels both signals and propagates CancellationException; await returns false.
+            val prev3 = CompletableDeferred<Unit>()
+            val sig3 = CompletableDeferred<Unit>()
+            var threwCancel = false
+            try {
+                com.evenau25.qingjian.runTaskRecoveryGate(sig3, prev3) {
+                    throw kotlinx.coroutines.CancellationException("shutdown")
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                threwCancel = true
+            }
+            threwCancel.shouldBeTrue()
+            sig3.isCancelled.shouldBeTrue()
+            prev3.isCancelled.shouldBeTrue()
+            com.evenau25.qingjian.awaitTaskRecoveryGate(sig3).shouldBeFalse()
+
+            // 4. Source wiring guard: QingJianApp sets activeTaskRecovery BEFORE readyData and completes
+            //    task recovery gate BEFORE runStartupHousekeeping(skipTaskRecovery = true) and runResumeAutoHeal().
+            val repoRoot = locateRepoRoot()
+            val appSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/QingJianApp.kt").readText()
+            val bindStart = appSrc.indexOf("private fun bindReadyDataLayer(")
+            val bindEnd = appSrc.indexOf("private fun logDiagnosticFallback(", startIndex = bindStart)
+            val bindBody = appSrc.substring(bindStart, bindEnd)
+            val setRecoveryIdx = bindBody.indexOf("activeTaskRecovery = recoverySignal")
+            val setReadyIdx = bindBody.indexOf("readyData = data")
+            val gateIdx = bindBody.indexOf("runTaskRecoveryGate(")
+            val housekeepingIdx = bindBody.indexOf("runStartupHousekeeping(skipTaskRecovery = true)")
+            val autoHealIdx = bindBody.indexOf("runResumeAutoHeal()")
+            (setRecoveryIdx in 0 until setReadyIdx).shouldBeTrue()
+            (gateIdx in 0 until housekeepingIdx).shouldBeTrue()
+            (housekeepingIdx in 0 until autoHealIdx).shouldBeTrue()
+            appSrc shouldNotContain "purgeUnusedTaskImages"
+            appSrc shouldContain "cleanupTerminalTaskImage"
+        }
+
     private fun locateRepoRoot(): File {
         var current: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         while (current != null) {

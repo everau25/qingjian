@@ -51,7 +51,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -247,7 +246,9 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
 
     private fun bindReadyDataLayer(opened: DataOpenResult.Ready) {
         val data = opened.data
-        readyData = data
+        val prevSignal = activeTaskRecovery as? CompletableDeferred<Unit>
+        val recoverySignal = CompletableDeferred<Unit>()
+        activeTaskRecovery = recoverySignal
         alarmScheduler = data.alarmScheduler
         activeCaptureLedger = LedgerOverrideCapturePort(data.capturePipelineUseCase) {
             val targetId = preferencesRepository.current.autoCaptureLedgerId
@@ -274,26 +275,21 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
             }
         }
         activeAlarmRescheduler = AlarmRescheduleCallback { data.rescheduleAllAlarms() }
-        val pendingSignal = activeTaskRecovery as? CompletableDeferred<Unit>
-        val recoveryJob = applicationScope.async(Dispatchers.IO) {
-            try {
+        readyData = data
+        applicationScope.launch(Dispatchers.IO) {
+            runTaskRecoveryGate(recoverySignal, prevSignal) {
                 runGuardedStep(diagnostics, "startup", "await_prefs", ::logDiagnosticFallback) {
                     preferencesRepository.awaitLoaded()
                 }
-                runGuardedStep(diagnostics, "startup", "housekeeping", ::logDiagnosticFallback) {
-                    data.runStartupHousekeeping()
+                runGuardedStep(diagnostics, "startup", "recover_tasks", ::logDiagnosticFallback) {
+                    data.recognitionTaskPort.recoverInterrupted(sessionMinTaskId = null)
                 }
-                if (coldStartAutoHeal.onDatabaseReady()) {
-                    runResumeAutoHeal()
-                } else {
-                    refreshRootHealth()
-                }
-            } finally {
-                pendingSignal?.complete(Unit)
             }
-            Unit
+            runGuardedStep(diagnostics, "startup", "housekeeping", ::logDiagnosticFallback) {
+                data.runStartupHousekeeping(skipTaskRecovery = true)
+            }
+            if (coldStartAutoHeal.onDatabaseReady()) runResumeAutoHeal() else refreshRootHealth()
         }
-        activeTaskRecovery = recoveryJob
         applicationScope.launch(Dispatchers.IO) {
             runGuardedStep(diagnostics, "startup", "resume_capture_queue", ::logDiagnosticFallback) {
                 captureQueue.resume(awaitRecovery = true)
@@ -336,8 +332,8 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         preferencesRepository.setBootAutoRestoreEnabledAsync(enabled)
     }
 
-    override fun purgeUnusedTaskImages(keepTaskIds: Set<Long>) {
-        readyData?.taskImageStorage?.purgeExcept(keepTaskIds)
+    override suspend fun cleanupTerminalTaskImage(taskId: Long) {
+        readyData?.recognitionTaskPort?.cleanupTerminalImage(taskId)
     }
 
     override suspend fun awaitPreferencesLoaded() {

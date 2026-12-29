@@ -209,12 +209,14 @@ class QingJianDataLayer(
      * version metadata (only after Room succeeds), recovers interrupted OCR tasks, purges
      * `capture_events` older than 7 days, runs overdue recurring rules, and reschedules alarms.
      */
-    suspend fun runStartupHousekeeping() {
+    suspend fun runStartupHousekeeping(skipTaskRecovery: Boolean = false) {
         DatabaseSeeder.seedIfEmpty(database, clock)
         withContext(Dispatchers.IO) {
             dbGuard?.recordOpened(QingJianDatabase.SCHEMA_VERSION, appVersionCode)
         }
-        recognitionTaskPort.recoverInterrupted(sessionMinTaskId = null)
+        if (!skipTaskRecovery) {
+            recognitionTaskPort.recoverInterrupted(sessionMinTaskId = null)
+        }
         recognitionTaskPort.pruneTerminalTasks(
             cutoffMs = clock.nowMillis() - RECOGNITION_TASK_RETENTION_MS,
             maxRows = RECOGNITION_TASK_MAX_TERMINAL_ROWS,

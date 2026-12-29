@@ -348,4 +348,141 @@ class RootCaptureProbePropertyTest {
         s3.stopFurtherProbes.get().shouldBeTrue()
         s3.discardPendingOnCancel.get().shouldBeTrue()
     }
+
+    @Test
+    fun `A06 handoffClaimedMatch awaits taskRecovery before createTask and handles cancellation or failure without deadlock`() =
+        runBugProperty(
+            bugId = "A06",
+            testName = "handoff_claimed_match_recovery_gate_barrier_and_failure_safety",
+            iterations = 1,
+        ) { _ ->
+            // 1. Barrier: handoff suspends BEFORE createTask() until taskRecovery completes, and putOcrCache runs before markQueued.
+            run {
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val recovery = CompletableDeferred<Unit>()
+                    val order = ArrayList<String>()
+                    val enteredRecoveryWait = CompletableDeferred<Unit>()
+                    val released = AtomicBoolean(false)
+
+                    val job = scope.launch {
+                        val res = RootCaptureProbeRunner.handoffClaimedMatch(
+                            releaseClaim = { released.set(true) },
+                            prepareJpeg = { byteArrayOf(1, 2, 3) },
+                            stillPermitted = { true },
+                            createTask = { order.add("create"); 42L },
+                            markQueued = { _, _ -> order.add("markQueued"); true },
+                            putOcrCache = { order.add("putCache:$it") },
+                            removeOcrCache = { order.add("removeCache:$it") },
+                            enqueueTask = { order.add("enqueue:$it"); true },
+                            markTerminal = { id, st, _ -> order.add("terminal:$id:$st") },
+                            awaitTaskRecovery = {
+                                enteredRecoveryWait.complete(Unit)
+                                com.evenau25.qingjian.awaitTaskRecoveryGate(recovery)
+                            },
+                        )
+                        res.shouldBeNull()
+                    }
+                    enteredRecoveryWait.await()
+                    delay(30L)
+                    // Must NOT have called createTask() yet!
+                    order shouldBe emptyList()
+
+                    recovery.complete(Unit)
+                    job.join()
+                    released.get().shouldBeFalse()
+                    order shouldBe listOf("create", "putCache:42", "markQueued", "enqueue:42")
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // 2. Cancelled taskRecovery -> returns FAILED("recovery_cancelled"), never creates orphan task, releases claim.
+            run {
+                val cancelledRecovery = CompletableDeferred<Unit>().apply { cancel() }
+                val released = AtomicBoolean(false)
+                var created = false
+                val res = RootCaptureProbeRunner.handoffClaimedMatch(
+                    releaseClaim = { released.set(true) },
+                    prepareJpeg = { byteArrayOf(1, 2, 3) },
+                    stillPermitted = { true },
+                    createTask = { created = true; 1L },
+                    markQueued = { _, _ -> true },
+                    putOcrCache = {},
+                    removeOcrCache = {},
+                    enqueueTask = { true },
+                    markTerminal = { _, _, _ -> },
+                    awaitTaskRecovery = { com.evenau25.qingjian.awaitTaskRecoveryGate(cancelledRecovery) },
+                )
+                res.shouldNotBeNull().outcome shouldBe ProbeOutcome.FAILED
+                res.detectReason shouldBe "recovery_cancelled"
+                created.shouldBeFalse()
+                released.get().shouldBeTrue()
+            }
+
+            // 3. Caller cancelled while awaiting recovery -> rethrows CancellationException, never creates task, releases claim.
+            run {
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val recovery = CompletableDeferred<Unit>()
+                    val waiting = CompletableDeferred<Unit>()
+                    val released = AtomicBoolean(false)
+                    var created = false
+                    var caughtCancel = false
+                    val job = scope.launch {
+                        try {
+                            RootCaptureProbeRunner.handoffClaimedMatch(
+                                releaseClaim = { released.set(true) },
+                                prepareJpeg = { byteArrayOf(1, 2, 3) },
+                                stillPermitted = { true },
+                                createTask = { created = true; 1L },
+                                markQueued = { _, _ -> true },
+                                putOcrCache = {},
+                                removeOcrCache = {},
+                                enqueueTask = { true },
+                                markTerminal = { _, _, _ -> },
+                                awaitTaskRecovery = {
+                                    waiting.complete(Unit)
+                                    com.evenau25.qingjian.awaitTaskRecoveryGate(recovery)
+                                },
+                            )
+                        } catch (_: CancellationException) {
+                            caughtCancel = true
+                        }
+                    }
+                    waiting.await()
+                    job.cancel()
+                    job.join()
+                    caughtCancel.shouldBeTrue()
+                    created.shouldBeFalse()
+                    released.get().shouldBeTrue()
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // 4. Recovery completed exceptionally (non-cancellation error) -> does NOT deadlock or block new capture.
+            run {
+                val failedRecovery = CompletableDeferred<Unit>().apply {
+                    completeExceptionally(IllegalStateException("synthetic recovery error"))
+                }
+                val released = AtomicBoolean(false)
+                var created = false
+                val res = RootCaptureProbeRunner.handoffClaimedMatch(
+                    releaseClaim = { released.set(true) },
+                    prepareJpeg = { byteArrayOf(1, 2, 3) },
+                    stillPermitted = { true },
+                    createTask = { created = true; 7L },
+                    markQueued = { _, _ -> true },
+                    putOcrCache = {},
+                    removeOcrCache = {},
+                    enqueueTask = { true },
+                    markTerminal = { _, _, _ -> },
+                    awaitTaskRecovery = { com.evenau25.qingjian.awaitTaskRecoveryGate(failedRecovery) },
+                )
+                res.shouldBeNull()
+                created.shouldBeTrue()
+                released.get().shouldBeFalse()
+            }
+        }
 }

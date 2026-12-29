@@ -49,7 +49,7 @@ class PaymentRecognitionQueue(
     private val hasCapturePermission: () -> Boolean,
     private val autoGeneration: (String) -> Long,
     private val processorFactory: () -> CaptureProcessor,
-    private val onCleanup: suspend (Set<Long>) -> Unit = {},
+    private val onTaskCleanup: suspend (Long) -> Unit = {},
     private val onStateChanged: () -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -65,7 +65,7 @@ class PaymentRecognitionQueue(
         hasCapturePermission = hasCapturePermission,
         autoGeneration = host::autoGeneration,
         processorFactory = { CaptureProcessor(host) },
-        onCleanup = { activeIds -> host.purgeUnusedTaskImages(activeIds) },
+        onTaskCleanup = { taskId -> host.cleanupTerminalTaskImage(taskId) },
         onStateChanged = host::onCaptureStateChanged,
     )
 
@@ -75,8 +75,18 @@ class PaymentRecognitionQueue(
     )
 
     private val jobs = LinkedHashMap<Long, Entry>()
+    private val finishedTaskIds = LinkedHashSet<Long>()
     private val externallyCancelled = Collections.synchronizedSet(HashSet<Long>())
     private val modelPermit = Semaphore(1)
+
+    private fun recordFinishedLocked(taskId: Long) {
+        finishedTaskIds.remove(taskId)
+        finishedTaskIds.add(taskId)
+        while (finishedTaskIds.size > MAX_RECENT_FINISHED_IDS) {
+            val oldest = finishedTaskIds.iterator().next()
+            finishedTaskIds.remove(oldest)
+        }
+    }
 
     @Synchronized
     fun hasCapacity(): Boolean = jobs.size < MAX_PENDING
@@ -93,7 +103,7 @@ class PaymentRecognitionQueue(
         factory: () -> CaptureProcessor = processorFactory,
     ): Boolean {
         val id = descriptor.taskId
-        if (jobs.containsKey(id)) return true
+        if (jobs.containsKey(id) || id in finishedTaskIds) return true
         if (!hasCapacity()) return false
         val automatic = descriptor.origin.startsWith("payment_auto:")
         val pkg = descriptor.origin.substringAfter(':', descriptor.origin)
@@ -137,12 +147,12 @@ class PaymentRecognitionQueue(
         work.invokeOnCompletion {
             synchronized(this@PaymentRecognitionQueue) {
                 jobs.remove(id)
+                recordFinishedLocked(id)
             }
             externallyCancelled.remove(id)
             onStateChanged()
             scope.launch(ioDispatcher) {
-                val active = activeTaskIds()
-                runSuspendCatching { onCleanup(active) }
+                runSuspendCatching { onTaskCleanup(id) }
                 runSuspendCatching { resume() }
             }
         }
@@ -172,11 +182,12 @@ class PaymentRecognitionQueue(
         val settings = settingsProvider()
         for (descriptor in pending) {
             val id = descriptor.taskId
-            val alreadyTracked = synchronized(this) { jobs.containsKey(id) }
-            if (alreadyTracked) continue
+            val alreadyTrackedOrDone = synchronized(this) { jobs.containsKey(id) || id in finishedTaskIds }
+            if (alreadyTrackedOrDone) continue
             val pkg = descriptor.origin.substringAfter(':', "")
             val allowed = descriptor.origin.startsWith("payment_auto:") && settings.autoAllowed(pkg)
             if (!allowed) {
+                synchronized(this) { recordFinishedLocked(id) }
                 tasks.markTerminal(id, RecognitionTaskStatus.CANCELLED, "识别授权已关闭，未新增账单")
                 continue
             }
@@ -201,6 +212,7 @@ class PaymentRecognitionQueue(
         }
         for (id in allIds) {
             externallyCancelled.add(id)
+            synchronized(this) { recordFinishedLocked(id) }
             LocalOcrResultCache.remove(id)
             runSuspendCatching { tasks.markTerminal(id, RecognitionTaskStatus.CANCELLED, "自动识别已关闭，未新增账单") }
         }
@@ -213,5 +225,6 @@ class PaymentRecognitionQueue(
 
     companion object {
         const val MAX_PENDING = 8
+        private const val MAX_RECENT_FINISHED_IDS = 512
     }
 }

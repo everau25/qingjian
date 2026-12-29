@@ -13,6 +13,7 @@ package com.evenau25.qingjian.root
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
+import com.evenau25.qingjian.awaitTaskRecoveryGate
 import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.capture.PaymentVisits
 import com.evenau25.qingjian.core.CapturePrivacy
@@ -417,6 +418,7 @@ internal class RootCaptureProbeRunner(
             removeOcrCache = LocalOcrResultCache::remove,
             enqueueTask = { host.captureQueue.enqueue(QueuedTaskDescriptor(it, Source.OCR, origin, allowIncome, identity, nowWall, nowWall)) },
             markTerminal = { id, st, msg -> host.recognitionTasks.markTerminal(id, st, msg) },
+            awaitTaskRecovery = { awaitTaskRecoveryGate(host.taskRecovery) },
         )?.let { return it }
         onCaptured(pkg, SystemClock.elapsedRealtime())
         host.diagnostics.recordEvent(
@@ -482,9 +484,10 @@ internal class RootCaptureProbeRunner(
             createTask: suspend () -> Long, markQueued: suspend (Long, ByteArray) -> Boolean,
             putOcrCache: (Long) -> Unit, removeOcrCache: (Long) -> Unit, enqueueTask: (Long) -> Boolean,
             markTerminal: suspend (Long, RecognitionTaskStatus, String) -> Unit,
+            awaitTaskRecovery: suspend () -> Boolean = { true },
         ): ProbeResult? = RootCaptureProbeHelpers.handoffClaimedMatch(
             releaseClaim, prepareJpeg, stillPermitted, createTask, markQueued,
-            putOcrCache, removeOcrCache, enqueueTask, markTerminal,
+            putOcrCache, removeOcrCache, enqueueTask, markTerminal, awaitTaskRecovery,
         )
 
         internal fun recordDebugProbeEvent(

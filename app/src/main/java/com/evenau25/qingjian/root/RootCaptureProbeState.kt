@@ -18,6 +18,7 @@ import com.evenau25.qingjian.core.DiagnosticSignals
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.PaymentMatch
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -281,17 +282,19 @@ internal object RootCaptureProbeHelpers {
         createTask: suspend () -> Long, markQueued: suspend (Long, ByteArray) -> Boolean,
         putOcrCache: (Long) -> Unit, removeOcrCache: (Long) -> Unit, enqueueTask: (Long) -> Boolean,
         markTerminal: suspend (Long, RecognitionTaskStatus, String) -> Unit,
+        awaitTaskRecovery: suspend () -> Boolean = { true },
     ): ProbeResult? {
         var taskId: Long? = null; var enqueued = false
         suspend fun failOrphan(id: Long, status: RecognitionTaskStatus, msg: String) {
-            removeOcrCache(id); withContext(NonCancellable) { runCatching { markTerminal(id, status, msg) } }
+            removeOcrCache(id); withContext(NonCancellable) { runSuspendCatching { markTerminal(id, status, msg) } }
         }
         try {
             val jpeg = prepareJpeg()
+            if (!awaitTaskRecovery()) return ProbeResult(ProbeOutcome.FAILED, "recovery_cancelled")
             if (!stillPermitted()) return ProbeResult(ProbeOutcome.FAILED, "stale_window")
             val id = createTask(); taskId = id
-            if (!markQueued(id, jpeg)) { failOrphan(id, RecognitionTaskStatus.FAILED, "识别任务入队失败"); return ProbeResult(ProbeOutcome.FAILED, "task_queue_failed") }
             putOcrCache(id)
+            if (!markQueued(id, jpeg)) { failOrphan(id, RecognitionTaskStatus.FAILED, "识别任务入队失败"); return ProbeResult(ProbeOutcome.FAILED, "task_queue_failed") }
             if (!enqueueTask(id)) { failOrphan(id, RecognitionTaskStatus.FAILED, "识别任务较多，请稍候"); return ProbeResult(ProbeOutcome.FAILED, "queue_full") }
             enqueued = true; return null
         } catch (e: CancellationException) {

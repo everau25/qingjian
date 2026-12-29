@@ -61,7 +61,8 @@ interface RecognitionTaskDao {
         "UPDATE recognition_tasks SET status = :status, message = :message, " +
             "transaction_id = COALESCE(:transactionId, transaction_id), " +
             "diagnostic_json = COALESCE(:decisionJson, diagnostic_json), " +
-            "updated_at_ms = :updatedAtMs WHERE id = :taskId",
+            "updated_at_ms = :updatedAtMs WHERE id = :taskId " +
+            "AND status IN ('CAPTURING', 'QUEUED', 'RECOGNIZING', 'PENDING_OVERLAY')",
     )
     suspend fun markTerminal(
         taskId: Long,
@@ -70,7 +71,7 @@ interface RecognitionTaskDao {
         transactionId: Long?,
         decisionJson: String?,
         updatedAtMs: Long,
-    )
+    ): Int
 
     @Query(
         "DELETE FROM recognition_tasks " +
