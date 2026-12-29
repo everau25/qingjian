@@ -23,8 +23,8 @@ import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -114,8 +114,8 @@ internal object RootCaptureProbeHelpers {
     private var lastRawFrameSizeHint: Int = 0
 
     /**
-     * Acquires a token-scoped temporary hide lease around `screencap` so main-thread stalls (>300ms),
-     * overlapping captures, or coroutine cancellation can never leave the confirmation overlay stuck hidden.
+     * Acquires a token-scoped 3-state temporary hide lease around `screencap` (R08): skips capture
+     * on `HIDE_FAILED` while always releasing the lease in `finally`.
      */
     suspend fun captureScreenFrameWithOverlaysHidden(
         host: CaptureRuntimeHost,
@@ -123,20 +123,10 @@ internal object RootCaptureProbeHelpers {
         state: RootCaptureState,
         overlaySettleDelayMs: Long,
         capture: suspend () -> CapturedFrame? = { captureScreenFrame(shell, state) },
-    ): CapturedFrame? {
-        val hideLease = host.captureFeedback.acquireScreenshotHideLease()
-        return try {
-            host.setDebugPillTemporarilyHidden(true)
-            if (hideLease.overlayHidden) delay(overlaySettleDelayMs)
-            capture()
-        } finally {
-            try {
-                host.setDebugPillTemporarilyHidden(false)
-            } finally {
-                hideLease.release()
-            }
-        }
-    }
+    ): CapturedFrame? = (
+        captureScreenFrameAttemptWithOverlaysHidden(host, shell, state, overlaySettleDelayMs, capture)
+            as? ScreenCaptureAttempt.Captured
+        )?.frame
 
     /**
      * Captures the display strictly in RAM, preferring zero-PNG raw `screencap` (saving 250–500ms
@@ -470,19 +460,29 @@ internal class ProbeSessionTracker {
         activeProbe = null
     }
     fun cancelPreservingPendingNfc() = cancelInternal(discardPending = false)
-    fun cancelAll() = cancelInternal(discardPending = true)
+    fun cancelAll() { cancelInternal(discardPending = true) }
     fun cancelActiveProbeImmediately() = cancelAll()
 
-    private fun cancelInternal(discardPending: Boolean) {
-        val detached = synchronized(lock) {
+    suspend fun cancelAndDrain(drainTimeoutMs: Long = 3_000L) {
+        val toJoin = cancelInternal(discardPending = true)
+        if (toJoin.isEmpty()) return
+        withTimeoutOrNull(drainTimeoutMs) { toJoin.forEach { it.join() } }
+    }
+
+    private fun cancelInternal(discardPending: Boolean): List<Job> {
+        val toCancel = ArrayList<Job>()
+        synchronized(lock) {
             activeProbe?.let { s ->
                 s.stopFurtherProbes.set(true)
                 if (discardPending) s.discardPendingOnCancel.set(true)
                 s.keepAwakeJob?.cancel()
-                s.loopJob?.cancel()
+                s.loopJob?.let(toCancel::add)
             }
-            activeProbe = null; inFlightFinishingJobs.toList().also { inFlightFinishingJobs.clear() }
+            activeProbe = null
+            toCancel.addAll(inFlightFinishingJobs)
+            inFlightFinishingJobs.clear()
         }
-        detached.forEach { it.cancel() }
+        toCancel.forEach { it.cancel() }
+        return toCancel
     }
 }

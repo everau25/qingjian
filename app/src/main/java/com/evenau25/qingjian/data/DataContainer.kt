@@ -36,6 +36,7 @@ import com.evenau25.qingjian.data.repo.RoomTrashedTransactionRepository
 import com.evenau25.qingjian.data.repo.TaskImageStorage
 import com.evenau25.qingjian.diag.DiagnosticBundleExporter
 import com.evenau25.qingjian.domain.model.DiagnosticEvent
+import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.usecase.AppLockUseCase
 import com.evenau25.qingjian.domain.usecase.BackupRestoreUseCase
@@ -96,6 +97,7 @@ class QingJianDataLayer(
     val clock: ClockPort = AndroidClockPort,
     private val dbGuard: PreUpgradeDbGuard? = null,
     private val appVersionCode: Int = BuildConfig.VERSION_CODE,
+    val captureGenerationPort: CaptureGenerationPort = CaptureGenerationPort.Unfenced,
 ) {
     val txRunner = RoomTransactionRunner(database)
     val ledgerRepository = RoomLedgerRepository(database)
@@ -186,6 +188,7 @@ class QingJianDataLayer(
         clock = clock,
         merchantRuleRepo = merchantRuleRepository,
         trashRepo = trashedTransactionRepository,
+        captureGenerationPort = captureGenerationPort,
     )
     val ledgerManagementUseCase = LedgerManagementUseCase(
         txRunner = txRunner,
@@ -271,6 +274,7 @@ class QingJianDataLayer(
             taskImageStorage: TaskImageStorage = FileTaskImageStorage(context.applicationContext.cacheDir),
             versionCode: Int = BuildConfig.VERSION_CODE,
             dbName: String = QingJianDatabase.DB_NAME,
+            captureGenerationPort: CaptureGenerationPort = CaptureGenerationPort.Unfenced,
         ): DataOpenResult {
             val appContext = context.applicationContext
             val guard = PreUpgradeDbGuard.forContext(appContext, dbName = dbName)
@@ -296,6 +300,7 @@ class QingJianDataLayer(
                         taskImageStorage = taskImageStorage,
                         dbGuard = guard,
                         appVersionCode = versionCode,
+                        captureGenerationPort = captureGenerationPort,
                     )
                     DataOpenResult.Ready(data = data, preUpgradeSnapshot = decision.snapshotFile)
                 }

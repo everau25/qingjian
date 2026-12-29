@@ -10,6 +10,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.evenau25.qingjian.BuildConfig
+import com.evenau25.qingjian.capture.RestoreCaptureCoordinator
 import com.evenau25.qingjian.core.bookkeeping.CsvExportAssessment
 import com.evenau25.qingjian.core.bookkeeping.CsvExportRow
 import com.evenau25.qingjian.core.bookkeeping.CsvExporter
@@ -30,8 +31,6 @@ import com.evenau25.qingjian.ui.add.AddDraftStore
 import com.evenau25.qingjian.ui.add.AddSheetDraftStorage
 import com.evenau25.qingjian.ui.components.DurableOperationGate
 import com.evenau25.qingjian.ui.components.openTruncatingOutputStream
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.io.OutputStreamWriter
 import java.time.ZoneId
 import java.util.Locale
@@ -177,35 +176,52 @@ internal object DataBackupImportActions {
         data: QingJianDataLayer?,
         decoded: DecodedBackup,
         draftStorage: AddSheetDraftStorage = AddDraftStore,
+        restoreCoordinator: RestoreCaptureCoordinator? = null,
         onClearFilters: () -> Unit = {},
         onRefreshUi: () -> Unit = {},
     ): String {
         val layer = data ?: error("数据库未就绪")
-        val prefsBefore = layer.preferencesRepository.awaitLoaded()
-        val prevActiveUid = prefsBefore.activeLedgerId
-            .takeIf { it > 0L }
-            ?.let { layer.ledgerRepository.getById(it)?.uid }
-        val prevAutoCaptureUid = prefsBefore.autoCaptureLedgerId
-            .takeIf { it > 0L }
-            ?.let { layer.ledgerRepository.getById(it)?.uid }
+        // Pre-validate strictly outside restore fence & DB transaction so malformed backups never interrupt capture.
+        PlainBackupCodec.validateSnapshot(decoded.snapshot)
 
-        val summary = layer.backupRestoreUseCase.restoreSnapshot(snapshot = decoded.snapshot)
-
-        withContext(Dispatchers.IO) {
-            layer.taskImageStorage.purgeExcept(emptySet())
+        suspend fun runRestoreBody(): Triple<com.evenau25.qingjian.domain.model.BackupRestoreSummary, String?, String?> {
+            val prefsBefore = layer.preferencesRepository.awaitLoaded()
+            val prevActiveUid = prefsBefore.activeLedgerId
+                .takeIf { it > 0L }
+                ?.let { layer.ledgerRepository.getById(it)?.uid }
+            val prevAutoCaptureUid = prefsBefore.autoCaptureLedgerId
+                .takeIf { it > 0L }
+                ?.let { layer.ledgerRepository.getById(it)?.uid }
+            val summary = layer.backupRestoreUseCase.restoreSnapshot(snapshot = decoded.snapshot)
+            return Triple(summary, prevActiveUid, prevAutoCaptureUid)
         }
-        remapLedgerPreferencesAfterRestore(
-            preferencesRepository = layer.preferencesRepository,
-            ledgerRepository = layer.ledgerRepository,
-            previousActiveLedgerUid = prevActiveUid,
-            previousAutoCaptureLedgerUid = prevAutoCaptureUid,
-        )
-        layer.rescheduleAllAlarms()
-        clearTransientStateAfterRestore(
-            draftStorage = draftStorage,
-            onClearFilters = onClearFilters,
-            onRefreshUi = onRefreshUi,
-        )
+
+        suspend fun runPostRestoreCleanup(result: Triple<com.evenau25.qingjian.domain.model.BackupRestoreSummary, String?, String?>) {
+            val (_, prevActiveUid, prevAutoCaptureUid) = result
+            layer.capturePipelineUseCase.clearInMemoryDedupCaches()
+            layer.recognitionTaskPort.purgeImagesAfterRestore()
+            remapLedgerPreferencesAfterRestore(
+                preferencesRepository = layer.preferencesRepository,
+                ledgerRepository = layer.ledgerRepository,
+                previousActiveLedgerUid = prevActiveUid,
+                previousAutoCaptureLedgerUid = prevAutoCaptureUid,
+            )
+            layer.rescheduleAllAlarms()
+            clearTransientStateAfterRestore(
+                draftStorage = draftStorage,
+                onClearFilters = onClearFilters,
+                onRefreshUi = onRefreshUi,
+            )
+        }
+
+        val (summary, _, _) = if (restoreCoordinator != null) {
+            restoreCoordinator.runFencedRestore(
+                restoreDb = { runRestoreBody() },
+                postRestoreInsideFence = { runPostRestoreCleanup(it) },
+            )
+        } else {
+            runRestoreBody().also { runPostRestoreCleanup(it) }
+        }
         return "恢复完成：${summary.transactionCount} 笔账单、${summary.accountCount} 个账户"
     }
 

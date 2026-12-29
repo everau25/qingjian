@@ -364,6 +364,7 @@ internal object CapturePipelineSupport {
         accountRepo: AccountRepositoryPort,
         channelDefaultRepo: ChannelDefaultRepositoryPort? = null,
         captureEventRepo: CaptureEventRepositoryPort? = null,
+        runFencedWriteInTx: suspend (suspend () -> Unit) -> Boolean = { block -> block(); true },
     ): CapturePrepOutcome = BankRefundOriginalMatcher.prepareRefundCandidate(
         capture = capture,
         bill = bill,
@@ -377,6 +378,7 @@ internal object CapturePipelineSupport {
         accountRepo = accountRepo,
         channelDefaultRepo = channelDefaultRepo,
         captureEventRepo = captureEventRepo,
+        runFencedWriteInTx = runFencedWriteInTx,
     )
 
     suspend fun resolveRefundCommitInTx(

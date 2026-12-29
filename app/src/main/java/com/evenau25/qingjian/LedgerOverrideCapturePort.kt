@@ -25,8 +25,19 @@ internal class LedgerOverrideCapturePort(
         bill: ParsedBill,
         eventKey: String?,
         requireReview: Boolean,
-    ): CapturePrepOutcome {
-        val outcome = delegate.prepareCandidate(capture, bill, eventKey, requireReview)
+    ): CapturePrepOutcome = applyLedgerOverride(delegate.prepareCandidate(capture, bill, eventKey, requireReview))
+
+    override suspend fun prepareCandidate(
+        capture: Capture,
+        bill: ParsedBill,
+        eventKey: String?,
+        requireReview: Boolean,
+        expectedGeneration: Long,
+    ): CapturePrepOutcome = applyLedgerOverride(
+        delegate.prepareCandidate(capture, bill, eventKey, requireReview, expectedGeneration),
+    )
+
+    private suspend fun applyLedgerOverride(outcome: CapturePrepOutcome): CapturePrepOutcome {
         if (outcome !is CapturePrepOutcome.Ready) return outcome
         val candidate = outcome.candidate
         if (candidate.refundOfId != null || candidate.type == TransactionKind.REFUND) return outcome

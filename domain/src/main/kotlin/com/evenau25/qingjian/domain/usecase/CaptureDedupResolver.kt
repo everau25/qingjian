@@ -21,6 +21,7 @@ import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CaptureEventRepositoryPort
+import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
@@ -142,6 +143,11 @@ internal class CaptureDedupResolver(
         markTracked(bankConfirmedTxAtMs, txId)
     }
 
+    internal fun clearInMemoryCaches() {
+        bankConfirmedTxAtMs.clear()
+        explicitWalletBalanceTxAtMs.clear()
+    }
+
     suspend fun findSummary(transactionId: Long): CapturedTxSummary? {
         val tx = txRepo.getById(transactionId) ?: return null
         return CapturePipelineSupport.buildSummary(tx, categoryRepo, accountRepo)
@@ -157,6 +163,7 @@ internal class CaptureDedupResolver(
         alreadyInTransaction: Boolean,
         persistSimpleDuplicateSideEffects: Boolean,
         exactDupMissingSummaryReason: String,
+        beforeWriteInTx: () -> Boolean = { true },
     ): DedupCheckResult {
         CapturePipelineSupport.findExistingByScopedIdentity(identities, identityRepo, txRepo)?.let { existing ->
             if (persistSimpleDuplicateSideEffects) {
@@ -183,6 +190,7 @@ internal class CaptureDedupResolver(
         ) {
             is CrossAppDedupDecision.SuppressDuplicate -> {
                 val merged = runWriteTx(alreadyInTransaction) {
+                    if (!beforeWriteInTx()) return@runWriteTx MergeAttempt.StaleGeneration
                     mergeCrossAppInTx(
                         existingTxId = cross.existingTxId,
                         enrichedMerchant = cross.enrichedMerchantIfBetter,
@@ -197,6 +205,7 @@ internal class CaptureDedupResolver(
                 when (merged) {
                     is MergeAttempt.Merged -> return merged.duplicate
                     MergeAttempt.TargetDeleted -> return DedupCheckResult.Skipped("重复账单已被删除")
+                    MergeAttempt.StaleGeneration -> return DedupCheckResult.Skipped(CaptureGenerationPort.RESTORE_FENCE_MESSAGE)
                     MergeAttempt.RejectedAllowNew -> Unit
                 }
             }
@@ -219,6 +228,7 @@ internal class CaptureDedupResolver(
         ) {
             is BankCrossSourceDecision.MergeIntoExisting -> {
                 val merged = runWriteTx(alreadyInTransaction) {
+                    if (!beforeWriteInTx()) return@runWriteTx MergeAttempt.StaleGeneration
                     mergeBankCrossSourceInTx(
                         existingTxId = bankMerge.existingTxId,
                         enrichedMerchant = bankMerge.enrichedMerchantIfBetter,
@@ -235,6 +245,7 @@ internal class CaptureDedupResolver(
                 when (merged) {
                     is MergeAttempt.Merged -> return merged.duplicate
                     MergeAttempt.TargetDeleted -> return DedupCheckResult.Skipped("重复账单已被删除")
+                    MergeAttempt.StaleGeneration -> return DedupCheckResult.Skipped(CaptureGenerationPort.RESTORE_FENCE_MESSAGE)
                     MergeAttempt.RejectedAllowNew -> Unit
                 }
             }
@@ -275,6 +286,7 @@ internal class CaptureDedupResolver(
         identities: List<TransactionIdentity> = emptyList(),
         eventKey: String?,
         alreadyInTransaction: Boolean,
+        beforeWriteInTx: () -> Boolean = { true },
     ): TransferCheckResult {
         val transferDecision = CapturePipelineSupport.evaluateInternalTransfer(
             capture = capture,
@@ -288,7 +300,12 @@ internal class CaptureDedupResolver(
         )
         return when (transferDecision) {
             is TransferMatchDecision.MergeIntoTransfer -> {
+                var stale = false
                 val merged = runWriteTx(alreadyInTransaction) {
+                    if (!beforeWriteInTx()) {
+                        stale = true
+                        return@runWriteTx false
+                    }
                     val applied = mergeMutator.applyTransferMergeInTx(
                         existingTxId = transferDecision.existingTxId,
                         fromAccountId = transferDecision.fromAccountId,
@@ -305,7 +322,9 @@ internal class CaptureDedupResolver(
                     }
                     applied
                 }
-                if (merged) {
+                if (stale) {
+                    TransferCheckResult.Skipped(CaptureGenerationPort.RESTORE_FENCE_MESSAGE)
+                } else if (merged) {
                     val summary = findSummary(transferDecision.existingTxId)
                         ?: return TransferCheckResult.Skipped("互转原账单已被删除")
                     TransferCheckResult.Merged(summary)
@@ -333,6 +352,7 @@ internal class CaptureDedupResolver(
         data class Merged(val duplicate: DedupCheckResult.Duplicate) : MergeAttempt()
         data object TargetDeleted : MergeAttempt()
         data object RejectedAllowNew : MergeAttempt()
+        data object StaleGeneration : MergeAttempt()
     }
 
     private suspend fun mergeCrossAppInTx(

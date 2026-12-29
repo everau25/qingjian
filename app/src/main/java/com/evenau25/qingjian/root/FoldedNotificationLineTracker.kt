@@ -111,6 +111,7 @@ internal class FoldedNotificationLineTracker(
     private val lock = Any()
     private var generation: Long = 0L
     private var lastCancelAllGen: Long = 0L
+    private var restoreBaselineFloorMs: Long = 0L
 
     private val active = object : LinkedHashMap<ActiveNotificationKey, TrackedState>(
         maxTrackedNotifications.coerceAtLeast(16), 0.75f, true,
@@ -132,6 +133,24 @@ internal class FoldedNotificationLineTracker(
     }
 
     fun beginScan(): Long = synchronized(lock) { ++generation }
+
+    fun bumpGeneration(): Long = synchronized(lock) { ++generation }
+
+    fun restoreBaselineFloorMs(): Long = synchronized(lock) { restoreBaselineFloorMs }
+
+    /**
+     * Advances the restore baseline floor and scan generation after a successful full backup
+     * restore (R05) while preserving already-tracked active lines so pre-restore active
+     * notifications never replay into the newly restored ledger.
+     */
+    fun onRestoreBaselineReset(floorMs: Long) {
+        synchronized(lock) {
+            ++generation
+            if (floorMs > restoreBaselineFloorMs) {
+                restoreBaselineFloorMs = floorMs
+            }
+        }
+    }
 
     fun trackedCount(): Int = synchronized(lock) { active.size }
 
@@ -386,12 +405,15 @@ internal class FoldedNotificationLineTracker(
 
     private fun isUncertainColdFoldedRecord(record: ActiveNotificationRecord, lineCount: Int): Boolean {
         if (lineCount <= 1) return false
+        val restoreFloor = synchronized(lock) { restoreBaselineFloorMs }
         val spanExceeded = record.earliestTimeMs > 0L &&
             record.postTimeMs > 0L &&
             (record.postTimeMs - record.earliestTimeMs) > COLD_FOLDED_SPAN_GRACE_MS
         val createdBeforeWatcher = record.creationTimeMs > 0L &&
             record.creationTimeMs < watcherStartedAtMs - COLD_FOLDED_SPAN_GRACE_MS
-        return spanExceeded || createdBeforeWatcher
+        val createdBeforeRestore = restoreFloor > 0L &&
+            record.creationTimeMs in 1L..restoreFloor
+        return spanExceeded || createdBeforeWatcher || createdBeforeRestore
     }
 
     private fun buildCountMap(lines: List<String>): LinkedHashMap<String, Int> {
@@ -410,85 +432,9 @@ internal class FoldedNotificationLineTracker(
         const val MAX_LINES_PER_RECORD = 64
         const val MAX_TRACKED_BODIES_PER_RECORD = 128
         private const val MAX_CANCEL_FENCES = 256
-        private const val MAX_LCS_CELLS = 4_096
         private const val COLD_FOLDED_SPAN_GRACE_MS = 15_000L
 
-        /**
-         * Returns a boolean mask over [curr] marking elements already accounted for in [prev].
-         * Uses LCS when `prev.size * curr.size <= 4096` and applies a post-LCS frequency guard so
-         * in-place reorders/rotations without a count increase (`[A, B]` -> `[B, A, C]`,
-         * `[A, B, C]` -> `[B, C, A]`) are accounted as already-seen while genuine duplicate appends
-         * (`[A, B]` -> `[A, B, B]`), sliding-window arrivals (`[A, B, C]` -> `[B, C, D]`), prepends,
-         * and shrinks remain exact. Falls back to multiset matching for oversized lists.
-         */
-        internal fun computeMatchedMask(prev: List<String>, curr: List<String>): BooleanArray {
-            val matched = BooleanArray(curr.size)
-            if (prev.isEmpty() || curr.isEmpty()) return matched
-            if (prev.size.toLong() * curr.size.toLong() > MAX_LCS_CELLS) {
-                return computeMultisetMatchedMask(prev, curr)
-            }
-            val n = prev.size
-            val m = curr.size
-            val dp = Array(n + 1) { IntArray(m + 1) }
-            for (i in n - 1 downTo 0) {
-                val p = prev[i]
-                val row = dp[i]
-                val nextRow = dp[i + 1]
-                for (j in m - 1 downTo 0) {
-                    row[j] = if (p == curr[j]) {
-                        nextRow[j + 1] + 1
-                    } else {
-                        maxOf(nextRow[j], row[j + 1])
-                    }
-                }
-            }
-            var i = 0
-            var j = 0
-            while (i < n && j < m) {
-                if (prev[i] == curr[j]) {
-                    matched[j] = true
-                    i++
-                    j++
-                } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-                    i++
-                } else {
-                    j++
-                }
-            }
-            val prevCounts = HashMap<String, Int>(n * 2)
-            for (line in prev) prevCounts[line] = (prevCounts[line] ?: 0) + 1
-            val matchedCounts = HashMap<String, Int>(m * 2)
-            for (k in curr.indices) {
-                if (matched[k]) matchedCounts[curr[k]] = (matchedCounts[curr[k]] ?: 0) + 1
-            }
-            for (k in curr.indices) {
-                if (!matched[k]) {
-                    val body = curr[k]
-                    val already = matchedCounts[body] ?: 0
-                    if (already < (prevCounts[body] ?: 0)) {
-                        matched[k] = true
-                        matchedCounts[body] = already + 1
-                    }
-                }
-            }
-            return matched
-        }
-
-        private fun computeMultisetMatchedMask(prev: List<String>, curr: List<String>): BooleanArray {
-            val remaining = HashMap<String, Int>(prev.size * 2)
-            for (line in prev) {
-                remaining[line] = (remaining[line] ?: 0) + 1
-            }
-            val matched = BooleanArray(curr.size)
-            for (j in curr.indices) {
-                val body = curr[j]
-                val count = remaining[body] ?: 0
-                if (count > 0) {
-                    matched[j] = true
-                    remaining[body] = count - 1
-                }
-            }
-            return matched
-        }
+        internal fun computeMatchedMask(prev: List<String>, curr: List<String>): BooleanArray =
+            FoldedNotificationMatcher.computeMatchedMask(prev, curr)
     }
 }

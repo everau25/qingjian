@@ -56,6 +56,7 @@ data class PendingCaptureCandidate(
     val duplicateOfId: Long? = null,
     val identities: List<TransactionIdentity> = emptyList(),
     val discountCents: Long = 0L,
+    val captureGeneration: Long = 0L,
 )
 
 /** Optional inline quick-edits applied by the user on the floating confirm overlay before commit. */
@@ -129,6 +130,9 @@ interface CaptureLedgerPort {
 
     suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long)
 
+    suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long, expectedGeneration: Long) =
+        rememberCaptureEvent(eventKey, receivedAtMs)
+
     suspend fun findSummary(transactionId: Long): CapturedTxSummary?
 
     /**
@@ -145,6 +149,15 @@ interface CaptureLedgerPort {
         requireReview: Boolean,
     ): CapturePrepOutcome
 
+    /** Generation-fenced overload stamping [expectedGeneration] onto any ready candidate (R05). */
+    suspend fun prepareCandidate(
+        capture: Capture,
+        bill: ParsedBill,
+        eventKey: String?,
+        requireReview: Boolean,
+        expectedGeneration: Long,
+    ): CapturePrepOutcome = prepareCandidate(capture, bill, eventKey, requireReview)
+
     /**
      * Phase 2 (Atomic DB transaction): re-checks `capture_events` + scoped identities + cross-app dedup
      * + `DuplicateDetector` under DB lock, inserts `EXPENSE`/`INCOME` or linked `REFUND` (`refundOfId`),
@@ -158,6 +171,9 @@ interface CaptureLedgerPort {
 
     /** Records `capture_events` ONLY (when user swipes up / taps 忽略) so the same screen won't re-pop. */
     suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long)
+
+    suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long, expectedGeneration: Long) =
+        dismissCandidate(eventKey, receivedAtMs)
 
     /** Atomic undo for Android 16 Live Update notification "撤销" button (verifies uid + reverses balance). */
     suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean
@@ -194,6 +210,18 @@ interface RecognitionTaskPort {
     suspend fun recoverInterrupted(sessionMinTaskId: Long?)
 }
 
+/** Three-state outcome for temporarily hiding a floating confirmation overlay before `screencap` (R08). */
+enum class ScreenshotHideState {
+    /** No confirmation overlay is mounted on screen; capture may proceed immediately. */
+    NO_OVERLAY,
+
+    /** Confirmation overlay is confirmed hidden; caller should wait settle delay before capture. */
+    HIDDEN,
+
+    /** Hide confirmation timed out or failed; caller MUST skip `screencap` for this frame. */
+    HIDE_FAILED,
+}
+
 /**
  * Token-scoped lease representing one screenshot capture's temporary overlay hide request.
  * Callers MUST always call [release] in a `finally` block; [release] is non-suspending,
@@ -201,21 +229,31 @@ interface RecognitionTaskPort {
  * overlay stuck hidden or prematurely restore another capture's active hide.
  */
 interface ScreenshotHideLease : AutoCloseable {
+    /** Three-state hide outcome distinguishing no-overlay, confirmed-hidden, and hide-failed (R08). */
+    val state: ScreenshotHideState
+
     /**
      * `true` when an attached confirmation overlay is currently hidden on screen and the caller
      * should wait a brief compositor settle delay before capturing the frame.
      */
     val overlayHidden: Boolean
+        get() = state == ScreenshotHideState.HIDDEN
+
+    /** `true` when `screencap` is safe to execute (never `true` on [ScreenshotHideState.HIDE_FAILED]). */
+    val canCapture: Boolean
+        get() = state != ScreenshotHideState.HIDE_FAILED
 
     fun release()
 
     override fun close() = release()
 
     companion object {
-        val NO_OP: ScreenshotHideLease = object : ScreenshotHideLease {
-            override val overlayHidden: Boolean = false
+        private class StaticLease(override val state: ScreenshotHideState) : ScreenshotHideLease {
             override fun release() = Unit
         }
+
+        val NO_OP: ScreenshotHideLease = StaticLease(ScreenshotHideState.NO_OVERLAY)
+        val HIDE_FAILED: ScreenshotHideLease = StaticLease(ScreenshotHideState.HIDE_FAILED)
     }
 }
 
@@ -224,7 +262,7 @@ private class LegacyScreenshotHideLease(
 ) : ScreenshotHideLease {
     private val released = AtomicBoolean(false)
 
-    override val overlayHidden: Boolean = true
+    override val state: ScreenshotHideState = ScreenshotHideState.HIDDEN
 
     override fun release() {
         if (released.compareAndSet(false, true)) {

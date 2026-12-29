@@ -382,7 +382,7 @@ class RootCaptureService : Service() {
             if (autoAllowed(resolvedPkg)) recordResumed(resolvedPkg, event.activity, "navigation")
             return
         }
-        if (initialSeed || !isAwakeAndUnlocked() || !autoEnabled) return
+        if (initialSeed || !isAwakeAndUnlocked() || !autoEnabled || host?.isCapturePausedForRestore() == true) return
         if (!autoAllowed(resolvedPkg)) {
             if (hadActiveProbe) recordResumed(resolvedPkg, event.activity, "foreground_changed")
             return
@@ -433,6 +433,12 @@ class RootCaptureService : Service() {
         RootCaptureServiceGuards.startForegroundCompat(this, GUARD_NOTIFICATION_ID, notification)
     }
 
+    internal suspend fun pauseAndDrainForRestoreInternal() {
+        probeRunner?.cancelAndDrainForRestore(); claims.reset(); bankWatcher?.pauseAndDrainForRestore()
+    }
+    internal suspend fun finishRestoreFenceInternal(succeeded: Boolean, floorMs: Long) {
+        if (succeeded) bankWatcher?.resumeAfterRestoreSuccess(floorMs) else bankWatcher?.resumeAfterRestoreFailure()
+    }
     companion object {
         const val GUARD_CHANNEL_ID = "qingjian_root_capture_guard"
         const val GUARD_NOTIFICATION_ID = 4720
@@ -483,5 +489,7 @@ class RootCaptureService : Service() {
         }
 
         fun diagnostics(): JSONObject = current?.diagnosticsSnapshot() ?: RootCaptureState.emptyDiagnostics()
+        internal suspend fun pauseAndDrainForRestore() { current?.pauseAndDrainForRestoreInternal() }
+        internal suspend fun finishRestoreFence(succeeded: Boolean, floorMs: Long) { current?.finishRestoreFenceInternal(succeeded, floorMs) }
     }
 }

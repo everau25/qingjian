@@ -7,13 +7,18 @@
 package com.evenau25.qingjian.capture
 
 import com.evenau25.qingjian.core.Capture
+import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
+import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
+import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
+import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
 import com.evenau25.qingjian.ocr.RecognitionException
 import kotlinx.coroutines.CancellationException
@@ -225,4 +230,50 @@ internal object CaptureNoticeFormatter {
         ((error as? DomainValidationException)?.message ?: (error as? RecognitionException)?.userMessage)
             ?.trim()?.takeIf { it.isNotEmpty() }
             ?: if (isCommit) COMMIT_FAILED_MESSAGE else DISMISS_FAILED_MESSAGE
+
+    /** Records terminal task state and UI feedback for a Phase-2 [CaptureIngestResult], suppressing stale restore skips. */
+    suspend fun recordCommitIngestOutcome(
+        result: CaptureIngestResult,
+        taskId: Long?,
+        candidate: PendingCaptureCandidate,
+        decisionMeta: String,
+        tasks: RecognitionTaskPort,
+        feedback: CaptureFeedbackPort,
+        nowMs: Long,
+        zone: ZoneId,
+        isStaleGeneration: Boolean,
+    ): Boolean {
+        when (result) {
+            is CaptureIngestResult.Saved -> {
+                val summary = result.summary
+                val isReview = summary.reviewState == TransactionReviewState.REVIEW
+                val status = if (isReview) RecognitionTaskStatus.REVIEW else RecognitionTaskStatus.SUCCEEDED
+                val msg = (if (isReview) "金额待核对 ¥" else "已记账 ¥") + Money.display(summary.amountCents)
+                recordOrMarkTerminalTask(
+                    tasks, taskId, candidate.capture, candidate.bill.direction == Direction.INCOME,
+                    candidate.eventKey, candidate.occurredAtMs, status, msg, summary.transactionId, decisionMeta,
+                )
+                feedback.showSavedFeedback(result)
+                return true
+            }
+            is CaptureIngestResult.DuplicateSkipped -> {
+                val msg = formatIngestDuplicateMessage(result, nowMs, zone)
+                recordOrMarkTerminalTask(
+                    tasks, taskId, candidate.capture, candidate.bill.direction == Direction.INCOME,
+                    candidate.eventKey, candidate.occurredAtMs,
+                    RecognitionTaskStatus.DUPLICATE, msg, result.existing.transactionId, decisionMeta,
+                )
+                if (!result.silentMerge) feedback.showTerminalNotice(msg)
+                return true
+            }
+            is CaptureIngestResult.Skipped -> {
+                val suppressed = result.reason == CaptureGenerationPort.RESTORE_FENCE_MESSAGE || isStaleGeneration
+                if (!suppressed) {
+                    taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.SKIPPED, result.reason, decisionJson = decisionMeta) }
+                    feedback.showTerminalNotice(result.reason)
+                }
+                return !suppressed
+            }
+        }
+    }
 }

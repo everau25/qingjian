@@ -20,6 +20,7 @@ import com.evenau25.qingjian.domain.port.CaptureLedgerPort
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.domain.port.StaleCaptureGenerationException
 import com.evenau25.qingjian.domain.usecase.FullEditCaptureContext
 import com.evenau25.qingjian.domain.usecase.FullEditCommitOutcome
 import com.evenau25.qingjian.domain.usecase.FullEditFollowUpResult
@@ -32,7 +33,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.ZoneId
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -93,7 +96,28 @@ class FullEditHandoffCoordinator internal constructor(
     /** Tracks every handoff whose recognition task has not yet reached a terminal status (decoupled from dedup TTL/relock). */
     private val unfinalizedHandoffs = ConcurrentHashMap<Long, CaptureFullEditHandoff>()
     private val expiryTimers = ConcurrentHashMap<Long, Job>()
+    private val backgroundJobs = Collections.synchronizedSet(HashSet<Job>())
     private val appLocked = AtomicBoolean(false)
+
+    private fun launchBackground(block: suspend CoroutineScope.() -> Unit) {
+        val job = runtimeScope.launch(Dispatchers.IO, block = block)
+        backgroundJobs.add(job)
+        job.invokeOnCompletion { backgroundJobs.remove(job) }
+    }
+
+    /** Cancels timers, clears prefill/handoff state, and drains background jobs without DB replay (R05). */
+    suspend fun resetAndDrainForRestore(drainTimeoutMs: Long = 3_000L) {
+        pendingPrefill.set(null)
+        unfinalizedHandoffs.clear()
+        val timers = expiryTimers.values.toList()
+        expiryTimers.clear()
+        timers.forEach { it.cancel() }
+        val jobs = synchronized(backgroundJobs) { backgroundJobs.toList().also { backgroundJobs.clear() } }
+        jobs.forEach { it.cancel() }
+        if (jobs.isNotEmpty()) {
+            withTimeoutOrNull(drainTimeoutMs) { jobs.forEach { it.join() } }
+        }
+    }
 
     /**
      * Synchronously transitions [dedupToken] from `OVERLAY -> HANDING_OFF` (30s TTL), stages the
@@ -150,7 +174,7 @@ class FullEditHandoffCoordinator internal constructor(
         }
 
         if (taskId != null && taskId > 0L) {
-            runtimeScope.launch(Dispatchers.IO) {
+            launchBackground {
                 if (unfinalizedHandoffs.containsKey(dedupToken)) {
                     runSuspendCatching { tasksProvider().markPendingOverlay(taskId, "已转入完整编辑") }
                     onStateChanged()
@@ -191,12 +215,15 @@ class FullEditHandoffCoordinator internal constructor(
         val settled = pendingOverlayDedup.finishFullEditCancelled(handoff.dedupToken)
         if (removedMeta == null && settled == null) return
         val followUps = settled?.followUps.orEmpty()
-        runtimeScope.launch(Dispatchers.IO) {
+        launchBackground {
             val ledger = ledgerProvider()
             val tasks = tasksProvider()
             if (removedMeta != null) {
                 CaptureNoticeFormatter.guardOverlayRecovery {
-                    ledger.dismissCandidate(handoff.originCandidate.eventKey, handoff.originCandidate.capture.receivedAt)
+                    ledger.dismissCandidate(
+                        handoff.originCandidate.eventKey, handoff.originCandidate.capture.receivedAt,
+                        handoff.originCandidate.captureGeneration,
+                    )
                 }
                 handoff.taskId?.let { id ->
                     CaptureNoticeFormatter.guardOverlayRecovery {
@@ -206,7 +233,9 @@ class FullEditHandoffCoordinator internal constructor(
             }
             for (fu in followUps) {
                 if (fu.samePayment) {
-                    CaptureNoticeFormatter.guardOverlayRecovery { ledger.dismissCandidate(fu.eventKey, fu.capture.receivedAt) }
+                    CaptureNoticeFormatter.guardOverlayRecovery {
+                        ledger.dismissCandidate(fu.eventKey, fu.capture.receivedAt, fu.captureGeneration)
+                    }
                     fu.taskId?.let { id ->
                         CaptureNoticeFormatter.guardOverlayRecovery {
                             tasks.markTerminal(id, RecognitionTaskStatus.DISMISSED, "关联账单已取消，未记账", decisionJson = fu.decisionMeta)
@@ -290,6 +319,10 @@ class FullEditHandoffCoordinator internal constructor(
         } catch (cancel: CancellationException) {
             abandonToken(handoff.dedupToken, handoff.taskId, handoff.decisionMeta, markTaskDismissed = !isSheetStillActive())
             throw cancel
+        } catch (stale: StaleCaptureGenerationException) {
+            unfinalizedHandoffs.remove(handoff.dedupToken)
+            pendingOverlayDedup.finishFullEditAbandoned(handoff.dedupToken)
+            throw stale
         } catch (error: Throwable) {
             if (isSheetStillActive() && !appLocked.get() &&
                 pendingOverlayDedup.revertFullEditCommittingToEditing(handoff.dedupToken, nowMs())
@@ -347,7 +380,9 @@ class FullEditHandoffCoordinator internal constructor(
                 FollowUpAttachmentKind.TRANSFER_PAIR -> {
                     if (finalTx.type == TransactionKind.TRANSFER && finalTx.amountCents == fu.bill.amountCents) {
                         fu.eventKey?.let { key ->
-                            CaptureNoticeFormatter.guardOverlayRecovery { ledger.rememberCaptureEvent(key, fu.capture.receivedAt) }
+                            CaptureNoticeFormatter.guardOverlayRecovery {
+                                ledger.rememberCaptureEvent(key, fu.capture.receivedAt, fu.captureGeneration)
+                            }
                         }
                         CaptureNoticeFormatter.guardOverlayRecovery {
                             CaptureNoticeFormatter.recordOrMarkTerminalTask(
@@ -404,7 +439,7 @@ class FullEditHandoffCoordinator internal constructor(
         val settled = pendingOverlayDedup.finishFullEditAbandoned(dedupToken)
         if (removedMeta == null && settled == null) return
         val followUps = settled?.followUps.orEmpty()
-        runtimeScope.launch(Dispatchers.IO) {
+        launchBackground {
             if (removedMeta != null && taskId != null && taskId > 0L) {
                 CaptureNoticeFormatter.guardOverlayRecovery {
                     tasksProvider().markTerminal(taskId, RecognitionTaskStatus.DISMISSED, "已结束完整编辑", decisionJson = decisionMeta)
@@ -424,7 +459,7 @@ class FullEditHandoffCoordinator internal constructor(
         val taskId = dismissTask?.taskId?.takeIf { it > 0L }
         val decisionMeta = dismissTask?.decisionMeta
         if (followUps.isEmpty() && taskId == null) return
-        runtimeScope.launch(Dispatchers.IO) {
+        launchBackground {
             if (taskId != null) {
                 CaptureNoticeFormatter.guardOverlayRecovery {
                     tasksProvider().markTerminal(taskId, RecognitionTaskStatus.DISMISSED, "已结束完整编辑", decisionJson = decisionMeta)

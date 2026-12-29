@@ -7,17 +7,15 @@
 package com.evenau25.qingjian.root
 
 import com.evenau25.qingjian.capture.CaptureDiagnosticSink
-import com.evenau25.qingjian.capture.CaptureProcessOutcome
-import com.evenau25.qingjian.capture.CaptureProcessor
 import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
-import com.evenau25.qingjian.core.CapturePrivacy
 import com.evenau25.qingjian.core.PaymentApps
 import com.evenau25.qingjian.core.bank.BankNotificationApp
 import com.evenau25.qingjian.core.bank.BankNotificationParseResult
 import com.evenau25.qingjian.core.bank.BankNotificationParser
 import com.evenau25.qingjian.core.bank.ParsedBankNotification
 import com.evenau25.qingjian.diag.ManualDebugRecorder
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -50,7 +48,9 @@ internal class RootBankNotificationWatcher private constructor(
     private val scope: CoroutineScope,
     private val shouldStayActive: () -> Boolean,
     private val isDatabaseAvailable: () -> Boolean,
-    private val ingestNotificationWithAck: suspend (ParsedBankNotification, () -> Boolean) -> Boolean,
+    private val isCapturePaused: () -> Boolean,
+    private val captureGeneration: () -> Long,
+    private val ingestNotificationWithAck: suspend (ParsedBankNotification, Long, () -> Boolean) -> Boolean,
     private val shell: ShellRunner = SuShellRunner,
     private val nowWallMs: () -> Long = System::currentTimeMillis,
     private val debounceMs: Long = DEBOUNCE_MS,
@@ -70,9 +70,12 @@ internal class RootBankNotificationWatcher private constructor(
         wechatDebounceMs: Long = WECHAT_DEBOUNCE_MS,
         wechatCooldownMs: Long = WECHAT_COOLDOWN_MS,
         isDatabaseAvailable: () -> Boolean = { true },
+        isCapturePaused: () -> Boolean = { false },
+        captureGeneration: () -> Long = { 0L },
     ) : this(
         settingsProvider, diagnostics, manualDebugRecorderProvider, scope, shouldStayActive, isDatabaseAvailable,
-        { parsed, allowed -> ingestNotification(parsed, allowed); true },
+        isCapturePaused, captureGeneration,
+        { parsed, _, allowed -> ingestNotification(parsed, allowed); true },
         shell, nowWallMs, debounceMs, wechatDebounceMs, wechatCooldownMs,
     )
 
@@ -88,8 +91,9 @@ internal class RootBankNotificationWatcher private constructor(
         ingestNotification: (suspend (ParsedBankNotification, () -> Boolean) -> Unit)? = null,
     ) : this(
         host::settingsSnapshot, host.diagnostics, { host.manualDebugRecorder }, scope, shouldStayActive,
-        { host.isDatabaseAvailable },
-        ingestNotification?.let { fn -> { parsed, allowed -> fn(parsed, allowed); true } } ?: defaultIngestWithAck(host),
+        { host.isDatabaseAvailable }, host::isCapturePausedForRestore, host::captureGeneration,
+        ingestNotification?.let { fn -> { parsed, _, allowed -> fn(parsed, allowed); true } }
+            ?: RootBankNotificationRestoreFence.defaultIngestWithAck(host),
         shell, nowWallMs, debounceMs, wechatDebounceMs, wechatCooldownMs,
     )
 
@@ -104,6 +108,7 @@ internal class RootBankNotificationWatcher private constructor(
     private val inspectMutexByPkg = ConcurrentHashMap<String, Mutex>()
     private val lastInspectWallByPkg = ConcurrentHashMap<String, Long>()
     private val lineTracker = FoldedNotificationLineTracker(watcherStartedAtMs = nowWallMs())
+    private val restoreFence = RootBankNotificationRestoreFence()
 
     fun seedActiveBaseline(records: List<ActiveNotificationRecord>) {
         lineTracker.seedBaseline(records)
@@ -120,6 +125,7 @@ internal class RootBankNotificationWatcher private constructor(
             lineTracker.onCancel(event.userId, event.packageName, event.notificationId)
             return
         }
+        if (restoreFence.recordIfPaused(event.packageName, isCapturePaused())) return
         if (!isPackageAllowed(event.packageName)) return
 
         val isWechat = event.packageName == PaymentApps.WECHAT
@@ -138,6 +144,48 @@ internal class RootBankNotificationWatcher private constructor(
     }
 
     fun cancelAll() {
+        cancelAllAndCollectJobs()
+    }
+
+    /** Pauses new notification scans and cancels/drains all active package workers before full restore (R05). */
+    suspend fun pauseAndDrainForRestore(drainTimeoutMs: Long = RESTORE_DRAIN_TIMEOUT_MS) {
+        restoreFence.beginPause()
+        lineTracker.bumpGeneration()
+        val jobs = cancelAllAndCollectJobs()
+        if (jobs.isNotEmpty()) {
+            withTimeoutOrNull(drainTimeoutMs) { jobs.forEach { it.join() } }
+        }
+    }
+
+    /** Advances baseline floor after successful restore so pre-restore active notifications never replay (R05). */
+    suspend fun resumeAfterRestoreSuccess(restoreFloorMs: Long) {
+        lineTracker.onRestoreBaselineReset(restoreFloorMs)
+        val dirty = restoreFence.takeDirtyPackages()
+        try {
+            if (shouldStayActive()) {
+                for (pkg in dirty) {
+                    if (pkg in settingsProvider().enabledBankNotifyPackages()) {
+                        runSuspendCatching {
+                            RootBankNotificationRestoreFence.seedPackageBaselineOnly(pkg, shell, lineTracker, DUMP_TIMEOUT_MS)
+                        }
+                    }
+                }
+            }
+        } finally {
+            restoreFence.endPause()
+        }
+    }
+
+    /** Releases restore pause after a failed/rolled-back restore and re-schedules any paused notification scans. */
+    fun resumeAfterRestoreFailure() {
+        val dirty = restoreFence.takeDirtyPackages()
+        restoreFence.endPause()
+        for (pkg in dirty) {
+            if (isPackageAllowed(pkg)) schedulePackageScan(pkg)
+        }
+    }
+
+    private fun cancelAllAndCollectJobs(): List<Job> {
         val jobsToCancel = synchronized(stateLock) {
             val jobs = ArrayList<Job>(packageStates.size)
             for (state in packageStates.values) {
@@ -150,6 +198,7 @@ internal class RootBankNotificationWatcher private constructor(
             jobs
         }
         jobsToCancel.forEach { it.cancel() }
+        return jobsToCancel
     }
 
     private fun schedulePackageScan(packageName: String) {
@@ -246,7 +295,8 @@ internal class RootBankNotificationWatcher private constructor(
     }
 
     private suspend fun inspectPackageNotificationsLocked(packageName: String) {
-        if (!isDatabaseAvailable()) return
+        if (!isPackageAllowed(packageName)) return
+        val captureGen = captureGeneration()
         val isWechat = packageName == PaymentApps.WECHAT
         val isEcommerce = BankNotificationApp.byPackage(packageName)?.isEcommerceNotify == true
         val startMs = nowWallMs()
@@ -304,11 +354,13 @@ internal class RootBankNotificationWatcher private constructor(
         }
         lineTracker.reconcilePackage(packageName, activeKeys)
         val now = nowWallMs()
+        val restoreFloorMs = lineTracker.restoreBaselineFloorMs()
 
         for (record in records) {
             val bodies = record.expandedBodies()
             if (bodies.isEmpty()) continue
-            if (record.postTimeMs > 0L && (now - record.postTimeMs) > FRESH_NOTIFICATION_WINDOW_MS) {
+            val isPreRestore = restoreFloorMs > 0L && record.postTimeMs in 1L..restoreFloorMs
+            if ((record.postTimeMs > 0L && (now - record.postTimeMs) > FRESH_NOTIFICATION_WINDOW_MS) || isPreRestore) {
                 lineTracker.seedStaleRecord(record, bodies, scanGen)
                 continue
             }
@@ -319,7 +371,7 @@ internal class RootBankNotificationWatcher private constructor(
             }
             for (delta in plan.deltaLines) {
                 currentCoroutineContext().ensureActive()
-                if (!isPackageAllowed(packageName)) return
+                if (!isPackageAllowed(packageName) || captureGeneration() != captureGen) return
 
                 val body = delta.body
                 val result = BankNotificationParser.parse(
@@ -369,7 +421,9 @@ internal class RootBankNotificationWatcher private constructor(
                 )
 
                 val ingested = try {
-                    ingestNotificationWithAck(parsed) { isPackageAllowed(packageName) }
+                    ingestNotificationWithAck(parsed, captureGen) {
+                        isPackageAllowed(packageName) && captureGeneration() == captureGen
+                    }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (error: Exception) {
@@ -383,7 +437,7 @@ internal class RootBankNotificationWatcher private constructor(
                     )
                     false
                 }
-                if (ingested && isDatabaseAvailable()) {
+                if (ingested && isDatabaseAvailable() && !restoreFence.isPaused && captureGeneration() == captureGen) {
                     plan.commitLine(delta)
                 }
             }
@@ -391,7 +445,8 @@ internal class RootBankNotificationWatcher private constructor(
     }
 
     private fun isPackageAllowed(packageName: String): Boolean =
-        isDatabaseAvailable() && shouldStayActive() && packageName in settingsProvider().enabledBankNotifyPackages()
+        !restoreFence.isPaused && !isCapturePaused() && isDatabaseAvailable() &&
+            shouldStayActive() && packageName in settingsProvider().enabledBankNotifyPackages()
 
     private fun computeDelayMs(packageName: String, isWechat: Boolean): Long {
         if (isWechat) {
@@ -416,31 +471,9 @@ internal class RootBankNotificationWatcher private constructor(
         private const val ECOMMERCE_DEBOUNCE_MS = 1_000L
         private const val ECOMMERCE_COOLDOWN_MS = 2_000L
         private const val DUMP_TIMEOUT_MS = 3_500L
+        private const val RESTORE_DRAIN_TIMEOUT_MS = 3_000L
         private const val FRESH_NOTIFICATION_WINDOW_MS = 5 * 60_000L
 
-        private fun defaultIngestWithAck(
-            host: CaptureRuntimeHost,
-        ): suspend (ParsedBankNotification, () -> Boolean) -> Boolean {
-            val processor = CaptureProcessor(host)
-            return { parsed, allowed ->
-                if (!host.isDatabaseAvailable) {
-                    false
-                } else {
-                    when (val outcome = processor.processBankNotification(parsed = parsed, allowed = allowed)) {
-                        is CaptureProcessOutcome.Skipped ->
-                            outcome.reason != CaptureProcessor.DATABASE_UNAVAILABLE_MESSAGE &&
-                                outcome.reason != CaptureProcessor.NOTIFY_DISABLED_MESSAGE
-                        else -> host.isDatabaseAvailable
-                    }
-                }
-            }
-        }
-
-        /**
-         * Records a bank/wallet/SMS notification parse outcome into [ManualDebugRecorder] AFTER
-         * [BankNotificationParser.parse] has already consumed the unmodified notification text.
-         * Sensitive bank/SMS packages and OTP/auth texts always drop `rawLines` (`isSensitive=true`).
-         */
         internal fun recordDebugNotificationParse(
             recorder: ManualDebugRecorder?,
             packageName: String,
@@ -448,38 +481,8 @@ internal class RootBankNotificationWatcher private constructor(
             body: String,
             result: BankNotificationParseResult,
             durationMs: Long,
-        ) {
-            if (recorder == null || !recorder.isRecording) return
-            val rawLines = listOf(title, body).filter(String::isNotBlank)
-            val isSensitive = CapturePrivacy.isSensitiveForDebug(
-                pkg = packageName,
-                activity = "",
-                texts = rawLines,
-            )
-            val parsed = result.parsed
-            if (parsed == null) {
-                recorder.record(
-                    kind = "bank_notify_parse",
-                    pkg = packageName,
-                    outcome = "ignored",
-                    reason = result.reason,
-                    durationMs = durationMs,
-                    rawLines = if (isSensitive) emptyList() else rawLines,
-                    isSensitive = isSensitive,
-                    liveHint = if (isSensitive) "通知跳过 · 敏感已脱敏" else "通知跳过 · ${result.reason}",
-                )
-            } else {
-                recorder.record(
-                    kind = "bank_notify_parse",
-                    pkg = packageName,
-                    outcome = "matched",
-                    reason = "${parsed.bankId} ${parsed.direction.name} hasTail=${parsed.cardTail != null}",
-                    durationMs = durationMs,
-                    rawLines = if (isSensitive) emptyList() else rawLines,
-                    isSensitive = isSensitive,
-                    liveHint = "${parsed.bankId} 命中通知",
-                )
-            }
-        }
+        ) = RootBankNotificationRestoreFence.recordDebugNotificationParse(
+            recorder, packageName, title, body, result, durationMs,
+        )
     }
 }

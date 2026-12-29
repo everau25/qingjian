@@ -16,8 +16,26 @@ import android.graphics.drawable.Drawable
 import android.view.View
 import android.widget.FrameLayout
 import androidx.test.core.app.ApplicationProvider
+import android.content.Intent
 import com.evenau25.qingjian.R
+import com.evenau25.qingjian.capture.AlarmRescheduleCallback
+import com.evenau25.qingjian.capture.CaptureDiagnosticSink
+import com.evenau25.qingjian.capture.CaptureRuntimeHost
+import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
+import com.evenau25.qingjian.capture.PaymentRecognitionQueue
 import com.evenau25.qingjian.capture.RecognitionLiveUpdate
+import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
+import com.evenau25.qingjian.domain.port.CaptureLedgerPort
+import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.ocr.OcrClient
+import com.evenau25.qingjian.root.CapturedFrame
+import com.evenau25.qingjian.root.FrameFingerprint
+import com.evenau25.qingjian.root.RootCaptureProbeHelpers
+import com.evenau25.qingjian.root.RootCaptureState
+import com.evenau25.qingjian.root.RootCommandResult
+import com.evenau25.qingjian.root.RootHealthWatchdog
+import com.evenau25.qingjian.root.ShellRunner
+import java.util.concurrent.atomic.AtomicInteger
 import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.ParsedBill
@@ -32,6 +50,7 @@ import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.ScreenshotHideLease
+import com.evenau25.qingjian.domain.port.ScreenshotHideState
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.longs.shouldBeGreaterThan
@@ -633,6 +652,169 @@ class OverlayScreenshotHideRecoveryTest {
                 overlay2.inspectRootView().shouldNotBeNull().visibility shouldBe View.VISIBLE
                 overlay2.inspectCountdown().hiddenForScreenshot.shouldBeFalse()
                 controller.dismissImmediate(notifyDismiss = false)
+                ShadowLooper.idleMainLooper()
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `R08 main thread blocked 350ms skips screencap with zero invocations while no-overlay and fast-hide capture once`(): Unit =
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val controller = buildController(scope)
+                val host = object : CaptureRuntimeHost {
+                    override val applicationScope: CoroutineScope = scope
+                    override val captureLedger: CaptureLedgerPort get() = error("unused")
+                    override val recognitionTasks: RecognitionTaskPort get() = error("unused")
+                    override val captureFeedback: CaptureFeedbackPort = controller
+                    override val ocrClient: OcrClient get() = error("unused")
+                    override val captureQueue: PaymentRecognitionQueue get() = error("unused")
+                    override val rootHealthWatchdog: RootHealthWatchdog get() = error("unused")
+                    override val liveUpdate: RecognitionLiveUpdate get() = error("unused")
+                    override val alarmRescheduler: AlarmRescheduleCallback = AlarmRescheduleCallback {}
+                    override val diagnostics: CaptureDiagnosticSink = CaptureDiagnosticSink.NoOp
+                    override val taskRecovery = CompletableDeferred(Unit)
+                    override fun settingsSnapshot(): CaptureSettingsSnapshot = CaptureSettingsSnapshot.DISABLED
+                    override fun createMainActivityIntent(): Intent = Intent()
+                    override fun createEditTransactionIntent(transactionId: Long): Intent = Intent()
+                    override fun createRootCenterIntent(): Intent = Intent()
+                }
+                val unusedShell = object : ShellRunner {
+                    override suspend fun run(command: String, timeoutMs: Long) = RootCommandResult(-1, "", "")
+                }
+                val dummyFrame = CapturedFrame.Png(byteArrayOf(7, 8, 9), FrameFingerprint(size = 3, crc32 = 1L, adler32 = 2L))
+                val screencapCount = AtomicInteger(0)
+
+                // 1. No overlay mounted -> normal capture executes exactly once!
+                val noOverlayFrame = awaitWithResponsiveMainLooper(
+                    async(Dispatchers.IO) {
+                        RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                            host = host,
+                            shell = unusedShell,
+                            state = RootCaptureState(),
+                            overlaySettleDelayMs = 20L,
+                        ) {
+                            screencapCount.incrementAndGet()
+                            dummyFrame
+                        }
+                    },
+                )
+                noOverlayFrame shouldBe dummyFrame
+                screencapCount.get() shouldBe 1
+
+                // 2. Mount visible auto-countdown overlay -> fast hide captures once while INVISIBLE and restores VISIBLE + countdown!
+                controller.showPendingOverlay(
+                    taskId = 70L,
+                    candidate = candidate(70L, "瑞幸咖啡", 2850L),
+                    countdownSec = 5,
+                    onCommit = {},
+                    onDismiss = {},
+                    onHandoffToFullEdit = {},
+                )
+                val overlay1 = awaitOverlayMounted(controller)
+                val root1 = overlay1.inspectRootView().shouldNotBeNull()
+                root1.visibility shouldBe View.VISIBLE
+
+                var visibilityDuringCapture = -1
+                val fastHideFrame = awaitWithResponsiveMainLooper(
+                    async(Dispatchers.IO) {
+                        RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                            host = host,
+                            shell = unusedShell,
+                            state = RootCaptureState(),
+                            overlaySettleDelayMs = 20L,
+                        ) {
+                            visibilityDuringCapture = root1.visibility
+                            screencapCount.incrementAndGet()
+                            dummyFrame
+                        }
+                    },
+                )
+                fastHideFrame shouldBe dummyFrame
+                visibilityDuringCapture shouldBe View.INVISIBLE
+                screencapCount.get() shouldBe 2
+                ShadowLooper.idleMainLooper()
+                root1.visibility shouldBe View.VISIBLE
+                overlay1.inspectCountdown().remainingMs shouldBeGreaterThan 0L
+
+                // 3. Main thread stalled 350ms (>300ms hide wait timeout) with overlay visible -> MUST skip screencap (0 calls)!
+                val stalledCapture = async(Dispatchers.IO) {
+                    RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                        host = host,
+                        shell = unusedShell,
+                        state = RootCaptureState(),
+                        overlaySettleDelayMs = 20L,
+                    ) {
+                        screencapCount.incrementAndGet()
+                        dummyFrame
+                    }
+                }
+                Thread.sleep(350L)
+                val stalledFrame = stalledCapture.await()
+                (stalledFrame == null).shouldBeTrue()
+                screencapCount.get() shouldBe 2 // Strictly 0 new screencap invocations during stall!
+
+                ShadowLooper.idleMainLooper()
+                root1.visibility shouldBe View.VISIBLE
+                overlay1.isTemporarilyHidden.shouldBeFalse()
+
+                // 4. Explicit 3-state lease checks: NO_OVERLAY / HIDDEN / HIDE_FAILED + concurrent leases + card replacement!
+                val leaseHidden1 = awaitWithResponsiveMainLooper(async(Dispatchers.IO) { controller.acquireScreenshotHideLease() })
+                leaseHidden1.state shouldBe ScreenshotHideState.HIDDEN
+                leaseHidden1.canCapture.shouldBeTrue()
+                root1.visibility shouldBe View.INVISIBLE
+
+                // Replacing card while hidden keeps replacement INVISIBLE; concurrent lease2 also gets HIDDEN.
+                controller.showPendingOverlay(
+                    taskId = 71L,
+                    candidate = candidate(71L, "星巴克", 3600L),
+                    countdownSec = 5,
+                    onCommit = {},
+                    onDismiss = {},
+                    onHandoffToFullEdit = {},
+                )
+                val overlay2 = awaitOverlayMounted(controller, previous = overlay1)
+                val root2 = overlay2.inspectRootView().shouldNotBeNull()
+                root2.visibility shouldBe View.INVISIBLE
+
+                val leaseHidden2 = awaitWithResponsiveMainLooper(async(Dispatchers.IO) { controller.acquireScreenshotHideLease() })
+                leaseHidden2.state shouldBe ScreenshotHideState.HIDDEN
+                leaseHidden1.release()
+                ShadowLooper.idleMainLooper()
+                root2.visibility shouldBe View.INVISIBLE // lease2 still active!
+
+                // Timed-out 3rd capture returns HIDE_FAILED & invokes screencap 0 times WITHOUT breaking lease2!
+                val stalledConcurrent = async(Dispatchers.IO) {
+                    RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                        host = host,
+                        shell = unusedShell,
+                        state = RootCaptureState(),
+                        overlaySettleDelayMs = 20L,
+                    ) {
+                        screencapCount.incrementAndGet()
+                        dummyFrame
+                    }
+                }
+                Thread.sleep(350L)
+                (stalledConcurrent.await() == null).shouldBeTrue()
+                screencapCount.get() shouldBe 2
+                ShadowLooper.idleMainLooper()
+                root2.visibility shouldBe View.INVISIBLE
+
+                // Final lease release restores overlay2 VISIBLE!
+                leaseHidden2.release()
+                ShadowLooper.idleMainLooper()
+                root2.visibility shouldBe View.VISIBLE
+
+                // After dismiss, acquire returns NO_OVERLAY with canCapture=true and captures normally.
+                controller.dismissImmediate(notifyDismiss = false)
+                ShadowLooper.idleMainLooper()
+                val leaseNoOverlay = awaitWithResponsiveMainLooper(async(Dispatchers.IO) { controller.acquireScreenshotHideLease() })
+                leaseNoOverlay.state shouldBe ScreenshotHideState.NO_OVERLAY
+                leaseNoOverlay.canCapture.shouldBeTrue()
+                leaseNoOverlay.release()
                 ShadowLooper.idleMainLooper()
             } finally {
                 scope.cancel()

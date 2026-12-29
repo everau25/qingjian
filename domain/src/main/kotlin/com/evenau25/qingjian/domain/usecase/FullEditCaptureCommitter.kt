@@ -27,9 +27,11 @@ import com.evenau25.qingjian.domain.model.TransactionSource
 import com.evenau25.qingjian.domain.model.toTransactionSource
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CaptureEventRepositoryPort
+import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.IdentityRepositoryPort
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
+import com.evenau25.qingjian.domain.port.StaleCaptureGenerationException
 import com.evenau25.qingjian.domain.port.TransactionRepositoryPort
 import com.evenau25.qingjian.domain.port.TransactionRunner
 import com.evenau25.qingjian.domain.util.runSuspendCatching
@@ -50,6 +52,7 @@ internal class FullEditCaptureCommitter(
     private val dedupResolver: CaptureDedupResolver,
     private val merchantSupport: CaptureMerchantSupport,
     private val clock: ClockPort,
+    private val captureGenerationPort: CaptureGenerationPort = CaptureGenerationPort.Unfenced,
 ) {
     private data class ExistingMatch(val tx: Transaction, val forwardDiscountActualCents: Long? = null, val forwardDiscountCents: Long? = null)
     private data class DedupLookupContext(val accountsById: Map<Long, Account>, val bankConfirmedIds: Set<Long>, val explicitWalletIds: Set<Long>)
@@ -60,6 +63,9 @@ internal class FullEditCaptureCommitter(
     ): FullEditCommitOutcome {
         val origin = context.originCandidate
         val outcome = txRunner.inTransaction {
+            if (captureGenerationPort.isGenerationStale(origin.captureGeneration)) {
+                throw StaleCaptureGenerationException(origin.captureGeneration, captureGenerationPort.currentGeneration())
+            }
             val match = findMatchingExistingInTx(draft, context)
             if (match != null) {
                 reconcileExistingInTx(draft, context, match)
@@ -110,6 +116,9 @@ internal class FullEditCaptureCommitter(
         bill: ParsedBill,
         eventKey: String?,
     ): FullEditFollowUpResult? = txRunner.inTransaction {
+        if (captureGenerationPort.isGenerationStale(context.originCandidate.captureGeneration)) {
+            return@inTransaction null
+        }
         val existing = txRepo.getById(savedTxId) ?: return@inTransaction null
         val markers = dedupResolver.loadPersistedMarkers(listOf(existing))
         val alreadyConfirmedBefore = markers.bankConfirmedIds

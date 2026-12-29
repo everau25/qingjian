@@ -18,6 +18,7 @@ import com.evenau25.qingjian.ocr.OcrClient
 import com.evenau25.qingjian.root.RootHealthWatchdog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 
 /** Callback invoked by `RootBootRestoreReceiver` after reboot or package update to restore alarms. */
 fun interface AlarmRescheduleCallback {
@@ -125,6 +126,12 @@ interface CaptureRuntimeHost {
     suspend fun cleanupTerminalTaskImage(taskId: Long) {}
 
     fun autoGeneration(packageName: String): Long = 0L
+
+    fun captureGeneration(): Long = 0L
+
+    fun isCapturePausedForRestore(): Boolean = false
+
+    fun trackCaptureSettlementJob(job: Job) {}
 
     fun onCaptureStateChanged() {}
 

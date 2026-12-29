@@ -18,6 +18,7 @@ import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.toTransactionSource
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CaptureEventRepositoryPort
+import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CaptureLedgerPort
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
@@ -58,44 +59,36 @@ class CapturePipelineUseCase(
     private val clock: ClockPort = SystemClockPort,
     private val merchantRuleRepo: MerchantRuleRepositoryPort? = null,
     private val trashRepo: TrashedTransactionRepositoryPort? = null,
+    private val captureGenerationPort: CaptureGenerationPort = CaptureGenerationPort.Unfenced,
 ) : CaptureLedgerPort {
 
-    private val merchantSupport = CaptureMerchantSupport(
-        accountRepo = accountRepo,
-        categoryRepo = categoryRepo,
-        clock = clock,
-        merchantRuleRepo = merchantRuleRepo,
-    )
+    private val merchantSupport = CaptureMerchantSupport(accountRepo, categoryRepo, clock, merchantRuleRepo)
 
     private val dedupResolver = CaptureDedupResolver(
-        txRunner = txRunner,
-        accountRepo = accountRepo,
-        categoryRepo = categoryRepo,
-        channelDefaultRepo = channelDefaultRepo,
-        txRepo = txRepo,
-        identityRepo = identityRepo,
-        captureEventRepo = captureEventRepo,
-        commitTransaction = commitTransaction,
-        clock = clock,
+        txRunner, accountRepo, categoryRepo, channelDefaultRepo,
+        txRepo, identityRepo, captureEventRepo, commitTransaction, clock,
     )
 
     private val fullEditCommitter = FullEditCaptureCommitter(
-        txRunner = txRunner,
-        accountRepo = accountRepo,
-        txRepo = txRepo,
-        identityRepo = identityRepo,
-        captureEventRepo = captureEventRepo,
-        commitTransaction = commitTransaction,
-        dedupResolver = dedupResolver,
-        merchantSupport = merchantSupport,
-        clock = clock,
+        txRunner, accountRepo, txRepo, identityRepo, captureEventRepo, commitTransaction,
+        dedupResolver, merchantSupport, clock, captureGenerationPort,
     )
+
+    fun clearInMemoryDedupCaches() = dedupResolver.clearInMemoryCaches()
 
     override suspend fun hasCaptureEvent(eventKey: String): Boolean =
         captureEventRepo.exists(eventKey)
 
     override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long) {
         captureEventRepo.remember(eventKey, receivedAtMs)
+    }
+
+    override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long, expectedGeneration: Long) {
+        txRunner.inTransaction {
+            if (!captureGenerationPort.isGenerationStale(expectedGeneration)) {
+                captureEventRepo.remember(eventKey, receivedAtMs)
+            }
+        }
     }
 
     override suspend fun findSummary(transactionId: Long): CapturedTxSummary? =
@@ -106,7 +99,20 @@ class CapturePipelineUseCase(
         bill: ParsedBill,
         eventKey: String?,
         requireReview: Boolean,
+    ): CapturePrepOutcome = prepareCandidate(
+        capture, bill, eventKey, requireReview, captureGenerationPort.currentGeneration(),
+    )
+
+    override suspend fun prepareCandidate(
+        capture: Capture,
+        bill: ParsedBill,
+        eventKey: String?,
+        requireReview: Boolean,
+        expectedGeneration: Long,
     ): CapturePrepOutcome {
+        if (captureGenerationPort.isGenerationStale(expectedGeneration)) {
+            return CapturePrepOutcome.Skipped(CaptureGenerationPort.RESTORE_FENCE_MESSAGE)
+        }
         if (eventKey != null && captureEventRepo.exists(eventKey)) {
             return CapturePrepOutcome.Ignored
         }
@@ -123,20 +129,20 @@ class CapturePipelineUseCase(
 
         val identities = TransactionIdentities.from(capture, bill)
         if (refund != null) {
-            return CapturePipelineSupport.prepareRefundCandidate(
-                capture = capture,
-                bill = bill,
-                refund = refund,
-                identities = identities,
-                eventKey = eventKey,
-                requireReview = requireReview,
-                identityRepo = identityRepo,
-                txRepo = txRepo,
-                categoryRepo = categoryRepo,
-                accountRepo = accountRepo,
-                channelDefaultRepo = channelDefaultRepo,
-                captureEventRepo = captureEventRepo,
+            val refundOutcome = CapturePipelineSupport.prepareRefundCandidate(
+                capture, bill, refund, identities, eventKey, requireReview,
+                identityRepo, txRepo, categoryRepo, accountRepo, channelDefaultRepo, captureEventRepo,
+                runFencedWriteInTx = { write ->
+                    txRunner.inTransaction {
+                        if (captureGenerationPort.isGenerationStale(expectedGeneration)) false else { write(); true }
+                    }
+                },
             )
+            return if (refundOutcome is CapturePrepOutcome.Ready) {
+                refundOutcome.copy(candidate = refundOutcome.candidate.copy(captureGeneration = expectedGeneration))
+            } else {
+                refundOutcome
+            }
         }
 
         val amountCents = bill.amountCents
@@ -156,6 +162,7 @@ class CapturePipelineUseCase(
                 alreadyInTransaction = false,
                 persistSimpleDuplicateSideEffects = false,
                 exactDupMissingSummaryReason = "检测到重复账单",
+                beforeWriteInTx = { !captureGenerationPort.isGenerationStale(expectedGeneration) },
             )
         ) {
             is DedupCheckResult.Duplicate -> return check.toPrepOutcome()
@@ -198,6 +205,7 @@ class CapturePipelineUseCase(
                 identities = identities,
                 eventKey = eventKey,
                 alreadyInTransaction = false,
+                beforeWriteInTx = { !captureGenerationPort.isGenerationStale(expectedGeneration) },
             )
         ) {
             is TransferCheckResult.Merged -> return CapturePrepOutcome.DuplicateSkipped(
@@ -246,6 +254,7 @@ class CapturePipelineUseCase(
                 duplicateOfId = possibleDupId,
                 identities = identities,
                 discountCents = candidateDiscount,
+                captureGeneration = expectedGeneration,
             ),
         )
     }
@@ -254,6 +263,9 @@ class CapturePipelineUseCase(
         candidate: PendingCaptureCandidate,
         overrides: CaptureUserOverrides?,
     ): CaptureIngestResult = txRunner.inTransaction {
+        if (captureGenerationPort.isGenerationStale(candidate.captureGeneration)) {
+            return@inTransaction CaptureIngestResult.Skipped(CaptureGenerationPort.RESTORE_FENCE_MESSAGE)
+        }
         if (candidate.eventKey != null && captureEventRepo.exists(candidate.eventKey)) {
             return@inTransaction CaptureIngestResult.Skipped("识别事件已处理")
         }
@@ -419,6 +431,12 @@ class CapturePipelineUseCase(
     override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long) {
         if (!eventKey.isNullOrBlank()) {
             captureEventRepo.remember(eventKey, receivedAtMs)
+        }
+    }
+
+    override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long, expectedGeneration: Long) {
+        if (!eventKey.isNullOrBlank()) {
+            rememberCaptureEvent(eventKey, receivedAtMs, expectedGeneration)
         }
     }
 

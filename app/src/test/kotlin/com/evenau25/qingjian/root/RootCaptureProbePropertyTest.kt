@@ -26,6 +26,7 @@ import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
 import com.evenau25.qingjian.domain.port.ScreenshotHideLease
+import com.evenau25.qingjian.domain.port.ScreenshotHideState
 import com.evenau25.qingjian.ocr.OcrClient
 import com.evenau25.qingjian.pbt.runBugProperty
 import io.kotest.assertions.throwables.shouldThrow
@@ -537,7 +538,7 @@ class RootCaptureProbePropertyTest {
             }
 
             fun makeFeedback(
-                overlayHidden: Boolean,
+                leaseState: ScreenshotHideState,
                 events: MutableList<String>,
                 onAcquire: suspend () -> Unit = {},
             ): CaptureFeedbackPort = object : CaptureFeedbackPort {
@@ -554,10 +555,10 @@ class RootCaptureProbePropertyTest {
                 override fun showTerminalNotice(message: String) = Unit
                 override fun setOverlayHiddenForScreenshot(hidden: Boolean): Boolean = false
                 override suspend fun acquireScreenshotHideLease(): ScreenshotHideLease {
-                    events.add("acquire:$overlayHidden")
+                    events.add("acquire:${leaseState == ScreenshotHideState.HIDDEN}")
                     onAcquire()
                     return object : ScreenshotHideLease {
-                        override val overlayHidden: Boolean = overlayHidden
+                        override val state: ScreenshotHideState = leaseState
                         override fun release() {
                             events.add("release")
                         }
@@ -570,7 +571,7 @@ class RootCaptureProbePropertyTest {
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 try {
                     val events = ArrayList<String>()
-                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = true, events)) { events.add("pill:$it") }
+                    val host = testCaptureHost(scope, makeFeedback(ScreenshotHideState.HIDDEN, events)) { events.add("pill:$it") }
                     val t0 = System.currentTimeMillis()
                     val frame = RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
                         host = host,
@@ -590,12 +591,12 @@ class RootCaptureProbePropertyTest {
                 }
             }
 
-            // 2. No-overlay path (`overlayHidden = false`): skips settle delay yet STILL releases lease!
+            // 2. No-overlay path (`NO_OVERLAY`): skips settle delay yet STILL releases lease!
             run {
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 try {
                     val events = ArrayList<String>()
-                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = false, events)) { events.add("pill:$it") }
+                    val host = testCaptureHost(scope, makeFeedback(ScreenshotHideState.NO_OVERLAY, events)) { events.add("pill:$it") }
                     val t0 = System.currentTimeMillis()
                     val frame = RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
                         host = host,
@@ -621,7 +622,7 @@ class RootCaptureProbePropertyTest {
                 try {
                     val events = ArrayList<String>()
                     val pillHidden = CompletableDeferred<Unit>()
-                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = true, events)) {
+                    val host = testCaptureHost(scope, makeFeedback(ScreenshotHideState.HIDDEN, events)) {
                         events.add("pill:$it")
                         if (it) pillHidden.complete(Unit)
                     }
@@ -657,7 +658,7 @@ class RootCaptureProbePropertyTest {
                 try {
                     val events = ArrayList<String>()
                     val enteredCapture = CompletableDeferred<Unit>()
-                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = false, events)) { events.add("pill:$it") }
+                    val host = testCaptureHost(scope, makeFeedback(ScreenshotHideState.NO_OVERLAY, events)) { events.add("pill:$it") }
                     var caughtCancel = false
                     val job = scope.launch {
                         try {
@@ -691,7 +692,7 @@ class RootCaptureProbePropertyTest {
                 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                 try {
                     val events = ArrayList<String>()
-                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = true, events)) { hidden ->
+                    val host = testCaptureHost(scope, makeFeedback(ScreenshotHideState.HIDDEN, events)) { hidden ->
                         events.add("pill:$hidden")
                         throw IllegalStateException("synthetic pill error ($hidden)")
                     }
@@ -704,6 +705,31 @@ class RootCaptureProbePropertyTest {
                         ) { dummyFrame }
                     }
                     events shouldBe listOf("acquire:true", "pill:true", "pill:false", "release")
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // 6 (R08). HIDE_FAILED skips screencap, skips debug pill toggle & settle delay, and STILL calls release() in finally!
+            run {
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val events = ArrayList<String>()
+                    val host = testCaptureHost(scope, makeFeedback(ScreenshotHideState.HIDE_FAILED, events)) { events.add("pill:$it") }
+                    val t0 = System.currentTimeMillis()
+                    val attempt = captureScreenFrameAttemptWithOverlaysHidden(
+                        host = host,
+                        shell = unusedShell,
+                        state = RootCaptureState(),
+                        overlaySettleDelayMs = 500L,
+                    ) {
+                        events.add("capture")
+                        dummyFrame
+                    }
+                    val elapsed = System.currentTimeMillis() - t0
+                    attempt shouldBe ScreenCaptureAttempt.HideFailed
+                    (elapsed < 250L).shouldBeTrue()
+                    events shouldBe listOf("acquire:false", "release")
                 } finally {
                     scope.cancel()
                 }

@@ -20,6 +20,8 @@ import com.evenau25.qingjian.capture.NotificationUndoAccess
 import com.evenau25.qingjian.capture.PaymentRecognitionQueue
 import com.evenau25.qingjian.capture.PendingOverlayDedupCoordinator
 import com.evenau25.qingjian.capture.RecognitionLiveUpdate
+import com.evenau25.qingjian.capture.RestoreCaptureCoordinator
+import com.evenau25.qingjian.capture.createAppRestoreCaptureCoordinator
 import com.evenau25.qingjian.capture.evaluateHostNotificationUndoAccess
 import com.evenau25.qingjian.capture.isHostNotificationUndoActionAllowed
 import com.evenau25.qingjian.data.AndroidClockPort
@@ -52,6 +54,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -110,11 +113,7 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
     private var activeTaskRecovery: Deferred<Unit> = CompletableDeferred(Unit)
 
     private val dbOpenCoordinator = AsyncDatabaseOpenCoordinator.forDataOpen(
-        openAction = {
-            withContext(Dispatchers.IO) {
-                QingJianDataLayer.openGuarded(this@QingJianApp, preferencesRepository)
-            }
-        },
+        openAction = { withContext(Dispatchers.IO) { QingJianDataLayer.openGuarded(this@QingJianApp, preferencesRepository, captureGenerationPort = restoreCaptureCoordinator) } },
         onReady = ::bindReadyDataLayer,
     )
 
@@ -156,6 +155,9 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         private set
 
     override lateinit var captureQueue: PaymentRecognitionQueue
+        private set
+
+    lateinit var restoreCaptureCoordinator: RestoreCaptureCoordinator
         private set
 
     override val alarmRescheduler: AlarmRescheduleCallback = AlarmRescheduleCallback {
@@ -221,6 +223,7 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         relockTracker.addRelockListener { reason -> fullEditHandoff.onAppRelocked(includeHandingOff = reason != RelockReason.BACKGROUND_TIMEOUT) }
         overlayController = buildOverlayController()
         captureQueue = PaymentRecognitionQueue(this) { isDatabaseAvailable && RootPrivilegeManager.isRootEverAuthorized(this) }
+        restoreCaptureCoordinator = createAppRestoreCaptureCoordinator(this)
         activeTaskRecovery = CompletableDeferred()
 
         openDatabaseAsync(forceRetry = false)
@@ -370,8 +373,10 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         return manualDebugRecorder.stop(reason = reason)
     }
 
-    override fun autoGeneration(packageName: String): Long =
-        globalAutoGen.get() + (pkgAutoGen[packageName]?.get() ?: 0L)
+    override fun autoGeneration(packageName: String): Long = globalAutoGen.get() + (pkgAutoGen[packageName]?.get() ?: 0L)
+    override fun captureGeneration(): Long = if (::restoreCaptureCoordinator.isInitialized) restoreCaptureCoordinator.currentGeneration() else 0L
+    override fun isCapturePausedForRestore(): Boolean = ::restoreCaptureCoordinator.isInitialized && restoreCaptureCoordinator.isCapturePaused()
+    override fun trackCaptureSettlementJob(job: Job) { if (::restoreCaptureCoordinator.isInitialized) restoreCaptureCoordinator.trackSettlementJob(job) }
 
     override fun onCaptureStateChanged() {
         _captureRevision.value = _captureRevision.value + 1L

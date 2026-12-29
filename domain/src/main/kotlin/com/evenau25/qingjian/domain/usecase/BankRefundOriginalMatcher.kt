@@ -21,6 +21,7 @@ import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CaptureEventRepositoryPort
+import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
@@ -318,6 +319,7 @@ internal object BankRefundOriginalMatcher {
         accountRepo: AccountRepositoryPort,
         channelDefaultRepo: ChannelDefaultRepositoryPort? = null,
         captureEventRepo: CaptureEventRepositoryPort? = null,
+        runFencedWriteInTx: suspend (suspend () -> Unit) -> Boolean = { block -> block(); true },
     ): CapturePrepOutcome {
         if (refund.originalAmountCents !in 1L..Money.MAX_CENTS ||
             refund.refundedCents !in 1L..refund.originalAmountCents
@@ -337,14 +339,15 @@ internal object BankRefundOriginalMatcher {
             ) {
                 NotificationRefundMatchResult.NotFound -> return CapturePrepOutcome.Skipped("未找到对应的原支出账单")
                 is NotificationRefundMatchResult.Duplicate -> {
-                    if (match.markBankConfirmed) {
-                        CapturePipelineSupport.mergeIdentitiesSafely(
-                            txId = match.existing.id,
-                            incoming = listOf(CaptureDedupMarkerSupport.BANK_CONFIRMED_IDENTITY),
-                            identityRepo = identityRepo,
-                        )
+                    val applied = runFencedWriteInTx {
+                        if (match.markBankConfirmed) {
+                            CapturePipelineSupport.mergeIdentitiesSafely(
+                                match.existing.id, listOf(CaptureDedupMarkerSupport.BANK_CONFIRMED_IDENTITY), identityRepo,
+                            )
+                        }
+                        eventKey?.let { captureEventRepo?.remember(it, capture.receivedAt) }
                     }
-                    eventKey?.let { captureEventRepo?.remember(it, capture.receivedAt) }
+                    if (!applied) return CapturePrepOutcome.Skipped(CaptureGenerationPort.RESTORE_FENCE_MESSAGE)
                     return CapturePrepOutcome.DuplicateSkipped(
                         existing = CapturePipelineSupport.buildSummary(match.existing, categoryRepo, accountRepo),
                         silentMerge = match.silentMerge,
@@ -382,7 +385,8 @@ internal object BankRefundOriginalMatcher {
         }
         if (existingSum + delta > orig.amountCents) {
             if (isNotifyRefund) {
-                eventKey?.let { captureEventRepo?.remember(it, capture.receivedAt) }
+                val applied = runFencedWriteInTx { eventKey?.let { captureEventRepo?.remember(it, capture.receivedAt) } }
+                if (!applied) return CapturePrepOutcome.Skipped(CaptureGenerationPort.RESTORE_FENCE_MESSAGE)
                 return CapturePrepOutcome.DuplicateSkipped(
                     existing = CapturePipelineSupport.buildSummary(orig, categoryRepo, accountRepo),
                     silentMerge = true,

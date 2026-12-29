@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
 
 /**
@@ -52,6 +53,8 @@ class PaymentRecognitionQueue(
     private val onTaskCleanup: suspend (Long) -> Unit = {},
     private val onStateChanged: () -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val isCapturePaused: () -> Boolean = { false },
+    private val captureGeneration: () -> Long = { 0L },
 ) {
     constructor(
         host: CaptureRuntimeHost,
@@ -67,6 +70,8 @@ class PaymentRecognitionQueue(
         processorFactory = { CaptureProcessor(host) },
         onTaskCleanup = { taskId -> host.cleanupTerminalTaskImage(taskId) },
         onStateChanged = host::onCaptureStateChanged,
+        isCapturePaused = host::isCapturePausedForRestore,
+        captureGeneration = host::captureGeneration,
     )
 
     private data class Entry(
@@ -102,14 +107,17 @@ class PaymentRecognitionQueue(
         descriptor: QueuedTaskDescriptor,
         factory: () -> CaptureProcessor = processorFactory,
     ): Boolean {
+        if (isCapturePaused()) return false
         val id = descriptor.taskId
         if (jobs.containsKey(id) || id in finishedTaskIds) return true
         if (!hasCapacity()) return false
         val automatic = descriptor.origin.startsWith("payment_auto:")
         val pkg = descriptor.origin.substringAfter(':', descriptor.origin)
         val epoch = autoGeneration(pkg)
+        val captureGen = captureGeneration()
 
         fun allowed(): Boolean {
+            if (isCapturePaused() || captureGeneration() != captureGen) return false
             if (id in externallyCancelled) return false
             if (!hasCapturePermission()) return false
             if (!automatic) return false
@@ -123,11 +131,12 @@ class PaymentRecognitionQueue(
                     if (!allowed()) throw CancellationException("识别授权已关闭")
                     val image = tasks.readImage(id)
                         ?: throw RecognitionException("本次截图已失效，请重新补录")
+                    if (!allowed()) throw CancellationException("识别授权已关闭")
                     feedback.showLoading(id, "正在识别…")
-                    factory().processPrepared(image, descriptor, ::allowed)
+                    factory().processPrepared(image, descriptor, captureGen, ::allowed)
                 }
             } catch (_: CancellationException) {
-                if (externallyCancelled.add(id)) {
+                if (externallyCancelled.add(id) && !isCapturePaused() && captureGeneration() == captureGen) {
                     withContext(NonCancellable) {
                         runSuspendCatching {
                             tasks.markTerminal(id, RecognitionTaskStatus.CANCELLED, "识别已停止，未新增账单")
@@ -136,7 +145,7 @@ class PaymentRecognitionQueue(
                 }
             } catch (error: Exception) {
                 val message = (error as? RecognitionException)?.userMessage ?: "识别失败，请重新补录"
-                if (id !in externallyCancelled) {
+                if (id !in externallyCancelled && !isCapturePaused() && captureGeneration() == captureGen) {
                     runSuspendCatching { tasks.markTerminal(id, RecognitionTaskStatus.FAILED, message) }
                     if (allowed()) feedback.showTerminalNotice(message)
                 }
@@ -147,13 +156,20 @@ class PaymentRecognitionQueue(
         work.invokeOnCompletion {
             synchronized(this@PaymentRecognitionQueue) {
                 jobs.remove(id)
-                recordFinishedLocked(id)
+                if (!isCapturePaused() && captureGeneration() == captureGen) {
+                    recordFinishedLocked(id)
+                }
             }
             externallyCancelled.remove(id)
             onStateChanged()
-            scope.launch(ioDispatcher) {
-                runSuspendCatching { onTaskCleanup(id) }
-                runSuspendCatching { resume() }
+            if (!isCapturePaused() && captureGeneration() == captureGen) {
+                scope.launch(ioDispatcher) {
+                    if (isCapturePaused() || captureGeneration() != captureGen) return@launch
+                    runSuspendCatching { onTaskCleanup(id) }
+                    if (!isCapturePaused() && captureGeneration() == captureGen) {
+                        runSuspendCatching { resume() }
+                    }
+                }
             }
         }
         work.start()
@@ -165,6 +181,7 @@ class PaymentRecognitionQueue(
         factory: () -> CaptureProcessor = processorFactory,
         awaitRecovery: Boolean = false,
     ) {
+        if (isCapturePaused()) return
         val recovery = taskRecovery()
         if (awaitRecovery && !recovery.isCompleted) {
             try {
@@ -223,8 +240,34 @@ class PaymentRecognitionQueue(
 
     suspend fun cancelAll() = cancelAutomatic()
 
+    /**
+     * Cancels and drains all active queue jobs before full backup restore (R05), clearing
+     * in-memory finished-ID tracking so restored/post-restore tasks never collide.
+     */
+    suspend fun cancelAndDrainForRestore(drainTimeoutMs: Long = RESTORE_DRAIN_TIMEOUT_MS) {
+        val activeJobs = synchronized(this) {
+            jobs.entries.map { (id, entry) ->
+                externallyCancelled.add(id)
+                LocalOcrResultCache.remove(id)
+                entry.job
+            }
+        }
+        LocalOcrResultCache.clear()
+        activeJobs.forEach { it.cancel() }
+        if (activeJobs.isNotEmpty()) {
+            withTimeoutOrNull(drainTimeoutMs) {
+                activeJobs.forEach { it.join() }
+            }
+        }
+        synchronized(this) {
+            finishedTaskIds.clear()
+            externallyCancelled.clear()
+        }
+    }
+
     companion object {
         const val MAX_PENDING = 8
         private const val MAX_RECENT_FINISHED_IDS = 512
+        private const val RESTORE_DRAIN_TIMEOUT_MS = 3_000L
     }
 }

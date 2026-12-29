@@ -370,6 +370,8 @@ internal class LiveCaptureLedgerPort(
     override suspend fun hasCaptureEvent(eventKey: String): Boolean = delegateProvider().hasCaptureEvent(eventKey)
     override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long) =
         delegateProvider().rememberCaptureEvent(eventKey, receivedAtMs)
+    override suspend fun rememberCaptureEvent(eventKey: String, receivedAtMs: Long, expectedGeneration: Long) =
+        delegateProvider().rememberCaptureEvent(eventKey, receivedAtMs, expectedGeneration)
     override suspend fun findSummary(transactionId: Long): CapturedTxSummary? = delegateProvider().findSummary(transactionId)
     override suspend fun prepareCandidate(
         capture: Capture,
@@ -377,12 +379,21 @@ internal class LiveCaptureLedgerPort(
         eventKey: String?,
         requireReview: Boolean,
     ): CapturePrepOutcome = delegateProvider().prepareCandidate(capture, bill, eventKey, requireReview)
+    override suspend fun prepareCandidate(
+        capture: Capture,
+        bill: ParsedBill,
+        eventKey: String?,
+        requireReview: Boolean,
+        expectedGeneration: Long,
+    ): CapturePrepOutcome = delegateProvider().prepareCandidate(capture, bill, eventKey, requireReview, expectedGeneration)
     override suspend fun commitCandidate(
         candidate: PendingCaptureCandidate,
         overrides: CaptureUserOverrides?,
     ): CaptureIngestResult = delegateProvider().commitCandidate(candidate, overrides)
     override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long) =
         delegateProvider().dismissCandidate(eventKey, receivedAtMs)
+    override suspend fun dismissCandidate(eventKey: String?, receivedAtMs: Long, expectedGeneration: Long) =
+        delegateProvider().dismissCandidate(eventKey, receivedAtMs, expectedGeneration)
     override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean =
         delegateProvider().undoTransaction(transactionId, expectedUid)
 }

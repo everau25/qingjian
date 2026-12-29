@@ -197,6 +197,38 @@ class OverlayFeedbackController(
         return wasVisible.get()
     }
 
+    /**
+     * Tears down any mounted overlay, cancels Live Update notifications, and drains all queued
+     * pre-restore overlay requests WITHOUT invoking `onCommit`, `onDismiss`, or `onProgrammaticDismiss`
+     * so full JSON restore never auto-commits stale bills (R05).
+     */
+    fun discardAllForRestore() {
+        liveUpdate.cancel()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            discardAllForRestoreOnMain()
+            return
+        }
+        val latch = CountDownLatch(1)
+        val posted = mainHandler.post {
+            try {
+                discardAllForRestoreOnMain()
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted) {
+            runCatching { latch.await(400L, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    private fun discardAllForRestoreOnMain() {
+        val current = activeOverlay
+        activeOverlay = null
+        presentation.onDismissAll()
+        current?.dismissImmediate(notifyDismiss = false)
+        liveUpdate.cancel()
+    }
+
     /** Shows a non-destructive preview card and optional Live Update notification without writing DB. */
     fun showDryRunPreview(countdownSec: Int): Boolean {
         val style = feedbackStyleProvider()

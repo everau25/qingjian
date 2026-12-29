@@ -77,6 +77,8 @@ internal class RootCaptureProbeRunner(
 
     fun cancelAll() = tracker.cancelAll()
 
+    suspend fun cancelAndDrainForRestore() = tracker.cancelAndDrain()
+
     /** Cancels active screencap/OCR immediately on screen-off while still flushing any already-captured NFC bill. */
     fun cancelForScreenOff() = tracker.cancelPreservingPendingNfc()
 
@@ -145,7 +147,7 @@ internal class RootCaptureProbeRunner(
                     else -> retryDelayMs
                 }
                 delay(waitMs)
-                if (session.stopFurtherProbes.get() || !shouldStayActive() || !isAwakeAndUnlocked()) return
+                if (session.stopFurtherProbes.get() || !shouldStayActive() || !isAwakeAndUnlocked() || host.isCapturePausedForRestore()) return
                 if (!host.settingsSnapshot().autoAllowed(pkg) || host.autoGeneration(pkg) != epoch) return
                 if (state.currentForeground != (pkg to activity) || state.currentWindowId != windowId) return
                 if (!host.captureQueue.hasCapacity()) return
@@ -224,7 +226,7 @@ internal class RootCaptureProbeRunner(
         val probeStartElapsed = SystemClock.elapsedRealtime()
         return try {
             fun stillPermitted(): Boolean =
-                shouldStayActive() && isAwakeAndUnlocked() &&
+                shouldStayActive() && isAwakeAndUnlocked() && !host.isCapturePausedForRestore() &&
                     host.settingsSnapshot().autoAllowed(pkg) &&
                     host.autoGeneration(pkg) == epoch
 
@@ -245,10 +247,13 @@ internal class RootCaptureProbeRunner(
 
             state.probesExecuted.incrementAndGet()
             state.lastScreenshotAt = SystemClock.elapsedRealtime()
-            val frame = RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
-                host, shell, state, OVERLAY_SETTLE_DELAY_MS,
-            )
-            if (frame == null) return ProbeResult(ProbeOutcome.FAILED, "screencap_failed")
+            val frame = when (
+                val attemptFrame = captureScreenFrameAttemptWithOverlaysHidden(host, shell, state, OVERLAY_SETTLE_DELAY_MS)
+            ) {
+                ScreenCaptureAttempt.HideFailed -> return ProbeResult(ProbeOutcome.BUSY_RETRY, "overlay_hide_failed")
+                ScreenCaptureAttempt.ScreencapFailed -> return ProbeResult(ProbeOutcome.FAILED, "screencap_failed")
+                is ScreenCaptureAttempt.Captured -> attemptFrame.frame
+            }
 
             val fp = frame.fingerprint
             RootCaptureProbeHelpers.reuseUnchangedFrame(session, fp, allowLoadingRetry, postCashierMode, transitionAttempts)

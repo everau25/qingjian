@@ -296,6 +296,16 @@ class RoomRecognitionTaskPort(
         withContext(ioDispatcher) { imageStorage.purgeExcept(emptySet()) }
     }
 
+    /**
+     * Purges stale pre-restore ephemeral task images under [lifecycleMutex] after `restoreSnapshot`
+     * commits while preserving any post-restore non-terminal task images (R05).
+     */
+    suspend fun purgeImagesAfterRestore() = lifecycleMutex.withLock {
+        sessionFirstTaskId.set(Long.MAX_VALUE)
+        val keepIds = dao.getNonTerminal().map { it.id }.toSet()
+        withContext(ioDispatcher) { imageStorage.purgeExcept(keepIds) }
+    }
+
     /** Recent task stream for the Root Center diagnostics card. */
     fun observeRecent(limit: Int = 5): Flow<List<RecognitionTask>> =
         dao.observeRecent(limit.coerceAtLeast(0)).map { rows -> rows.map { it.toDomain() } }

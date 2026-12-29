@@ -376,6 +376,7 @@ fun DataBackupImportScreen(
                     DataBackupImportActions.restoreBackup(
                         data = data,
                         decoded = decoded,
+                        restoreCoordinator = app.restoreCaptureCoordinator,
                         onClearFilters = viewModel::clearFilters,
                         onRefreshUi = viewModel::refresh,
                     )

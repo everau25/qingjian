@@ -12,6 +12,7 @@ import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
+import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CaptureLedgerPort
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
@@ -35,6 +36,7 @@ internal data class DeferredOverlayFollowUp(
     val requireReview: Boolean,
     val decisionMeta: String,
     val attachmentKind: FollowUpAttachmentKind = FollowUpAttachmentKind.SAME_PAYMENT,
+    val captureGeneration: Long = 0L,
 ) {
     val samePayment: Boolean
         get() = attachmentKind == FollowUpAttachmentKind.SAME_PAYMENT
@@ -291,6 +293,15 @@ class PendingOverlayDedupCoordinator {
 
     internal fun activePendingCount(): Int = synchronized(lock) { pendingEntries.size }
 
+    /** Clears all in-memory overlay/handoff reservations & dedup history for full backup restore (R05). */
+    fun clearAll() {
+        synchronized(lock) {
+            pendingEntries.clear()
+            dismissedEntries.clear()
+            recentCommitted.clear()
+        }
+    }
+
     internal fun finishCommitted(token: Long, nowMs: Long): List<DeferredOverlayFollowUp> =
         finishFullEditCommitted(token, nowMs)
 
@@ -324,14 +335,16 @@ class PendingOverlayDedupCoordinator {
         parentSaved: Boolean,
         onReadyFallback: suspend (PendingCaptureCandidate) -> CaptureProcessOutcome,
     ): CaptureProcessOutcome = when (
-        val prep = ledger.prepareCandidate(fu.capture, fu.bill, eventKey = fu.eventKey, requireReview = fu.requireReview)
+        val prep = ledger.prepareCandidate(fu.capture, fu.bill, fu.eventKey, fu.requireReview, fu.captureGeneration)
     ) {
         CapturePrepOutcome.Ignored -> {
             fu.taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.NO_BILL, CaptureNoticeFormatter.NO_BILL_MESSAGE, decisionJson = fu.decisionMeta) }
             CaptureProcessOutcome.Ignored
         }
         is CapturePrepOutcome.Skipped -> {
-            fu.taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.SKIPPED, prep.reason, decisionJson = fu.decisionMeta) }
+            if (prep.reason != CaptureGenerationPort.RESTORE_FENCE_MESSAGE) {
+                fu.taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.SKIPPED, prep.reason, decisionJson = fu.decisionMeta) }
+            }
             CaptureProcessOutcome.Skipped(prep.reason)
         }
         is CapturePrepOutcome.DuplicateSkipped -> {
@@ -369,7 +382,7 @@ class PendingOverlayDedupCoordinator {
         val label = if (dismissedByUser) "关联账单已忽略，未记账" else "已转入完整编辑"
         for (fu in followUps) {
             if (fu.samePayment) {
-                if (dismissedByUser) ledger.dismissCandidate(fu.eventKey, fu.capture.receivedAt)
+                if (dismissedByUser) ledger.dismissCandidate(fu.eventKey, fu.capture.receivedAt, fu.captureGeneration)
                 fu.taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, label, decisionJson = fu.decisionMeta) }
             } else {
                 onReplayIndependent(fu)

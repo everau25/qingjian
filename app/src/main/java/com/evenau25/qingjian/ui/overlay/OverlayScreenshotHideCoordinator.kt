@@ -9,6 +9,7 @@ package com.evenau25.qingjian.ui.overlay
 import android.os.Handler
 import android.os.Looper
 import com.evenau25.qingjian.domain.port.ScreenshotHideLease
+import com.evenau25.qingjian.domain.port.ScreenshotHideState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CountDownLatch
@@ -65,7 +66,7 @@ internal class OverlayScreenshotHideCoordinator(
     /**
      * Token-scoped, cancellation-safe suspending acquire for screenshot capture.
      * Always returns a [ScreenshotHideLease] whose [ScreenshotHideLease.release] is non-suspending
-     * and idempotent; on timeout or failed post, revokes immediately and returns [ScreenshotHideLease.NO_OP].
+     * and idempotent; on timeout or failed post, revokes immediately and returns [ScreenshotHideLease.HIDE_FAILED].
      */
     suspend fun acquireLease(timeoutMs: Long = waitTimeoutMs): ScreenshotHideLease {
         val token = activateNewToken()
@@ -76,7 +77,8 @@ internal class OverlayScreenshotHideCoordinator(
                 releaseToken(token, postReconcile = true)
                 throw t
             }
-            return TokenLease(token, overlayHidden)
+            val state = if (overlayHidden) ScreenshotHideState.HIDDEN else ScreenshotHideState.NO_OVERLAY
+            return TokenLease(token, state)
         }
 
         val applied = CompletableDeferred<Boolean>()
@@ -91,12 +93,13 @@ internal class OverlayScreenshotHideCoordinator(
         var handedOff = false
         try {
             if (!mainScheduler.post(hideTask)) {
-                return ScreenshotHideLease.NO_OP
+                return ScreenshotHideLease.HIDE_FAILED
             }
             val overlayHidden = withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
                 applied.await()
-            } ?: return ScreenshotHideLease.NO_OP
-            val lease = TokenLease(token, overlayHidden)
+            } ?: return ScreenshotHideLease.HIDE_FAILED
+            val state = if (overlayHidden) ScreenshotHideState.HIDDEN else ScreenshotHideState.NO_OVERLAY
+            val lease = TokenLease(token, state)
             handedOff = true
             return lease
         } finally {
@@ -210,7 +213,7 @@ internal class OverlayScreenshotHideCoordinator(
 
     private inner class TokenLease(
         private val token: Long,
-        override val overlayHidden: Boolean,
+        override val state: ScreenshotHideState,
     ) : ScreenshotHideLease {
         private val released = AtomicBoolean(false)
 
