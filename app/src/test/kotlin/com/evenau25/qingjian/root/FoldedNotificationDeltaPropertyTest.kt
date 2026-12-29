@@ -620,9 +620,9 @@ class FoldedNotificationDeltaPropertyTest {
                 listOf("A"),
             )
 
-            // Rolling window where new line equals evicted oldest line (both normal and newest-first order)
-            runSeq(listOf(listOf("A", "B", "C"), listOf("B", "C", "A"))) shouldBe listOf(listOf("A", "B", "C"), listOf("A"))
-            runSeq(listOf(listOf("C", "B", "A"), listOf("A", "C", "B"))) shouldBe listOf(listOf("C", "B", "A"), listOf("A"))
+            // R02: pure rotation / reorder without frequency increase MUST NOT emit existing lines as new events.
+            runSeq(listOf(listOf("A", "B", "C"), listOf("B", "C", "A"))) shouldBe listOf(listOf("A", "B", "C"), emptyList())
+            runSeq(listOf(listOf("C", "B", "A"), listOf("A", "C", "B"))) shouldBe listOf(listOf("C", "B", "A"), emptyList())
 
             // Prepend order (newest on top): [A] -> [B, A] -> [B, B, A]
             runSeq(listOf(listOf("A"), listOf("B", "A"), listOf("B", "B", "A"))) shouldBe
@@ -1039,4 +1039,248 @@ class FoldedNotificationDeltaPropertyTest {
         passiveOnlyStream shouldNotContain "ROOT_WAKE"
         passiveOnlyStream shouldNotContain "start-foreground-service"
     }
+
+    @Test
+    fun `R02 folded notification reorder with new arrival does not re-post existing line and keeps total 80_49`() =
+        runTest(StandardTestDispatcher()) {
+            val baseWallMs = Instant.parse("2026-12-17T06:00:00Z").toEpochMilli()
+            val nowRef = AtomicLong(baseWallMs)
+            val fixture = createRealPipeline(nowRef)
+            try {
+                DatabaseSeeder.seedIfEmpty(fixture.db, clock = fixture.clock)
+                val pkg = "com.android.bankabc"
+                val lineA = "您尾号1375的农行信用卡消费16.99元"
+                val lineB = "您尾号1375的农行信用卡消费28.00元"
+                val lineC = "您尾号1375的农行信用卡消费35.50元"
+                val lineT1 = "您尾号1375的农行信用卡于12月17日14:00消费10.00元"
+                val lineT2 = "您尾号1375的农行信用卡于12月17日14:01消费20.00元"
+                val lineT3 = "您尾号1375的农行信用卡于12月17日14:04消费30.00元"
+
+                val settings = CaptureSettingsSnapshot(
+                    bankNotifyEnabled = true,
+                    enabledBankNotifyIds = setOf(BankNotificationApp.ABC.id),
+                    overlayEnabled = false,
+                )
+                val processor = CaptureProcessor(
+                    ledger = fixture.pipeline,
+                    tasks = DisabledRecognitionTaskPort,
+                    feedback = noOpFeedback,
+                    client = unusedOcrClient,
+                    settingsProvider = { settings },
+                    runtimeScope = this,
+                    nowMs = { nowRef.get() },
+                    zoneId = { zone },
+                )
+
+                var activeDump = buildInboxDump(
+                    pkg = pkg,
+                    title = "中国农业银行",
+                    lines = listOf(lineA, lineB),
+                    postTimeMs = baseWallMs,
+                    creationTimeMs = baseWallMs,
+                )
+                val watcher = RootBankNotificationWatcher(
+                    settingsProvider = { settings },
+                    diagnostics = CaptureDiagnosticSink.NoOp,
+                    manualDebugRecorderProvider = { null },
+                    scope = this,
+                    shouldStayActive = { true },
+                    ingestNotification = { parsed, allowed ->
+                        processor.processBankNotification(parsed = parsed, allowed = allowed)
+                    },
+                    shell = object : ShellRunner {
+                        override suspend fun run(command: String, timeoutMs: Long): RootCommandResult =
+                            RootCommandResult(0, activeDump, "")
+                    },
+                    nowWallMs = { nowRef.get() },
+                    debounceMs = 0L,
+                )
+
+                val accountRepo = RoomAccountRepository(fixture.db)
+                val initialBalances = accountRepo.getAll().associate { it.id to it.balanceCents }
+
+                // Poll 1 (t=0): [A(16.99), B(28.00)] without independent line timestamps.
+                watcher.inspectPackageNotifications(pkg)
+                val afterPoll1 = fixture.txRepo.getAll().sortedBy { it.id }
+                afterPoll1.map { it.amountCents } shouldBe listOf(1699L, 2800L)
+                afterPoll1.all { it.reviewState == TransactionReviewState.POSTED }.shouldBeTrue()
+
+                // Poll 2 (t=+3min): publisher reorders [A, B] -> [B, A, C(35.50)].
+                // MUST emit/post ONLY C; total = 3 POSTED items = 80.49 yuan (8049 cents), NEVER re-debit A!
+                val t2 = baseWallMs + 3 * 60_000L
+                nowRef.set(t2)
+                activeDump = buildInboxDump(
+                    pkg = pkg,
+                    title = "中国农业银行",
+                    lines = listOf(lineB, lineA, lineC),
+                    postTimeMs = baseWallMs,
+                    creationTimeMs = baseWallMs,
+                    updateTimeMs = t2,
+                )
+                watcher.inspectPackageNotifications(pkg)
+                val afterPoll2 = fixture.txRepo.getAll().sortedBy { it.id }
+                afterPoll2 shouldHaveSize 3
+                afterPoll2.map { it.amountCents } shouldBe listOf(1699L, 2800L, 3550L)
+                afterPoll2.sumOf { it.amountCents } shouldBe 8049L
+                afterPoll2.all { it.reviewState == TransactionReviewState.POSTED }.shouldBeTrue()
+                val totalAbsBalanceDelta = accountRepo.getAll().sumOf { acc ->
+                    kotlin.math.abs(acc.balanceCents - (initialBalances[acc.id] ?: 0L))
+                }
+                totalAbsBalanceDelta shouldBe 8049L
+
+                // Poll 3 (t=+6min): pure cyclic rotation [C, A, B] -> zero new transactions!
+                val t3 = t2 + 3 * 60_000L
+                nowRef.set(t3)
+                activeDump = buildInboxDump(
+                    pkg = pkg,
+                    title = "中国农业银行",
+                    lines = listOf(lineC, lineA, lineB),
+                    postTimeMs = baseWallMs,
+                    creationTimeMs = baseWallMs,
+                    updateTimeMs = t3,
+                )
+                watcher.inspectPackageNotifications(pkg)
+                fixture.txRepo.getAll() shouldHaveSize 3
+
+                // Poll 4 (t=+9min): reorder + genuine duplicate-text line [A, C, B, A] -> emits ONLY the 2nd A!
+                val t4 = t3 + 3 * 60_000L
+                nowRef.set(t4)
+                activeDump = buildInboxDump(
+                    pkg = pkg,
+                    title = "中国农业银行",
+                    lines = listOf(lineA, lineC, lineB, lineA),
+                    postTimeMs = baseWallMs,
+                    creationTimeMs = baseWallMs,
+                    updateTimeMs = t4,
+                )
+                watcher.inspectPackageNotifications(pkg)
+                val afterPoll4 = fixture.txRepo.getAll().sortedBy { it.id }
+                afterPoll4.map { it.amountCents } shouldBe listOf(1699L, 2800L, 3550L, 1699L)
+                afterPoll4.all { it.reviewState == TransactionReviewState.POSTED }.shouldBeTrue()
+
+                // Poll 5 & 6: explicit-timestamp lines reordered [T1, T2] -> [T2, T1, T3] also never duplicate T1.
+                val t5 = t4 + 3 * 60_000L
+                nowRef.set(t5)
+                activeDump = buildString {
+                    appendLine("Notification List:")
+                    appendRecordBlock(pkg, "中国农业银行", listOf(lineA, lineC, lineB, lineA), baseWallMs, notifId = 1, creationTimeMs = baseWallMs, updateTimeMs = t4)
+                    appendRecordBlock(pkg, "中国农业银行", listOf(lineT1, lineT2), t5, notifId = 2, creationTimeMs = t5)
+                }
+                watcher.inspectPackageNotifications(pkg)
+                fixture.txRepo.getAll().sortedBy { it.id }.map { it.amountCents } shouldBe
+                    listOf(1699L, 2800L, 3550L, 1699L, 1000L, 2000L)
+
+                val t6 = t5 + 3 * 60_000L
+                nowRef.set(t6)
+                activeDump = buildString {
+                    appendLine("Notification List:")
+                    appendRecordBlock(pkg, "中国农业银行", listOf(lineA, lineC, lineB, lineA), baseWallMs, notifId = 1, creationTimeMs = baseWallMs, updateTimeMs = t4)
+                    appendRecordBlock(pkg, "中国农业银行", listOf(lineT2, lineT1, lineT3), t5, notifId = 2, creationTimeMs = t5, updateTimeMs = t6)
+                }
+                watcher.inspectPackageNotifications(pkg)
+                fixture.txRepo.getAll().sortedBy { it.id }.map { it.amountCents } shouldBe
+                    listOf(1699L, 2800L, 3550L, 1699L, 1000L, 2000L, 3000L)
+            } finally {
+                fixture.db.close()
+            }
+        }
+
+    @Test
+    fun `R02 tracker reorder frequency guard blocks permutation duplicates while preserving duplicates, sliding window, and partial retry`() =
+        runBugProperty(
+            bugId = "R02",
+            testName = "folded_line_tracker_reorder_frequency_guard",
+            iterations = 60,
+        ) { config ->
+            val baseMs = 1_797_487_320_000L
+            fun makeRecord(lines: List<String>, step: Int, creationMs: Long = baseMs) = ActiveNotificationRecord(
+                key = "0|com.android.bankabc|1|null|10299",
+                packageName = "com.android.bankabc",
+                userId = 0,
+                postTimeMs = baseMs + step * 60_000L,
+                title = "中国农业银行",
+                text = "",
+                bigText = "",
+                textLines = lines,
+                notificationId = 1,
+                creationTimeMs = creationMs,
+            )
+
+            fun runSeq(steps: List<List<String>>): List<List<String>> {
+                val tracker = FoldedNotificationLineTracker(watcherStartedAtMs = baseMs)
+                return steps.mapIndexed { i, lines ->
+                    val gen = tracker.beginScan()
+                    val plan = tracker.planDelta(makeRecord(lines, i), lines, gen)
+                    if (plan.deltaLines.isEmpty()) {
+                        plan.commitNoDeltaIfNeeded()
+                    } else {
+                        plan.deltaLines.forEach(plan::commitLine)
+                    }
+                    plan.deltaLines.map { it.body }
+                }
+            }
+
+            // Reorder + new arrival: [A, B] -> [B, A, C] emits ONLY [C].
+            runSeq(listOf(listOf("A", "B"), listOf("B", "A", "C"))) shouldBe
+                listOf(listOf("A", "B"), listOf("C"))
+            // Pure swap / reversal / cyclic rotation without frequency increase emits nothing.
+            runSeq(listOf(listOf("A", "B"), listOf("B", "A"))) shouldBe
+                listOf(listOf("A", "B"), emptyList())
+            runSeq(listOf(listOf("A", "B", "C"), listOf("B", "C", "A"))) shouldBe
+                listOf(listOf("A", "B", "C"), emptyList())
+            runSeq(listOf(listOf("C", "B", "A"), listOf("A", "C", "B"))) shouldBe
+                listOf(listOf("C", "B", "A"), emptyList())
+            // Reorder + duplicate of existing line emits ONLY the excess occurrence.
+            runSeq(listOf(listOf("A", "B"), listOf("B", "A", "A"))) shouldBe
+                listOf(listOf("A", "B"), listOf("A"))
+            runSeq(listOf(listOf("A", "B"), listOf("B", "A", "B"))) shouldBe
+                listOf(listOf("A", "B"), listOf("B"))
+            // Genuine duplicate append and sliding window eviction + arrival remain intact.
+            runSeq(listOf(listOf("A", "B"), listOf("A", "B", "B"))) shouldBe
+                listOf(listOf("A", "B"), listOf("B"))
+            runSeq(listOf(listOf("A", "B", "C"), listOf("B", "C", "D"), listOf("C", "D", "D"), listOf("D", "D", "A"))) shouldBe
+                listOf(listOf("A", "B", "C"), listOf("D"), listOf("D"), listOf("A"))
+            // Shrink -> reorder -> re-add emits the new line cleanly.
+            runSeq(listOf(listOf("A", "B", "B"), listOf("A", "B"), listOf("B", "A"), listOf("B", "A", "B"))) shouldBe
+                listOf(listOf("A", "B", "B"), emptyList(), emptyList(), listOf("B"))
+
+            // Partial failure retry during reorder: [A, B] -> [B, A, C, D] where C commits and D fails -> retry emits ONLY D.
+            run {
+                val tracker = FoldedNotificationLineTracker(watcherStartedAtMs = baseMs)
+                val p1 = tracker.planDelta(makeRecord(listOf("A", "B"), 0), listOf("A", "B"), tracker.beginScan())
+                p1.deltaLines.forEach(p1::commitLine)
+
+                val p2 = tracker.planDelta(makeRecord(listOf("B", "A", "C", "D"), 1), listOf("B", "A", "C", "D"), tracker.beginScan())
+                p2.deltaLines.map { it.body } shouldBe listOf("C", "D")
+                p2.commitLine(p2.deltaLines[0]) // Commit C only; D fails transiently.
+
+                val p3 = tracker.planDelta(makeRecord(listOf("B", "A", "C", "D"), 2), listOf("B", "A", "C", "D"), tracker.beginScan())
+                p3.deltaLines.map { it.body } shouldBe listOf("D")
+                p3.commitLine(p3.deltaLines[0])
+
+                // Also when the single new line fails on [A, B] -> [B, A, E], retry still skips A/B and retries ONLY E.
+                val tracker2 = FoldedNotificationLineTracker(watcherStartedAtMs = baseMs)
+                val q1 = tracker2.planDelta(makeRecord(listOf("A", "B"), 0), listOf("A", "B"), tracker2.beginScan())
+                q1.deltaLines.forEach(q1::commitLine)
+                val q2 = tracker2.planDelta(makeRecord(listOf("B", "A", "E"), 1), listOf("B", "A", "E"), tracker2.beginScan())
+                q2.deltaLines.map { it.body } shouldBe listOf("E")
+                // Do not commit E (simulating failure); retry next scan.
+                val q3 = tracker2.planDelta(makeRecord(listOf("B", "A", "E"), 2), listOf("B", "A", "E"), tracker2.beginScan())
+                q3.deltaLines.map { it.body } shouldBe listOf("E")
+            }
+
+            // Property: for any previous list and any added multiset, shuffling prev+extra emits EXACTLY extra's multiset.
+            val tokenArb = Arb.element("L1", "L2", "L3", "L4", "L5")
+            val prevArb = Arb.list(tokenArb, 1..6)
+            val extraArb = Arb.list(tokenArb, 0..4)
+            checkAll(config, prevArb, extraArb, Arb.int(1..10_000)) { prev, extra, seed ->
+                val rng = kotlin.random.Random(seed)
+                val permutedOnly = prev.shuffled(rng)
+                runSeq(listOf(prev, permutedOnly))[1].shouldBeEmpty()
+
+                val shuffledCombined = (prev + extra).shuffled(rng)
+                val emitted = runSeq(listOf(prev, shuffledCombined))[1]
+                emitted.groupingBy { it }.eachCount() shouldBe extra.groupingBy { it }.eachCount()
+            }
+        }
 }

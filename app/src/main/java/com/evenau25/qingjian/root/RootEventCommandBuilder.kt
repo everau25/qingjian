@@ -198,11 +198,15 @@ object RootEventCommandBuilder {
 
     /**
      * Pure-POSIX UID-0 shell-pruned notification dump for [targetPackage]:
-     * - Stops immediately before `mArchive:` / `Notification History:` (eliminating 2MB+ truncation).
-     * - Emits ONLY `NotificationRecord` blocks belonging to [targetPackage] (~2KB instead of 2–5MB).
-     * - When [wechatPaymentKeywordFilter] is true (`com.tencent.mm`) or [ecommerceRefundKeywordFilter]
-     *   is true (`com.jingdong.app.mall`, `com.xunmeng.pinduoduo`), buffers each block inside UID-0
-     *   shell and drops ordinary chats/ads/logistics before they ever cross into app JVM memory.
+     * - Stops forwarding immediately at `mArchive:` / `Notification History:` /
+     *   `Historical Notifications:` while draining remaining bytes to `/dev/null` so upstream
+     *   `dumpsys` completes cleanly without `SIGPIPE` false failures.
+     * - Propagates upstream `dumpsys` exit status over an isolated sideband FD (`3`) immune to
+     *   in-band notification-body spoofing, exiting `0` ONLY when BOTH a valid dump header was
+     *   observed AND `dumpsys` exited `0` (safe on POSIX `/system/bin/sh` without `pipefail`).
+     * - Emits ONLY active `NotificationRecord` blocks belonging to [targetPackage] (~2KB instead
+     *   of 2–5MB). When [wechatPaymentKeywordFilter] or [ecommerceRefundKeywordFilter] is true,
+     *   buffers each block inside UID-0 shell and drops ordinary chats/ads/logistics before JVM.
      */
     fun buildScopedNotificationDumpCommand(
         targetPackage: String,
@@ -215,20 +219,23 @@ object RootEventCommandBuilder {
             ecommerceRefundKeywordFilter -> ECOMMERCE_REFUND_DUMP_KW_PATTERN
             else -> null
         }
-        return if (kwPattern == null) {
-            "dumpsys notification --noredact | { hdr=0; keep=0; while IFS= read -r l; do " +
+        val drainArchive = "cat >/dev/null 2>/dev/null || while IFS= read -r x; do :; done; break"
+        val consumer = if (kwPattern == null) {
+            "{ hdr=0; keep=0; while IFS= read -r l || [ -n \"\$l\" ]; do " +
                 "case \"\$l\" in " +
                 "*\"Notification List:\"*|*\"Current Notification Manager state:\"*|*mNotificationList*) hdr=1 ;; " +
-                "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) hdr=1; break ;; " +
+                "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) hdr=1; keep=0; $drainArchive ;; " +
                 "*\"NotificationRecord(\"*) hdr=1; " +
                 "case \"\$l\" in *\"pkg=$pkg \"*|*\"pkg=$pkg)\"*) keep=1; printf '%s\\n' \"\$l\" ;; *) keep=0 ;; esac ;; " +
                 "*) if [ \"\$keep\" = 1 ]; then printf '%s\\n' \"\$l\"; fi ;; " +
                 "esac; done; test \"\$hdr\" = 1; }"
         } else {
-            "dumpsys notification --noredact | { hdr=0; keep=0; hit=0; buf=\"\"; while IFS= read -r l; do " +
+            "{ hdr=0; keep=0; hit=0; buf=\"\"; while IFS= read -r l || [ -n \"\$l\" ]; do " +
                 "case \"\$l\" in " +
                 "*\"Notification List:\"*|*\"Current Notification Manager state:\"*|*mNotificationList*) hdr=1 ;; " +
-                "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) hdr=1; break ;; " +
+                "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) hdr=1; " +
+                "if [ \"\$keep\" = 1 ] && [ \"\$hit\" = 1 ]; then printf '%s' \"\$buf\"; fi; " +
+                "keep=0; hit=0; buf=\"\"; $drainArchive ;; " +
                 "*\"NotificationRecord(\"*) hdr=1; " +
                 "if [ \"\$keep\" = 1 ] && [ \"\$hit\" = 1 ]; then printf '%s' \"\$buf\"; fi; " +
                 "buf=\"\"; hit=0; " +
@@ -240,6 +247,13 @@ object RootEventCommandBuilder {
                 "esac; done; " +
                 "if [ \"\$keep\" = 1 ] && [ \"\$hit\" = 1 ]; then printf '%s' \"\$buf\"; fi; test \"\$hdr\" = 1; }"
         }
+        return "{ rc=\$( { { dumpsys notification --noredact 3>&- 4>&-; printf '%d\\n' \"\$?\" >&3; } | " +
+            "$consumer >&4 3>&- 4>&-; } 3>&1 ); cres=\$?; " +
+            "case \"\$cres:\$rc\" in " +
+            "0:0) : ;; " +
+            "0:[1-9]|0:[1-9][0-9]|0:1[0-9][0-9]|0:2[0-4][0-9]|0:25[0-5]) (exit \"\$rc\") ;; " +
+            "*) false ;; " +
+            "esac; } 4>&1"
     }
 
     /** Pure-POSIX foreground-activity query fallback (no external `grep` binary). */

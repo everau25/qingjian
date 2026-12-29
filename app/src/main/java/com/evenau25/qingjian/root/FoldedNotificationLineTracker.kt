@@ -89,8 +89,9 @@ internal class NotificationDeltaPlan internal constructor(
  * Guarantees:
  * - In-place folded refreshes (`[A]` -> `[A, B]` -> `[A, B, B]`) emit ONLY newly added lines; old
  *   retained lines (even without body timestamps) are never re-emitted when timestamps refresh.
- * - Rolling InboxStyle evictions (`[A, B, C]` -> `[B, C, D]`, `[B, C, C]`, `[B, C, A]`) and
- *   prepends (`[A]` -> `[B, A]`) emit only genuine new additions via LCS matching.
+ * - Rolling InboxStyle evictions (`[A, B, C]` -> `[B, C, D]`, `[B, C, C]`) and prepends
+ *   (`[A]` -> `[B, A]`) emit genuine new additions via LCS matching, while frequency-gated reorder
+ *   protection prevents in-place reorders/rotations (`[A, B]` -> `[B, A, C]`) from re-booking lines.
  * - Shrinks (`[A, B]` -> `[A]`) emit nothing and contract the baseline so a later fresh `B` works.
  * - Cleared notifications (via healthy dump reconciliation, passive `notification_cancel(_all)`,
  *   or `mCreationTimeMs` recreation change) reset cleanly so a subsequent fresh `[A]` is processed.
@@ -414,10 +415,11 @@ internal class FoldedNotificationLineTracker(
 
         /**
          * Returns a boolean mask over [curr] marking elements already accounted for in [prev].
-         * Uses Longest Common Subsequence (LCS) when `prev.size * curr.size <= 4096` so rolling
-         * window evictions (including `[A, B, C]` -> `[B, C, A]` and reversed `[C, B, A]` -> `[A, C, B]`),
-         * prepends, duplicate appends (`[A, B]` -> `[A, B, B]`), and shrinks all behave accurately.
-         * Falls back to multiset bag matching for oversized lists.
+         * Uses LCS when `prev.size * curr.size <= 4096` and applies a post-LCS frequency guard so
+         * in-place reorders/rotations without a count increase (`[A, B]` -> `[B, A, C]`,
+         * `[A, B, C]` -> `[B, C, A]`) are accounted as already-seen while genuine duplicate appends
+         * (`[A, B]` -> `[A, B, B]`), sliding-window arrivals (`[A, B, C]` -> `[B, C, D]`), prepends,
+         * and shrinks remain exact. Falls back to multiset matching for oversized lists.
          */
         internal fun computeMatchedMask(prev: List<String>, curr: List<String>): BooleanArray {
             val matched = BooleanArray(curr.size)
@@ -451,6 +453,22 @@ internal class FoldedNotificationLineTracker(
                     i++
                 } else {
                     j++
+                }
+            }
+            val prevCounts = HashMap<String, Int>(n * 2)
+            for (line in prev) prevCounts[line] = (prevCounts[line] ?: 0) + 1
+            val matchedCounts = HashMap<String, Int>(m * 2)
+            for (k in curr.indices) {
+                if (matched[k]) matchedCounts[curr[k]] = (matchedCounts[curr[k]] ?: 0) + 1
+            }
+            for (k in curr.indices) {
+                if (!matched[k]) {
+                    val body = curr[k]
+                    val already = matchedCounts[body] ?: 0
+                    if (already < (prevCounts[body] ?: 0)) {
+                        matched[k] = true
+                        matchedCounts[body] = already + 1
+                    }
                 }
             }
             return matched
