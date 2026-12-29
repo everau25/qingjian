@@ -245,15 +245,9 @@ internal class RootCaptureProbeRunner(
 
             state.probesExecuted.incrementAndGet()
             state.lastScreenshotAt = SystemClock.elapsedRealtime()
-            val hidOverlay = host.captureFeedback.setOverlayHiddenForScreenshot(true)
-            host.setDebugPillTemporarilyHidden(true)
-            val frame = try {
-                if (hidOverlay) delay(OVERLAY_SETTLE_DELAY_MS)
-                RootCaptureProbeHelpers.captureScreenFrame(shell, state)
-            } finally {
-                host.setDebugPillTemporarilyHidden(false)
-                if (hidOverlay) host.captureFeedback.setOverlayHiddenForScreenshot(false)
-            }
+            val frame = RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                host, shell, state, OVERLAY_SETTLE_DELAY_MS,
+            )
             if (frame == null) return ProbeResult(ProbeOutcome.FAILED, "screencap_failed")
 
             val fp = frame.fingerprint

@@ -6,12 +6,27 @@
  */
 package com.evenau25.qingjian.root
 
+import android.content.Intent
+import com.evenau25.qingjian.capture.AlarmRescheduleCallback
+import com.evenau25.qingjian.capture.CaptureDiagnosticSink
+import com.evenau25.qingjian.capture.CaptureRuntimeHost
+import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
+import com.evenau25.qingjian.capture.PaymentRecognitionQueue
+import com.evenau25.qingjian.capture.RecognitionLiveUpdate
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.PaymentApps
 import com.evenau25.qingjian.core.PaymentMatch
 import com.evenau25.qingjian.core.platforms.AlipayPlatformRule
 import com.evenau25.qingjian.diag.ManualDebugRecorder
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
+import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
+import com.evenau25.qingjian.domain.port.CaptureIngestResult
+import com.evenau25.qingjian.domain.port.CaptureLedgerPort
+import com.evenau25.qingjian.domain.port.CaptureUserOverrides
+import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
+import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.domain.port.ScreenshotHideLease
+import com.evenau25.qingjian.ocr.OcrClient
 import com.evenau25.qingjian.pbt.runBugProperty
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.booleans.shouldBeFalse
@@ -483,6 +498,215 @@ class RootCaptureProbePropertyTest {
                 res.shouldBeNull()
                 created.shouldBeTrue()
                 released.get().shouldBeFalse()
+            }
+        }
+
+    private fun testCaptureHost(
+        scope: CoroutineScope,
+        feedback: CaptureFeedbackPort,
+        onPillHidden: (Boolean) -> Unit,
+    ): CaptureRuntimeHost = object : CaptureRuntimeHost {
+        override val applicationScope: CoroutineScope = scope
+        override val captureLedger: CaptureLedgerPort get() = error("unused")
+        override val recognitionTasks: RecognitionTaskPort get() = error("unused")
+        override val captureFeedback: CaptureFeedbackPort = feedback
+        override val ocrClient: OcrClient get() = error("unused")
+        override val captureQueue: PaymentRecognitionQueue get() = error("unused")
+        override val rootHealthWatchdog: RootHealthWatchdog get() = error("unused")
+        override val liveUpdate: RecognitionLiveUpdate get() = error("unused")
+        override val alarmRescheduler: AlarmRescheduleCallback = AlarmRescheduleCallback {}
+        override val diagnostics: CaptureDiagnosticSink = CaptureDiagnosticSink.NoOp
+        override val taskRecovery = CompletableDeferred(Unit)
+        override fun settingsSnapshot(): CaptureSettingsSnapshot = CaptureSettingsSnapshot.DISABLED
+        override fun setDebugPillTemporarilyHidden(hidden: Boolean) = onPillHidden(hidden)
+        override fun createMainActivityIntent(): Intent = Intent()
+        override fun createEditTransactionIntent(transactionId: Long): Intent = Intent()
+        override fun createRootCenterIntent(): Intent = Intent()
+    }
+
+    @Test
+    fun `B08 T10 captureScreenFrameWithOverlaysHidden handles fast path, no-overlay skip, cancellation, and pill exceptions`() =
+        runBugProperty(
+            bugId = "B08",
+            testName = "capture_screen_frame_with_overlays_hidden_lease_and_cancel_safety",
+            iterations = 1,
+        ) { _ ->
+            val dummyFrame = CapturedFrame.Png(byteArrayOf(1, 2, 3), FrameFingerprint(size = 3, crc32 = 1L, adler32 = 1L))
+            val unusedShell = object : ShellRunner {
+                override suspend fun run(command: String, timeoutMs: Long) = RootCommandResult(-1, "", "")
+            }
+
+            fun makeFeedback(
+                overlayHidden: Boolean,
+                events: MutableList<String>,
+                onAcquire: suspend () -> Unit = {},
+            ): CaptureFeedbackPort = object : CaptureFeedbackPort {
+                override fun showLoading(taskId: Long, message: String) = Unit
+                override fun showPendingOverlay(
+                    taskId: Long,
+                    candidate: PendingCaptureCandidate,
+                    countdownSec: Int,
+                    onCommit: (CaptureUserOverrides?) -> Unit,
+                    onDismiss: () -> Unit,
+                    onHandoffToFullEdit: () -> Unit,
+                ) = Unit
+                override fun showSavedFeedback(saved: CaptureIngestResult.Saved) = Unit
+                override fun showTerminalNotice(message: String) = Unit
+                override fun setOverlayHiddenForScreenshot(hidden: Boolean): Boolean = false
+                override suspend fun acquireScreenshotHideLease(): ScreenshotHideLease {
+                    events.add("acquire:$overlayHidden")
+                    onAcquire()
+                    return object : ScreenshotHideLease {
+                        override val overlayHidden: Boolean = overlayHidden
+                        override fun release() {
+                            events.add("release")
+                        }
+                    }
+                }
+            }
+
+            // 1. Fast path with visible overlay: acquires lease -> hides pill -> settle delay -> capture -> restores pill -> releases lease.
+            run {
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val events = ArrayList<String>()
+                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = true, events)) { events.add("pill:$it") }
+                    val t0 = System.currentTimeMillis()
+                    val frame = RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                        host = host,
+                        shell = unusedShell,
+                        state = RootCaptureState(),
+                        overlaySettleDelayMs = 40L,
+                    ) {
+                        events.add("capture")
+                        dummyFrame
+                    }
+                    val elapsed = System.currentTimeMillis() - t0
+                    frame shouldBe dummyFrame
+                    (elapsed >= 30L).shouldBeTrue()
+                    events shouldBe listOf("acquire:true", "pill:true", "capture", "pill:false", "release")
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // 2. No-overlay path (`overlayHidden = false`): skips settle delay yet STILL releases lease!
+            run {
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val events = ArrayList<String>()
+                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = false, events)) { events.add("pill:$it") }
+                    val t0 = System.currentTimeMillis()
+                    val frame = RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                        host = host,
+                        shell = unusedShell,
+                        state = RootCaptureState(),
+                        overlaySettleDelayMs = 500L,
+                    ) {
+                        events.add("capture")
+                        dummyFrame
+                    }
+                    val elapsed = System.currentTimeMillis() - t0
+                    frame shouldBe dummyFrame
+                    (elapsed < 250L).shouldBeTrue()
+                    events shouldBe listOf("acquire:false", "pill:true", "capture", "pill:false", "release")
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // 3. Coroutine cancelled mid-settle-delay -> unconditionally restores pill, releases lease, and rethrows CancellationException.
+            run {
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val events = ArrayList<String>()
+                    val pillHidden = CompletableDeferred<Unit>()
+                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = true, events)) {
+                        events.add("pill:$it")
+                        if (it) pillHidden.complete(Unit)
+                    }
+                    var caughtCancel = false
+                    val job = scope.launch {
+                        try {
+                            RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                                host = host,
+                                shell = unusedShell,
+                                state = RootCaptureState(),
+                                overlaySettleDelayMs = 5_000L,
+                            ) {
+                                events.add("capture")
+                                dummyFrame
+                            }
+                        } catch (_: CancellationException) {
+                            caughtCancel = true
+                        }
+                    }
+                    pillHidden.await()
+                    job.cancel()
+                    job.join()
+                    caughtCancel.shouldBeTrue()
+                    events shouldBe listOf("acquire:true", "pill:true", "pill:false", "release")
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // 4. Coroutine cancelled mid-screencap -> unconditionally restores pill, releases lease, and rethrows CancellationException.
+            run {
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val events = ArrayList<String>()
+                    val enteredCapture = CompletableDeferred<Unit>()
+                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = false, events)) { events.add("pill:$it") }
+                    var caughtCancel = false
+                    val job = scope.launch {
+                        try {
+                            RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                                host = host,
+                                shell = unusedShell,
+                                state = RootCaptureState(),
+                                overlaySettleDelayMs = 60L,
+                            ) {
+                                events.add("capture")
+                                enteredCapture.complete(Unit)
+                                delay(5_000L)
+                                dummyFrame
+                            }
+                        } catch (_: CancellationException) {
+                            caughtCancel = true
+                        }
+                    }
+                    enteredCapture.await()
+                    job.cancel()
+                    job.join()
+                    caughtCancel.shouldBeTrue()
+                    events shouldBe listOf("acquire:false", "pill:true", "capture", "pill:false", "release")
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // 5. Exception in setDebugPillTemporarilyHidden(true) or (false) STILL guarantees hideLease.release()!
+            run {
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    val events = ArrayList<String>()
+                    val host = testCaptureHost(scope, makeFeedback(overlayHidden = true, events)) { hidden ->
+                        events.add("pill:$hidden")
+                        throw IllegalStateException("synthetic pill error ($hidden)")
+                    }
+                    shouldThrow<IllegalStateException> {
+                        RootCaptureProbeHelpers.captureScreenFrameWithOverlaysHidden(
+                            host = host,
+                            shell = unusedShell,
+                            state = RootCaptureState(),
+                            overlaySettleDelayMs = 60L,
+                        ) { dummyFrame }
+                    }
+                    events shouldBe listOf("acquire:true", "pill:true", "pill:false", "release")
+                } finally {
+                    scope.cancel()
+                }
             }
         }
 }

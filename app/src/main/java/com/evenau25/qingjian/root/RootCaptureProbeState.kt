@@ -13,6 +13,7 @@ package com.evenau25.qingjian.root
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.core.graphics.scale
+import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.core.DetectionDiagnostic
 import com.evenau25.qingjian.core.DiagnosticSignals
 import com.evenau25.qingjian.core.Direction
@@ -22,6 +23,7 @@ import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
@@ -110,6 +112,31 @@ internal object RootCaptureProbeHelpers {
 
     @Volatile
     private var lastRawFrameSizeHint: Int = 0
+
+    /**
+     * Acquires a token-scoped temporary hide lease around `screencap` so main-thread stalls (>300ms),
+     * overlapping captures, or coroutine cancellation can never leave the confirmation overlay stuck hidden.
+     */
+    suspend fun captureScreenFrameWithOverlaysHidden(
+        host: CaptureRuntimeHost,
+        shell: ShellRunner,
+        state: RootCaptureState,
+        overlaySettleDelayMs: Long,
+        capture: suspend () -> CapturedFrame? = { captureScreenFrame(shell, state) },
+    ): CapturedFrame? {
+        val hideLease = host.captureFeedback.acquireScreenshotHideLease()
+        return try {
+            host.setDebugPillTemporarilyHidden(true)
+            if (hideLease.overlayHidden) delay(overlaySettleDelayMs)
+            capture()
+        } finally {
+            try {
+                host.setDebugPillTemporarilyHidden(false)
+            } finally {
+                hideLease.release()
+            }
+        }
+    }
 
     /**
      * Captures the display strictly in RAM, preferring zero-PNG raw `screencap` (saving 250–500ms

@@ -82,6 +82,10 @@ internal class FloatingConfirmOverlay(
     val isUserInteracting: Boolean
         get() = editState.expanded || countdown.userPaused
 
+    /** True when this overlay is attached, unsettled, and currently hidden for a screenshot capture. */
+    val isTemporarilyHidden: Boolean
+        get() = attached && !countdown.settled && countdown.hiddenForScreenshot
+
     fun show(): Boolean {
         val metrics = windowManager.currentWindowMetrics
         val topInset = metrics.windowInsets.getInsetsIgnoringVisibility(

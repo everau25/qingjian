@@ -13,6 +13,7 @@ import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.model.TransactionReviewState
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Lightweight read-only transaction summary surfaced to overlay, notifications, and dedup feedback. */
 data class CapturedTxSummary(
@@ -193,6 +194,45 @@ interface RecognitionTaskPort {
     suspend fun recoverInterrupted(sessionMinTaskId: Long?)
 }
 
+/**
+ * Token-scoped lease representing one screenshot capture's temporary overlay hide request.
+ * Callers MUST always call [release] in a `finally` block; [release] is non-suspending,
+ * thread-safe, and idempotent so coroutine cancellation or double-release can never leave an
+ * overlay stuck hidden or prematurely restore another capture's active hide.
+ */
+interface ScreenshotHideLease : AutoCloseable {
+    /**
+     * `true` when an attached confirmation overlay is currently hidden on screen and the caller
+     * should wait a brief compositor settle delay before capturing the frame.
+     */
+    val overlayHidden: Boolean
+
+    fun release()
+
+    override fun close() = release()
+
+    companion object {
+        val NO_OP: ScreenshotHideLease = object : ScreenshotHideLease {
+            override val overlayHidden: Boolean = false
+            override fun release() = Unit
+        }
+    }
+}
+
+private class LegacyScreenshotHideLease(
+    private val port: CaptureFeedbackPort,
+) : ScreenshotHideLease {
+    private val released = AtomicBoolean(false)
+
+    override val overlayHidden: Boolean = true
+
+    override fun release() {
+        if (released.compareAndSet(false, true)) {
+            port.setOverlayHiddenForScreenshot(false)
+        }
+    }
+}
+
 /** UI feedback port bridging capture pipeline to floating countdown overlay & API 36 Live Update notifications. */
 interface CaptureFeedbackPort {
     fun showLoading(taskId: Long, message: String)
@@ -213,6 +253,20 @@ interface CaptureFeedbackPort {
     /**
      * Temporarily hides or restores any visible floating confirmation overlay around `screencap`
      * without dismissing or losing the pending candidate. Returns `true` when visibility changed.
+     * Prefer [acquireScreenshotHideLease] for token-scoped, cancellation-safe screenshot hiding.
      */
     fun setOverlayHiddenForScreenshot(hidden: Boolean): Boolean
+
+    /**
+     * Acquires a token-scoped temporary hide lease for a single screenshot capture.
+     * Waits up to a bounded timeout for the main thread to apply the hide; on timeout or
+     * cancellation the lease is automatically revoked and reconciled so a late main-thread task
+     * can never leave the confirmation overlay stuck invisible.
+     */
+    suspend fun acquireScreenshotHideLease(): ScreenshotHideLease =
+        if (setOverlayHiddenForScreenshot(true)) {
+            LegacyScreenshotHideLease(this)
+        } else {
+            ScreenshotHideLease.NO_OP
+        }
 }

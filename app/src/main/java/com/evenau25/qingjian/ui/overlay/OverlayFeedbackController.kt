@@ -28,6 +28,7 @@ import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
+import com.evenau25.qingjian.domain.port.ScreenshotHideLease
 import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +78,11 @@ class OverlayFeedbackController(
     private val presentation = OverlayPresentationController<OverlayRequest>(
         isDryRun = { it.isDryRun },
         isManualMode = { it.countdownSec <= 0 },
+    )
+
+    private val screenshotHide = OverlayScreenshotHideCoordinator(
+        mainScheduler = HandlerMainThreadScheduler(mainHandler),
+        applyHiddenOnMain = ::applyHiddenOnMain,
     )
 
     @Volatile
@@ -136,22 +142,11 @@ class OverlayFeedbackController(
         }
     }
 
-    override fun setOverlayHiddenForScreenshot(hidden: Boolean): Boolean {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return setHiddenOnMain(hidden)
-        }
-        val changed = AtomicBoolean(false)
-        val latch = CountDownLatch(1)
-        mainHandler.post {
-            try {
-                changed.set(setHiddenOnMain(hidden))
-            } finally {
-                latch.countDown()
-            }
-        }
-        runCatching { latch.await(300L, TimeUnit.MILLISECONDS) }
-        return changed.get()
-    }
+    override suspend fun acquireScreenshotHideLease(): ScreenshotHideLease =
+        screenshotHide.acquireLease()
+
+    override fun setOverlayHiddenForScreenshot(hidden: Boolean): Boolean =
+        screenshotHide.setLegacyHiddenSync(hidden)
 
     /** Synchronously tears down any visible overlay on the main thread (never used for screenshot hide). */
     fun dismissImmediate(notifyDismiss: Boolean = true): Boolean {
@@ -310,7 +305,9 @@ class OverlayFeedbackController(
                     }
                     is OverlayPresentationController.LoadCompleteAction.Mounted -> {
                         activeOverlay = overlay
-                        if (outcome.hiddenForScreenshot) {
+                        val shouldHide = screenshotHide.isHidden()
+                        presentation.setHiddenForScreenshot(shouldHide)
+                        if (shouldHide) {
                             overlay.setTemporarilyHidden(true)
                         }
                     }
@@ -330,10 +327,11 @@ class OverlayFeedbackController(
         launchOverlayView(next.item, next.loadToken)
     }
 
-    private fun setHiddenOnMain(hidden: Boolean): Boolean {
-        val changed = presentation.setHiddenForScreenshot(hidden)
-        val viewChanged = activeOverlay?.setTemporarilyHidden(hidden) == true
-        return changed || viewChanged
+    private fun applyHiddenOnMain(shouldHide: Boolean): Boolean {
+        presentation.setHiddenForScreenshot(shouldHide)
+        val overlay = activeOverlay ?: return false
+        overlay.setTemporarilyHidden(shouldHide)
+        return shouldHide && overlay.isTemporarilyHidden
     }
 
     private fun dismissOnMainLocked(notifyDismiss: Boolean): Boolean {

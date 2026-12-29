@@ -18,6 +18,7 @@ import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
+import com.evenau25.qingjian.domain.port.ScreenshotHideLease
 import com.evenau25.qingjian.pbt.runBugProperty
 import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
@@ -38,8 +39,21 @@ import io.kotest.property.arbitrary.long
 import io.kotest.property.arbitrary.map
 import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import java.io.File
+import java.util.ArrayDeque as JArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Stateful property-based tests for [OverlayQueueCoordinator] covering `BUG-OVERLAY-01`:
@@ -696,4 +710,280 @@ class OverlayCollisionQueuePropertyTest {
         }
         error("Unable to locate OverlayFeedbackController.kt")
     }
+
+    private class FakeMainThreadScheduler(
+        private val ignoreRemoveCallbacks: Boolean = false,
+    ) : OverlayMainThreadScheduler {
+        private val queueLock = Any()
+        private val queue = JArrayDeque<Runnable>()
+        private val mainThreadFlag = ThreadLocal.withInitial { false }
+
+        override fun isMainThread(): Boolean = mainThreadFlag.get() == true
+
+        override fun post(task: Runnable): Boolean {
+            synchronized(queueLock) { queue.addLast(task) }
+            return true
+        }
+
+        override fun removeCallbacks(task: Runnable) {
+            if (ignoreRemoveCallbacks) return
+            synchronized(queueLock) { queue.remove(task) }
+        }
+
+        fun pendingCount(): Int = synchronized(queueLock) { queue.size }
+
+        fun drainOne(): Boolean {
+            val next = synchronized(queueLock) { queue.pollFirst() } ?: return false
+            val prev = mainThreadFlag.get()
+            mainThreadFlag.set(true)
+            try {
+                next.run()
+            } finally {
+                mainThreadFlag.set(prev)
+            }
+            return true
+        }
+
+        fun drainAll() {
+            while (drainOne()) {
+                // drain FIFO queue completely
+            }
+        }
+    }
+
+    @Test
+    fun `B08 T7 boundary race where hideTask applies hide right as timeout fires still restores via reconcile`(): Unit =
+        runBlocking {
+            val scheduler = FakeMainThreadScheduler()
+            val enteredHide = CountDownLatch(1)
+            val allowHideFinish = CountDownLatch(1)
+            var viewHidden = false
+
+            val coordinator = OverlayScreenshotHideCoordinator(
+                mainScheduler = scheduler,
+                applyHiddenOnMain = { shouldHide ->
+                    viewHidden = shouldHide
+                    if (shouldHide && enteredHide.count > 0L) {
+                        enteredHide.countDown()
+                        allowHideFinish.await(2L, TimeUnit.SECONDS)
+                    }
+                    shouldHide
+                },
+                waitTimeoutMs = 40L,
+            )
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val acquireDeferred = scope.async { coordinator.acquireLease(timeoutMs = 40L) }
+                // Wait until hideTask is posted to the fake main scheduler.
+                val deadline = System.currentTimeMillis() + 1_000L
+                while (scheduler.pendingCount() == 0 && System.currentTimeMillis() < deadline) {
+                    delay(2L)
+                }
+                scheduler.pendingCount() shouldBe 1
+
+                // Start executing hideTask on a simulated main thread, pausing INSIDE applyHiddenOnMain(true)
+                // after setting viewHidden = true while acquireLease times out!
+                val mainRunner = scope.launch(Dispatchers.IO) { scheduler.drainOne() }
+                enteredHide.await(1L, TimeUnit.SECONDS).shouldBeTrue()
+
+                // acquireLease times out -> revokes token & enqueues reconcile task.
+                val lease = acquireDeferred.await()
+                lease.overlayHidden.shouldBeFalse()
+                coordinator.activeLeaseCount() shouldBe 0
+                coordinator.isHidden().shouldBeFalse()
+
+                // Unblock hideTask so it completes, then drain the posted reconcile task on main thread.
+                allowHideFinish.countDown()
+                mainRunner.join()
+                scheduler.drainAll()
+
+                viewHidden.shouldBeFalse()
+                coordinator.activeLeaseCount() shouldBe 0
+            } finally {
+                allowHideFinish.countDown()
+                scope.cancel()
+            }
+        }
+
+    @Test
+    fun `B08 T8 coroutine cancellation mid-hide-wait immediately revokes token and propagates CancellationException`(): Unit =
+        runBlocking {
+            // Even if removeCallbacks fails/races, late hideTask MUST NOT hide overlay because token was revoked!
+            val scheduler = FakeMainThreadScheduler(ignoreRemoveCallbacks = true)
+            var viewHidden = false
+            val coordinator = OverlayScreenshotHideCoordinator(
+                mainScheduler = scheduler,
+                applyHiddenOnMain = { shouldHide ->
+                    viewHidden = shouldHide
+                    shouldHide
+                },
+                waitTimeoutMs = 5_000L,
+            )
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                var caughtCancel = false
+                val startMs = System.currentTimeMillis()
+                val job = scope.launch {
+                    try {
+                        coordinator.acquireLease(timeoutMs = 5_000L)
+                    } catch (_: CancellationException) {
+                        caughtCancel = true
+                    }
+                }
+                val deadline = System.currentTimeMillis() + 1_000L
+                while (scheduler.pendingCount() == 0 && System.currentTimeMillis() < deadline) {
+                    delay(2L)
+                }
+                scheduler.pendingCount() shouldBe 1
+
+                job.cancel()
+                job.join()
+                val elapsedMs = System.currentTimeMillis() - startMs
+
+                caughtCancel.shouldBeTrue()
+                (elapsedMs < 1_000L).shouldBeTrue()
+                coordinator.activeLeaseCount() shouldBe 0
+                coordinator.isHidden().shouldBeFalse()
+
+                // Drain delayed queue (including the unremoved hideTask + reconcileTask): overlay NEVER stays hidden!
+                scheduler.drainAll()
+                viewHidden.shouldBeFalse()
+            } finally {
+                scope.cancel()
+            }
+        }
+
+    private sealed interface HideOp {
+        data object AcquireFast : HideOp
+        data object AcquireTimeout : HideOp
+        data object AcquireCancelMidWait : HideOp
+        data class Release(val index: Int) : HideOp
+        data class DoubleRelease(val index: Int) : HideOp
+        data object DrainOne : HideOp
+        data object DrainAll : HideOp
+        data class SetOverlayAttached(val attached: Boolean) : HideOp
+    }
+
+    @Test
+    fun `B08 T9 arbitrary acquire, timeout, mid-wait cancel, overlapping release, and drains converge strictly`() =
+        runBugProperty(
+            bugId = "B08",
+            testName = "screenshot_hide_lease_set_convergence",
+            iterations = 35,
+        ) { config ->
+            val opArb: Arb<HideOp> = Arb.choice(
+                Arb.element(HideOp.AcquireFast),
+                Arb.element(HideOp.AcquireTimeout),
+                Arb.element(HideOp.AcquireCancelMidWait),
+                Arb.int(0..5).map { HideOp.Release(it) },
+                Arb.int(0..5).map { HideOp.DoubleRelease(it) },
+                Arb.element(HideOp.DrainOne),
+                Arb.element(HideOp.DrainAll),
+                Arb.boolean().map { HideOp.SetOverlayAttached(it) },
+            )
+            val opsArb = Arb.list(opArb, 1..20).withEdgecases(
+                listOf(
+                    listOf(
+                        HideOp.AcquireFast,
+                        HideOp.AcquireTimeout,
+                        HideOp.AcquireFast,
+                        HideOp.DoubleRelease(0),
+                        HideOp.DrainAll,
+                        HideOp.Release(1),
+                        HideOp.DrainAll,
+                    ),
+                    listOf(
+                        HideOp.AcquireTimeout,
+                        HideOp.AcquireCancelMidWait,
+                        HideOp.DrainAll,
+                        HideOp.AcquireFast,
+                        HideOp.Release(0),
+                        HideOp.DrainAll,
+                    ),
+                ),
+            )
+
+            checkAll(config, opsArb) { ops ->
+                val scheduler = FakeMainThreadScheduler()
+                var overlayAttached = true
+                var viewHidden = false
+                val coordinator = OverlayScreenshotHideCoordinator(
+                    mainScheduler = scheduler,
+                    applyHiddenOnMain = { shouldHide ->
+                        if (!overlayAttached) {
+                            viewHidden = false
+                            false
+                        } else {
+                            viewHidden = shouldHide
+                            shouldHide
+                        }
+                    },
+                    waitTimeoutMs = 15L,
+                )
+                val heldLeases = ArrayList<ScreenshotHideLease>()
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                try {
+                    for (op in ops) {
+                        when (op) {
+                            HideOp.AcquireFast -> {
+                                val deferred = scope.async { coordinator.acquireLease(timeoutMs = 500L) }
+                                val deadline = System.currentTimeMillis() + 500L
+                                while (!deferred.isCompleted && System.currentTimeMillis() < deadline) {
+                                    scheduler.drainAll()
+                                    delay(1L)
+                                }
+                                heldLeases.add(deferred.await())
+                            }
+                            HideOp.AcquireTimeout -> {
+                                val lease = coordinator.acquireLease(timeoutMs = 5L)
+                                lease.overlayHidden.shouldBeFalse()
+                            }
+                            HideOp.AcquireCancelMidWait -> {
+                                val job = scope.launch { coordinator.acquireLease(timeoutMs = 500L) }
+                                delay(2L)
+                                job.cancel()
+                                job.join()
+                            }
+                            is HideOp.Release -> {
+                                if (heldLeases.isNotEmpty()) {
+                                    heldLeases.removeAt(op.index % heldLeases.size).release()
+                                }
+                            }
+                            is HideOp.DoubleRelease -> {
+                                if (heldLeases.isNotEmpty()) {
+                                    val lease = heldLeases.removeAt(op.index % heldLeases.size)
+                                    lease.release()
+                                    lease.release()
+                                }
+                            }
+                            HideOp.DrainOne -> {
+                                scheduler.drainOne()
+                            }
+                            HideOp.DrainAll -> {
+                                scheduler.drainAll()
+                                viewHidden shouldBe (overlayAttached && heldLeases.isNotEmpty())
+                                coordinator.activeLeaseCount() shouldBe heldLeases.size
+                            }
+                            is HideOp.SetOverlayAttached -> {
+                                overlayAttached = op.attached
+                                if (!overlayAttached) viewHidden = false
+                            }
+                        }
+                    }
+
+                    // Final quiescence invariant: releasing all leases + draining always restores visibility!
+                    heldLeases.forEach { it.release() }
+                    heldLeases.clear()
+                    scheduler.drainAll()
+                    coordinator.activeLeaseCount() shouldBe 0
+                    coordinator.isHidden().shouldBeFalse()
+                    viewHidden.shouldBeFalse()
+                } finally {
+                    heldLeases.forEach { it.release() }
+                    scope.cancel()
+                }
+            }
+        }
 }
