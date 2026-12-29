@@ -17,6 +17,7 @@ import com.evenau25.qingjian.domain.model.TRASH_RETENTION_DAYS
 import com.evenau25.qingjian.domain.model.TRASH_RETENTION_MS
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.model.TransactionSource
+import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.model.decodeTrashedIdentities
 import com.evenau25.qingjian.domain.model.encodeTrashedIdentities
 import com.evenau25.qingjian.domain.model.remainingTrashDays
@@ -30,12 +31,15 @@ import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotBeBlank
 import io.kotest.property.Arb
 import io.kotest.property.arbitrary.boolean
 import io.kotest.property.arbitrary.enum
 import io.kotest.property.arbitrary.long
 import io.kotest.property.checkAll
+import kotlinx.coroutines.test.runTest
 import org.junit.Test
 import java.time.Instant
 
@@ -380,4 +384,360 @@ class TrashBinLifecyclePropertyTest {
                 db.accountRepo.getById(parentAcc.id).shouldNotBeNull().balanceCents shouldBe 194_000L
             }
         }
+
+    @Test
+    fun `B05 re-imported bill rejects duplicate trash restore preserves balance and restores after undo`() =
+        runBugProperty(
+            bugId = "B05",
+            testName = "reimportedBillRejectsDuplicateTrashRestoreAndRestoresAfterUndo",
+            iterations = 40,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<AccountType>(),
+                Arb.long(100L..50_000L),
+            ) { accType, expenseCents ->
+                val clock = TestClockPort(baseMs)
+                val db = FakeDomainDatabase()
+                val fixture = db.useCases(clock)
+                val basics = db.seedBasicLedgerAndCategories()
+                val initialBalance = 100_000L
+                val acc = db.seedAccount("acc_1", "日常卡", accType, initialBalance)
+                val expectedAfterExpense = if (accType == AccountType.ASSET) {
+                    initialBalance - expenseCents
+                } else {
+                    initialBalance + expenseCents
+                }
+                val originalIds = listOf(TransactionIdentity(scope = "alipay", value = "202612019001"))
+
+                val original = fixture.commit.add(
+                    TransactionDraft(
+                        ledgerId = basics.ledgerId,
+                        type = TransactionKind.EXPENSE,
+                        amountCents = expenseCents,
+                        categoryId = basics.foodCategoryId,
+                        accountId = acc.id,
+                        merchant = "咖啡店",
+                        note = "美式",
+                        occurredAtMs = baseMs,
+                        identities = originalIds,
+                        discountCents = 150L,
+                    ),
+                )
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe expectedAfterExpense
+
+                val backupJson = fixture.backup.exportJson()
+                val deletedSnapshot = fixture.manage.deleteTransactionWithSnapshot(original.id)
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe initialBalance
+                val trashed = db.trashRepo.getAll().single()
+                trashed.uid shouldBe original.uid
+
+                // Incrementally re-import the same JSON backup -> live bill recreated with original UID.
+                val preview = fixture.importer.preview(backupJson.toByteArray(Charsets.UTF_8), "backup.json")
+                val imported = fixture.importer.commit(preview, basics.ledgerId, skipDuplicates = true)
+                imported.importedTransactionIds shouldHaveSize 1
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe expectedAfterExpense
+                db.txRepo.getByUid(original.uid).shouldNotBeNull()
+                db.trashRepo.getAll() shouldHaveSize 1
+
+                // 1. Restoring from trash MUST be rejected without re-UID duplication or double-deduct.
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.restoreFromTrash(trashed.id)
+                }.message.shouldNotBeNull().shouldContain("已存在")
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe expectedAfterExpense
+                db.txRepo.getAll().map { it.uid } shouldBe listOf(original.uid)
+                db.trashRepo.getAll().map { it.id } shouldBe listOf(trashed.id)
+
+                // 2. Snackbar undo while trash row still exists MUST also be rejected cleanly.
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.restoreTransaction(deletedSnapshot)
+                }.message.shouldNotBeNull().shouldContain("已存在")
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe expectedAfterExpense
+                db.txRepo.getAll().map { it.uid } shouldBe listOf(original.uid)
+                db.trashRepo.getAll().map { it.id } shouldBe listOf(trashed.id)
+
+                // 3. Undoing the import batch frees the UID so restoring from trash succeeds cleanly.
+                val undo = fixture.importer.undoBatch(imported.batch.id)
+                undo.found.shouldBeTrue()
+                undo.deletedTransactionCount shouldBe 1
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe initialBalance
+                db.txRepo.getAll().shouldBeEmpty()
+
+                val restoredAfterUndo = fixture.manage.restoreFromTrash(trashed.id)
+                restoredAfterUndo.transaction.uid shouldBe original.uid
+                restoredAfterUndo.transaction.discountCents shouldBe 150L
+                db.identityRepo.getByTransactionId(restoredAfterUndo.transaction.id) shouldBe originalIds
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe expectedAfterExpense
+                db.trashRepo.getAll().shouldBeEmpty()
+                db.txRepo.getAll() shouldHaveSize 1
+
+                // 4. Permanent delete cleans trash without touching balance; stale snackbar undo
+                //    after trash removal (fallback branch) STILL rejects with DomainValidationException.
+                val deletedAgain = fixture.manage.deleteTransactionWithSnapshot(restoredAfterUndo.transaction.id)
+                val trashedAgain = db.trashRepo.getAll().single()
+                val preview2 = fixture.importer.preview(backupJson.toByteArray(Charsets.UTF_8), "backup.json")
+                fixture.importer.commit(preview2, basics.ledgerId, skipDuplicates = true).importedTransactionIds shouldHaveSize 1
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.restoreFromTrash(trashedAgain.id)
+                }
+                fixture.manage.deleteTrashedPermanently(trashedAgain.id)
+                db.trashRepo.getAll().shouldBeEmpty()
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe expectedAfterExpense
+
+                shouldThrow<DomainValidationException> {
+                    fixture.manage.restoreTransaction(deletedAgain)
+                }.message.shouldNotBeNull().shouldContain("已存在")
+                db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe expectedAfterExpense
+                db.txRepo.getAll().map { it.uid } shouldBe listOf(original.uid)
+            }
+        }
+
+    @Test
+    fun `B05 parent and refund batch deleted then re-imported via JSON guard duplicates and preserve relink`() =
+        runBugProperty(
+            bugId = "B05",
+            testName = "parentRefundReimportDuplicateTrashRestoreGuards",
+            iterations = 30,
+        ) { config ->
+            checkAll(
+                config,
+                Arb.enum<AccountType>(),
+                Arb.long(5_000L..60_000L),
+                Arb.long(100L..4_999L),
+            ) { accType, expenseCents, refundCents ->
+                val initialBalance = 200_000L
+                val netDelta = if (accType == AccountType.ASSET) -expenseCents + refundCents else expenseCents - refundCents
+                val parentOnlyDelta = if (accType == AccountType.ASSET) -expenseCents else expenseCents
+
+                // Case A: Both parent and refund were re-imported via JSON -> neither may be restored from trash.
+                run {
+                    val clock = TestClockPort(baseMs)
+                    val db = FakeDomainDatabase()
+                    val fixture = db.useCases(clock)
+                    val basics = db.seedBasicLedgerAndCategories()
+                    val acc = db.seedAccount("acc_both", "招行卡", accType, initialBalance)
+
+                    val parent = fixture.commit.add(
+                        TransactionDraft(
+                            ledgerId = basics.ledgerId,
+                            type = TransactionKind.EXPENSE,
+                            amountCents = expenseCents,
+                            categoryId = basics.foodCategoryId,
+                            accountId = acc.id,
+                            merchant = "京东自营",
+                            occurredAtMs = baseMs,
+                        ),
+                    )
+                    val refund = fixture.commit.add(
+                        TransactionDraft(
+                            ledgerId = basics.ledgerId,
+                            type = TransactionKind.REFUND,
+                            amountCents = refundCents,
+                            categoryId = basics.foodCategoryId,
+                            accountId = acc.id,
+                            refundOfId = parent.id,
+                            merchant = "京东自营",
+                            occurredAtMs = baseMs + 60_000L,
+                        ),
+                    )
+                    val bothJson = fixture.backup.exportJson()
+
+                    fixture.manage.deleteTransactionsBatch(linkedSetOf(parent.id, refund.id)) shouldBe 2
+                    db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe initialBalance
+                    val trashedParent = db.trashRepo.getAll().first { it.uid == parent.uid }
+                    val trashedRefund = db.trashRepo.getAll().first { it.uid == refund.uid }
+
+                    val preview = fixture.importer.preview(bothJson.toByteArray(Charsets.UTF_8), "both.json")
+                    fixture.importer.commit(preview, basics.ledgerId, skipDuplicates = true).importedTransactionIds shouldHaveSize 2
+                    db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + netDelta)
+
+                    shouldThrow<DomainValidationException> {
+                        fixture.manage.restoreFromTrash(trashedParent.id)
+                    }.message.shouldNotBeNull().shouldContain("已存在")
+                    shouldThrow<DomainValidationException> {
+                        fixture.manage.restoreFromTrash(trashedRefund.id)
+                    }.message.shouldNotBeNull().shouldContain("已存在")
+                    db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + netDelta)
+                    db.txRepo.getAll().map { it.uid }.toSet() shouldBe setOf(parent.uid, refund.uid)
+                    db.txRepo.getAll() shouldHaveSize 2
+                    db.trashRepo.getAll() shouldHaveSize 2
+                }
+
+                // Case B: Only parent was re-imported via JSON -> parent restore rejected, refund restore relinks cleanly.
+                run {
+                    val clock = TestClockPort(baseMs)
+                    val db = FakeDomainDatabase()
+                    val fixture = db.useCases(clock)
+                    val basics = db.seedBasicLedgerAndCategories()
+                    val acc = db.seedAccount("acc_parent_only", "农行卡", accType, initialBalance)
+
+                    val parent = fixture.commit.add(
+                        TransactionDraft(
+                            ledgerId = basics.ledgerId,
+                            type = TransactionKind.EXPENSE,
+                            amountCents = expenseCents,
+                            categoryId = basics.foodCategoryId,
+                            accountId = acc.id,
+                            merchant = "淘宝旗舰店",
+                            occurredAtMs = baseMs,
+                        ),
+                    )
+                    val parentOnlyJson = fixture.backup.exportJson()
+                    val refund = fixture.commit.add(
+                        TransactionDraft(
+                            ledgerId = basics.ledgerId,
+                            type = TransactionKind.REFUND,
+                            amountCents = refundCents,
+                            categoryId = basics.foodCategoryId,
+                            accountId = acc.id,
+                            refundOfId = parent.id,
+                            merchant = "淘宝旗舰店",
+                            occurredAtMs = baseMs + 60_000L,
+                        ),
+                    )
+
+                    fixture.manage.deleteTransactionsBatch(linkedSetOf(parent.id, refund.id)) shouldBe 2
+                    val trashedParent = db.trashRepo.getAll().first { it.uid == parent.uid }
+                    val trashedRefund = db.trashRepo.getAll().first { it.uid == refund.uid }
+
+                    val preview = fixture.importer.preview(parentOnlyJson.toByteArray(Charsets.UTF_8), "parent.json")
+                    fixture.importer.commit(preview, basics.ledgerId, skipDuplicates = true).importedTransactionIds shouldHaveSize 1
+                    val reimportedParent = db.txRepo.getByUid(parent.uid).shouldNotBeNull()
+                    db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + parentOnlyDelta)
+
+                    shouldThrow<DomainValidationException> {
+                        fixture.manage.restoreFromTrash(trashedParent.id)
+                    }.message.shouldNotBeNull().shouldContain("已存在")
+                    db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + parentOnlyDelta)
+
+                    val restoredRefund = fixture.manage.restoreFromTrash(trashedRefund.id)
+                    restoredRefund.transaction.uid shouldBe refund.uid
+                    restoredRefund.transaction.refundOfId shouldBe reimportedParent.id
+                    db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe (initialBalance + netDelta)
+                    db.txRepo.getAll() shouldHaveSize 2
+                    db.trashRepo.getAll().map { it.id } shouldBe listOf(trashedParent.id)
+                }
+            }
+        }
+
+    @Test
+    fun `B05 duplicate trash rows whitespace-padded UID and blank legacy UID fallback behave safely`() = runTest {
+        val clock = TestClockPort(baseMs)
+        val db = FakeDomainDatabase()
+        val fixture = db.useCases(clock)
+        val basics = db.seedBasicLedgerAndCategories()
+        val acc = db.seedAccount("acc_edge", "工行卡", AccountType.ASSET, 100_000L)
+
+        // 1. Two trash rows for the same UID (delete -> re-import -> delete again):
+        //    restoring the newer succeeds, restoring the older is rejected.
+        val tx = fixture.commit.add(
+            TransactionDraft(
+                uid = "uid-dup-trash",
+                ledgerId = basics.ledgerId,
+                type = TransactionKind.EXPENSE,
+                amountCents = 3_000L,
+                categoryId = basics.foodCategoryId,
+                accountId = acc.id,
+                merchant = "便利店",
+                occurredAtMs = baseMs,
+            ),
+        )
+        val json = fixture.backup.exportJson()
+        fixture.manage.deleteTransactionWithSnapshot(tx.id)
+        val olderTrashId = db.trashRepo.getAll().single().id
+
+        val preview = fixture.importer.preview(json.toByteArray(Charsets.UTF_8), "edge.json")
+        val imported = fixture.importer.commit(preview, basics.ledgerId, skipDuplicates = true)
+        clock.advanceMillis(60_000L)
+        fixture.manage.deleteTransactionWithSnapshot(imported.importedTransactionIds.single())
+        val trashRows = db.trashRepo.getAll()
+        trashRows shouldHaveSize 2
+        val newerTrashId = trashRows.first { it.id != olderTrashId }.id
+
+        val restoredNewer = fixture.manage.restoreFromTrash(newerTrashId)
+        restoredNewer.transaction.uid shouldBe "uid-dup-trash"
+        db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 97_000L
+
+        shouldThrow<DomainValidationException> {
+            fixture.manage.restoreFromTrash(olderTrashId)
+        }.message.shouldNotBeNull().shouldContain("已存在")
+        db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 97_000L
+        db.txRepo.getAll() shouldHaveSize 1
+        db.trashRepo.getAll().map { it.id } shouldBe listOf(olderTrashId)
+        fixture.manage.deleteTrashedPermanently(olderTrashId)
+
+        // 2. Whitespace-padded UID matching an existing live UID is rejected as duplicate.
+        val paddedDupTrashId = db.trashRepo.insert(
+            TrashedTransaction(
+                uid = "  uid-dup-trash  ",
+                ledgerId = basics.ledgerId,
+                type = TransactionKind.EXPENSE,
+                amountCents = 3_000L,
+                categoryId = basics.foodCategoryId,
+                accountId = acc.id,
+                merchant = "便利店",
+                occurredAtMs = baseMs,
+                deletedAtMs = clock.nowMillis(),
+            ),
+        )
+        shouldThrow<DomainValidationException> {
+            fixture.manage.restoreFromTrash(paddedDupTrashId)
+        }.message.shouldNotBeNull().shouldContain("已存在")
+        db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 97_000L
+        db.txRepo.getAll() shouldHaveSize 1
+        fixture.manage.deleteTrashedPermanently(paddedDupTrashId)
+
+        // 3. Whitespace-padded non-conflicting UID restores cleanly with trimmed UID.
+        val paddedFreshTrashId = db.trashRepo.insert(
+            TrashedTransaction(
+                uid = "  uid-fresh-trimmed  ",
+                ledgerId = basics.ledgerId,
+                type = TransactionKind.EXPENSE,
+                amountCents = 1_000L,
+                categoryId = basics.foodCategoryId,
+                accountId = acc.id,
+                merchant = "书店",
+                occurredAtMs = baseMs + 120_000L,
+                deletedAtMs = clock.nowMillis(),
+            ),
+        )
+        val restoredTrimmed = fixture.manage.restoreFromTrash(paddedFreshTrashId)
+        restoredTrimmed.transaction.uid shouldBe "uid-fresh-trimmed"
+        db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 96_000L
+
+        // 4. Blank legacy UIDs ("" and "   ") still fall back to fresh distinct random UUIDs.
+        val emptyUidTrashId = db.trashRepo.insert(
+            TrashedTransaction(
+                uid = "",
+                ledgerId = basics.ledgerId,
+                type = TransactionKind.EXPENSE,
+                amountCents = 500L,
+                categoryId = basics.foodCategoryId,
+                accountId = acc.id,
+                merchant = "旧空UID账单",
+                occurredAtMs = baseMs + 180_000L,
+                deletedAtMs = clock.nowMillis(),
+            ),
+        )
+        val blankUidTrashId = db.trashRepo.insert(
+            TrashedTransaction(
+                uid = "   ",
+                ledgerId = basics.ledgerId,
+                type = TransactionKind.EXPENSE,
+                amountCents = 500L,
+                categoryId = basics.foodCategoryId,
+                accountId = acc.id,
+                merchant = "旧空白UID账单",
+                occurredAtMs = baseMs + 240_000L,
+                deletedAtMs = clock.nowMillis(),
+            ),
+        )
+        val restoredEmpty = fixture.manage.restoreFromTrash(emptyUidTrashId)
+        val restoredBlank = fixture.manage.restoreFromTrash(blankUidTrashId)
+        restoredEmpty.transaction.uid.shouldNotBeBlank()
+        restoredBlank.transaction.uid.shouldNotBeBlank()
+        restoredEmpty.transaction.uid shouldNotBe restoredBlank.transaction.uid
+        db.trashRepo.getAll().shouldBeEmpty()
+        db.accountRepo.getById(acc.id).shouldNotBeNull().balanceCents shouldBe 95_000L
+    }
 }

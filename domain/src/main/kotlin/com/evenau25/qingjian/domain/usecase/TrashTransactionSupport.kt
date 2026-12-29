@@ -96,9 +96,26 @@ internal suspend fun archiveTransactionToTrashInTx(
 }
 
 /**
+ * Single source of truth preventing trash/undo restore from silently re-UIDing or duplicating
+ * a bill whose original non-blank UID already exists in the live ledger (e.g. re-imported via JSON/CSV).
+ */
+internal suspend fun ensureTrashUidNotAlreadyLive(
+    rawUid: String,
+    txRepo: TransactionRepositoryPort,
+) {
+    val trimmedUid = rawUid.trim()
+    if (trimmedUid.isNotEmpty() && txRepo.getByUid(trimmedUid) != null) {
+        throw DomainValidationException(
+            "账本中已存在相同账单（可能已重新导入），无法重复恢复；可彻底删除此记录或撤销导入后再恢复",
+        )
+    }
+}
+
+/**
  * Restores a [TrashedTransaction] back into the live ledger through [CommitTransactionUseCase]
- * inside an active DB transaction, re-linking refunds via `refundOfUid`, guarding deleted
- * ledgers/accounts/categories/recurring/import-batches, and removing the trash row atomically.
+ * inside an active DB transaction, rejecting non-blank UIDs already present in the live ledger,
+ * re-linking refunds via `refundOfUid`, guarding deleted ledgers/accounts/categories/recurring/
+ * import-batches, and removing the trash row atomically.
  */
 internal suspend fun restoreTrashedTransactionInTx(
     item: TrashedTransaction,
@@ -111,6 +128,8 @@ internal suspend fun restoreTrashedTransactionInTx(
     trashRepo: TrashedTransactionRepositoryPort,
     commitTransaction: CommitTransactionUseCase,
 ): TrashRestoreResult {
+    ensureTrashUidNotAlreadyLive(item.uid, txRepo)
+
     val resolvedParent = if (item.type == TransactionKind.REFUND) {
         val byId = item.refundOfId?.let { txRepo.getById(it) }
         val byUid = item.refundOfUid?.takeIf { it.isNotBlank() }?.let { txRepo.getByUid(it) }
@@ -147,11 +166,7 @@ internal suspend fun restoreTrashedTransactionInTx(
         throw DomainValidationException("原转账账户已不存在，无法恢复该转账账单")
     }
 
-    val resolvedUid = if (item.uid.isNotBlank() && txRepo.getByUid(item.uid) == null) {
-        item.uid
-    } else {
-        UUID.randomUUID().toString()
-    }
+    val resolvedUid = item.uid.trim().ifEmpty { UUID.randomUUID().toString() }
 
     val keepRecurring = item.recurringRuleId != null &&
         recurringRepo.getById(item.recurringRuleId) != null &&

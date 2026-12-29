@@ -110,6 +110,7 @@ class LedgerManagementUseCase(
                 commitTransaction = commitTransaction,
             ).transaction
         }
+        ensureTrashUidNotAlreadyLive(tx.uid, txRepo)
         commitTransaction.addInTransaction(tx.toReviewStateDraft(tx.reviewState))
     }
 
