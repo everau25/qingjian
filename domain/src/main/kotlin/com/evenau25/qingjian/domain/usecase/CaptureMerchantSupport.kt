@@ -14,6 +14,7 @@ import com.evenau25.qingjian.core.MerchantRuleMatcher
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.MerchantRule
+import com.evenau25.qingjian.domain.port.AccountRepositoryPort
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.CategoryRepositoryPort
 import com.evenau25.qingjian.domain.port.ClockPort
@@ -25,6 +26,7 @@ import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
  * resolution extracted from [CapturePipelineUseCase].
  */
 internal class CaptureMerchantSupport(
+    private val accountRepo: AccountRepositoryPort,
     private val categoryRepo: CategoryRepositoryPort,
     private val clock: ClockPort,
     private val merchantRuleRepo: MerchantRuleRepositoryPort?,
@@ -32,19 +34,36 @@ internal class CaptureMerchantSupport(
     suspend fun resolveMerchantRule(direction: Direction, merchant: String): MerchantRuleCandidate? {
         val repo = merchantRuleRepo ?: return null
         if (merchant.isBlank()) return null
-        val rules = repo.getByDirection(direction).map {
-            MerchantRuleCandidate(
-                id = it.id,
-                direction = it.direction,
-                matchMode = it.matchMode,
-                patternNormalized = it.patternNormalized,
-                categoryId = it.categoryId,
-                accountId = it.accountId,
-                isAutoLearned = it.isAutoLearned,
-                hitCount = it.hitCount,
-                updatedAtMs = it.updatedAtMs,
-            )
+        val rawRules = repo.getByDirection(direction)
+        if (rawRules.isEmpty()) return null
+        val activeCategoryIds = categoryRepo.getAll(includeArchived = false)
+            .asSequence()
+            .filter { !it.isArchived && it.direction == direction }
+            .mapTo(HashSet()) { it.id }
+        val activeAccountIds = accountRepo.getAll(includeArchived = false)
+            .asSequence()
+            .filter { !it.isArchived }
+            .mapTo(HashSet()) { it.id }
+        val rules = rawRules.mapNotNull { rule ->
+            val effectiveCategoryId = rule.categoryId?.takeIf { it in activeCategoryIds }
+            val effectiveAccountId = rule.accountId?.takeIf { it in activeAccountIds }
+            if (effectiveCategoryId == null && effectiveAccountId == null) {
+                null
+            } else {
+                MerchantRuleCandidate(
+                    id = rule.id,
+                    direction = rule.direction,
+                    matchMode = rule.matchMode,
+                    patternNormalized = rule.patternNormalized,
+                    categoryId = effectiveCategoryId,
+                    accountId = effectiveAccountId,
+                    isAutoLearned = rule.isAutoLearned,
+                    hitCount = rule.hitCount,
+                    updatedAtMs = rule.updatedAtMs,
+                )
+            }
         }
+        if (rules.isEmpty()) return null
         return MerchantRuleMatcher.matchBestRule(direction, merchant, rules)
     }
 

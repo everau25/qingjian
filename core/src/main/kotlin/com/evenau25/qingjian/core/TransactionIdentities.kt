@@ -23,9 +23,16 @@ data class TransactionIdentity(val scope: String, val value: String)
  * non-conflicting merge, and JSON serialization (zero `org.json` dependency).
  */
 object TransactionIdentities {
-    /** Internal status marker persisted in `transaction_identities` without acting as a dedup lookup key. */
+    /** Internal status markers persisted in `transaction_identities` without acting as dedup lookup keys. */
     const val BANK_CONFIRMED_SCOPE: String = "bank_confirmed"
     const val BANK_CONFIRMED_VALUE: String = "confirmed"
+    const val EXPLICIT_NON_BANK_SCOPE: String = "explicit_non_bank"
+    const val EXPLICIT_NON_BANK_VALUE: String = "confirmed"
+
+    private val internalMarkerScopes: Set<String> = setOf(
+        BANK_CONFIRMED_SCOPE,
+        EXPLICIT_NON_BANK_SCOPE,
+    )
 
     private val json = Json { ignoreUnknownKeys = false }
 
@@ -58,11 +65,12 @@ object TransactionIdentities {
     private val paymentLabel = Regex("(?:(?<![\\p{L}\\p{N}_])(?:交易号|交易单号))\\s*[:：]?\\s*([A-Za-z0-9][A-Za-z0-9_-]{3,159})")
     private val orderLabel = Regex("(?:(?<![\\p{L}\\p{N}_])(?:订单编号|订单号码|订单号))\\s*[:：]?\\s*([A-Za-z0-9][A-Za-z0-9_-]{3,159})")
 
-    fun isInternalMarkerScope(scope: String): Boolean = scope == BANK_CONFIRMED_SCOPE
+    fun isInternalMarkerScope(scope: String): Boolean = scope in internalMarkerScopes
 
     /**
-     * Single source of truth filtering out internal status markers (such as `bank_confirmed/confirmed`)
-     * before any dedup lookup, in-batch seen-set insertion, or duplicate-parent matching.
+     * Single source of truth filtering out internal status markers (such as `bank_confirmed/confirmed`
+     * and `explicit_non_bank/confirmed`) before any dedup lookup, in-batch seen-set insertion, or
+     * duplicate-parent matching.
      * Persisted markers remain intact for storage, backup export/restore, and direct per-tx status checks.
      */
     fun dedupIdentities(identities: Collection<TransactionIdentity>): List<TransactionIdentity> =

@@ -92,17 +92,26 @@ internal class FullEditCaptureCommitter(
             if (match != null) {
                 reconcileExistingInTx(draft, context, match)
             } else {
+                val effectiveOrigin = draft.origin.ifBlank { origin.capture.origin }
+                val isExplicitNonBank = CaptureDedupMarkerSupport.isExplicitNonBankCapture(
+                    draft.type, effectiveOrigin, origin.capture.text,
+                )
+                val persistedIds = if (draft.type == TransactionKind.REFUND) {
+                    emptyList()
+                } else {
+                    CaptureDedupMarkerSupport.withInternalMarkers(
+                        draft.identities + origin.identities, explicitNonBank = isExplicitNonBank,
+                    )
+                }
                 val effectiveDraft = draft.copy(
                     source = if (draft.source == TransactionSource.MANUAL) origin.capture.source.toTransactionSource() else draft.source,
-                    origin = draft.origin.ifBlank { origin.capture.origin },
+                    origin = effectiveOrigin,
                     externalTxId = draft.externalTxId ?: origin.bill.transactionId,
                     externalRefundId = if (draft.type == TransactionKind.REFUND) draft.externalRefundId ?: origin.externalRefundId else null,
-                    identities = if (draft.type == TransactionKind.REFUND) emptyList() else (draft.identities + origin.identities).distinct(),
+                    identities = persistedIds,
                 )
                 val saved = commitTransaction.addInTransaction(effectiveDraft)
-                if (saved.type == TransactionKind.EXPENSE && SubChannelResolver.hasExplicitNonBankMethod(origin.capture.text)) {
-                    dedupResolver.markExplicitWalletBalanceTx(saved.id)
-                }
+                if (isExplicitNonBank) dedupResolver.markExplicitWalletBalanceTx(saved.id)
                 origin.eventKey?.let { captureEventRepo.remember(it, origin.capture.receivedAt) }
                 FullEditCommitOutcome(transaction = saved)
             }
@@ -130,21 +139,26 @@ internal class FullEditCaptureCommitter(
         eventKey: String?,
     ): FullEditFollowUpResult? = txRunner.inTransaction {
         val existing = txRepo.getById(savedTxId) ?: return@inTransaction null
-        val alreadyConfirmedBefore = dedupResolver.loadBankConfirmedIds(listOf(existing))
-        val explicitWalletIds = dedupResolver.snapshotExplicitWalletBalanceIds()
+        val markers = dedupResolver.loadPersistedMarkers(listOf(existing))
+        val alreadyConfirmedBefore = markers.bankConfirmedIds
+        val explicitWalletIds = markers.explicitNonBankIds
         val accountsById = accountRepo.getAll(includeArchived = true).associateBy { it.id }
 
         val incomingIsBankTier = CrossAppDedupCoordinator.isBankTierOrigin(capture.origin)
         val bankConfirmed = incomingIsBankTier || CrossAppDedupCoordinator.isBankTierOrigin(existing.origin)
+        val markExplicitNonBank = !bankConfirmed && existing.id !in alreadyConfirmedBefore &&
+            CaptureDedupMarkerSupport.isExplicitNonBankCapture(existing.type, capture.origin, capture.text)
 
         val (correctedAmountCents, newDiscountCents) = resolveFollowUpDiscountAdjustment(
             existing, context, capture, bill, accountsById, alreadyConfirmedBefore, explicitWalletIds,
         )
 
-        val incomingIds = TransactionIdentities.from(capture, bill)
-        val mergedIds = if (bankConfirmed) incomingIds + CaptureDedupResolver.BANK_CONFIRMED_IDENTITY else incomingIds
+        val mergedIds = CaptureDedupMarkerSupport.withInternalMarkers(
+            TransactionIdentities.from(capture, bill), bankConfirmed, markExplicitNonBank,
+        )
         CapturePipelineSupport.mergeIdentitiesSafely(existing.id, mergedIds, identityRepo)
         if (bankConfirmed) dedupResolver.markBankConfirmedTx(existing.id)
+        else if (markExplicitNonBank) dedupResolver.markExplicitWalletBalanceTx(existing.id)
 
         val enrichedMerchant = if (!context.userEditedMerchant && existing.type != TransactionKind.TRANSFER &&
             CrossAppDedupCoordinator.isGenericExternalMerchant(existing.merchant) &&
@@ -262,10 +276,11 @@ internal class FullEditCaptureCommitter(
 
         val captureRecentTxs = recentTxs.filter(::isCapturedTransaction)
         if (captureRecentTxs.isEmpty()) return null
+        val markers = dedupResolver.loadPersistedMarkers(captureRecentTxs)
         val lookup = DedupLookupContext(
             accountsById = accountRepo.getAll(includeArchived = true).associateBy { it.id },
-            bankConfirmedIds = dedupResolver.loadBankConfirmedIds(captureRecentTxs),
-            explicitWalletIds = dedupResolver.snapshotExplicitWalletBalanceIds(),
+            bankConfirmedIds = markers.bankConfirmedIds,
+            explicitWalletIds = markers.explicitNonBankIds,
         )
         val allowForwardDiscount = !context.userEditedAmount && !context.userEditedType
 
@@ -463,16 +478,14 @@ internal class FullEditCaptureCommitter(
             importBatchId = existing.importBatchId, identities = emptyList(),
         )
         val updated = commitTransaction.updateInTransaction(existing.id, reconciledDraft)
-        val mergedIds = buildList {
-            addAll(draft.identities); addAll(origin.identities)
-            if (bankConfirmed) add(CaptureDedupResolver.BANK_CONFIRMED_IDENTITY)
-        }
+        val isExplicitNonBank = !bankConfirmed &&
+            CaptureDedupMarkerSupport.isExplicitNonBankCapture(updated.type, origin.capture.origin, origin.capture.text)
+        val mergedIds = CaptureDedupMarkerSupport.withInternalMarkers(
+            draft.identities + origin.identities, bankConfirmed, isExplicitNonBank,
+        )
         CapturePipelineSupport.mergeIdentitiesSafely(updated.id, mergedIds, identityRepo)
-        if (bankConfirmed) {
-            dedupResolver.markBankConfirmedTx(updated.id)
-        } else if (updated.type == TransactionKind.EXPENSE && SubChannelResolver.hasExplicitNonBankMethod(origin.capture.text)) {
-            dedupResolver.markExplicitWalletBalanceTx(updated.id)
-        }
+        if (bankConfirmed) dedupResolver.markBankConfirmedTx(updated.id)
+        else if (isExplicitNonBank) dedupResolver.markExplicitWalletBalanceTx(updated.id)
         origin.eventKey?.let { captureEventRepo.remember(it, origin.capture.receivedAt) }
         return FullEditCommitOutcome(updated, existing.id, existingIsBankTier)
     }

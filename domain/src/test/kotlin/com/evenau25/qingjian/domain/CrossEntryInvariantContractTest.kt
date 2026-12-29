@@ -515,7 +515,8 @@ class CrossEntryInvariantContractTest {
 
             val restoreSummary = restoredFixture.backup.restoreFromJson(backupJson)
             restoreSummary.transactionCount shouldBe 6
-            restoreSummary.identityCount shouldBe 2
+            // 2 scoped WeChat IDs (manual + OCR) + 1 persisted explicit_non_bank marker from OCR "支付方式：微信零钱" (R03)
+            restoreSummary.identityCount shouldBe 3
             restoreSummary.recurringRuleCount shouldBe 1
             restoreSummary.budgetCount shouldBe 1
             restoredDb.accountRepo.getByUid("acc_dirty").shouldBeNull()

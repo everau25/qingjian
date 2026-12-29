@@ -11,7 +11,6 @@ import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.Source
-import com.evenau25.qingjian.core.SubChannelResolver
 import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionRejection
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
@@ -62,6 +61,7 @@ class CapturePipelineUseCase(
 ) : CaptureLedgerPort {
 
     private val merchantSupport = CaptureMerchantSupport(
+        accountRepo = accountRepo,
         categoryRepo = categoryRepo,
         clock = clock,
         merchantRuleRepo = merchantRuleRepo,
@@ -366,6 +366,15 @@ class CapturePipelineUseCase(
             else -> candidate.reviewState
         }
 
+        val isExplicitNonBank = !isRefund && CaptureDedupMarkerSupport.isExplicitNonBankCapture(
+            finalType, candidate.capture.origin, candidate.capture.text,
+        )
+        val persistedIdentities = if (isRefund) {
+            emptyList()
+        } else {
+            CaptureDedupMarkerSupport.withInternalMarkers(candidate.identities, explicitNonBank = isExplicitNonBank)
+        }
+
         val saved = commitTransaction.addInTransaction(
             TransactionDraft(
                 ledgerId = candidate.ledgerId,
@@ -385,12 +394,10 @@ class CapturePipelineUseCase(
                 externalRefundId = candidate.externalRefundId,
                 reviewState = finalReviewState,
                 duplicateOfId = resolvedDuplicateOfId,
-                identities = if (isRefund) emptyList() else candidate.identities,
+                identities = persistedIdentities,
             ),
         )
-        if (!isRefund && finalType == TransactionKind.EXPENSE &&
-            SubChannelResolver.hasExplicitNonBankMethod(candidate.capture.text)
-        ) {
+        if (isExplicitNonBank) {
             dedupResolver.markExplicitWalletBalanceTx(saved.id)
         }
         candidate.eventKey?.let { captureEventRepo.remember(it, candidate.capture.receivedAt) }

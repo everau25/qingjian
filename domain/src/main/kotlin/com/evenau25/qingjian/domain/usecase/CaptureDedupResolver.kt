@@ -8,12 +8,12 @@ package com.evenau25.qingjian.domain.usecase
 
 import com.evenau25.qingjian.core.BankCrossSourceDecision
 import com.evenau25.qingjian.core.Capture
+import com.evenau25.qingjian.core.CrossAppDedupCoordinator
 import com.evenau25.qingjian.core.CrossAppDedupDecision
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.Duplicate
 import com.evenau25.qingjian.core.DuplicateDetector
 import com.evenau25.qingjian.core.ParsedBill
-import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.TransferMatchDecision
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
@@ -109,23 +109,15 @@ internal class CaptureDedupResolver(
         /** Legacy pre-v4 note marker read-only guard; new discount reconciliations use structured `discountCents`. */
         const val DISCOUNT_RECONCILE_NOTE_MARKER: String = "·立减¥"
         private const val TRACKED_TX_TTL_MS: Long = 10 * 60_000L
-        internal val BANK_CONFIRMED_IDENTITY = TransactionIdentity(
-            scope = TransactionIdentities.BANK_CONFIRMED_SCOPE,
-            value = TransactionIdentities.BANK_CONFIRMED_VALUE,
-        )
     }
 
-    internal suspend fun loadBankConfirmedIds(recentTxs: List<Transaction>): Set<Long> {
-        val confirmed = snapshotTrackedIds(bankConfirmedTxAtMs).toMutableSet()
-        for (tx in recentTxs) {
-            if (tx.id in confirmed) continue
-            if (tx.type != TransactionKind.EXPENSE && tx.type != TransactionKind.INCOME) continue
-            if (identityRepo.getByTransactionId(tx.id).any { it.scope == TransactionIdentities.BANK_CONFIRMED_SCOPE }) {
-                confirmed.add(tx.id)
-            }
-        }
-        return confirmed
-    }
+    internal suspend fun loadPersistedMarkers(recentTxs: List<Transaction>): PersistedDedupMarkers =
+        CaptureDedupMarkerSupport.loadPersistedMarkers(
+            recentTxs = recentTxs,
+            inMemoryBankConfirmedIds = snapshotTrackedIds(bankConfirmedTxAtMs),
+            inMemoryExplicitNonBankIds = snapshotTrackedIds(explicitWalletBalanceTxAtMs),
+            identityRepo = identityRepo,
+        )
 
     private fun snapshotTrackedIds(map: ConcurrentHashMap<Long, Long>): Set<Long> {
         val cutoff = clock.nowMillis() - TRACKED_TX_TTL_MS
@@ -150,8 +142,6 @@ internal class CaptureDedupResolver(
         markTracked(bankConfirmedTxAtMs, txId)
     }
 
-    internal fun snapshotExplicitWalletBalanceIds(): Set<Long> =
-        snapshotTrackedIds(explicitWalletBalanceTxAtMs)
     suspend fun findSummary(transactionId: Long): CapturedTxSummary? {
         val tx = txRepo.getById(transactionId) ?: return null
         return CapturePipelineSupport.buildSummary(tx, categoryRepo, accountRepo)
@@ -179,7 +169,7 @@ internal class CaptureDedupResolver(
         }
 
         val recentTxs = loadRecentTransactions(capture, bill)
-        val bankConfirmedIds = loadBankConfirmedIds(recentTxs)
+        val markers = loadPersistedMarkers(recentTxs)
         when (
             val cross = CapturePipelineSupport.evaluateCrossAppDedup(
                 capture = capture,
@@ -187,7 +177,7 @@ internal class CaptureDedupResolver(
                 amountCents = amountCents,
                 direction = direction,
                 recentTxs = recentTxs,
-                alreadyBankConfirmedIds = bankConfirmedIds,
+                alreadyBankConfirmedIds = markers.bankConfirmedIds,
                 txRepo = txRepo,
             )
         ) {
@@ -222,8 +212,8 @@ internal class CaptureDedupResolver(
                 direction = direction,
                 recentTxs = recentTxs,
                 accountsById = accountsById,
-                alreadyBankConfirmedIds = bankConfirmedIds,
-                explicitWalletBalanceTxIds = snapshotTrackedIds(explicitWalletBalanceTxAtMs),
+                alreadyBankConfirmedIds = markers.bankConfirmedIds,
+                explicitWalletBalanceTxIds = markers.explicitNonBankIds,
                 txRepo = txRepo,
             )
         ) {
@@ -364,7 +354,14 @@ internal class CaptureDedupResolver(
                 return MergeAttempt.RejectedAllowNew
             }
         }
-        CapturePipelineSupport.mergeIdentitiesSafely(existingTxId, identities, identityRepo)
+        val isIncomingExplicitNonBank = CaptureDedupMarkerSupport.isExplicitNonBankCapture(
+            existing.type, incomingCapture.origin, incomingCapture.text,
+        ) && !CaptureDedupMarkerSupport.hasBankConfirmedMarker(identityRepo.getByTransactionId(existing.id))
+        val mergedIdentities = CaptureDedupMarkerSupport.withInternalMarkers(
+            identities, explicitNonBank = isIncomingExplicitNonBank,
+        )
+        CapturePipelineSupport.mergeIdentitiesSafely(existingTxId, mergedIdentities, identityRepo)
+        if (isIncomingExplicitNonBank) markTracked(explicitWalletBalanceTxAtMs, existingTxId)
         val enriched = applyMerchantEnrichment(existingTxId, enrichedMerchant)
         val upgradeAccount = correctedAmountCents != null && existing.accountId == null
         val upgradedAccount = if (upgradeAccount ||
@@ -409,9 +406,15 @@ internal class CaptureDedupResolver(
         eventKey: String?,
     ): MergeAttempt {
         val existing = txRepo.getById(existingTxId) ?: return MergeAttempt.TargetDeleted
+        val existingIds = identityRepo.getByTransactionId(existing.id)
+        val alreadyConfirmedInDb = CaptureDedupMarkerSupport.hasBankConfirmedMarker(existingIds)
+        if (CrossAppDedupCoordinator.isBankTierOrigin(bankCapture.origin) &&
+            !CrossAppDedupCoordinator.isBankTierOrigin(existing.origin) &&
+            CaptureDedupMarkerSupport.hasExplicitNonBankMarker(existingIds)
+        ) {
+            return MergeAttempt.RejectedAllowNew
+        }
         if (correctedAmountCents != null) {
-            val alreadyConfirmedInDb = identityRepo.getByTransactionId(existing.id)
-                .any { it.scope == TransactionIdentities.BANK_CONFIRMED_SCOPE }
             if (existing.type != TransactionKind.EXPENSE ||
                 correctedAmountCents !in 1L until existing.amountCents ||
                 alreadyConfirmedInDb ||
@@ -421,7 +424,11 @@ internal class CaptureDedupResolver(
                 return MergeAttempt.RejectedAllowNew
             }
         }
-        val mergedIdentities = if (bankConfirmed) identities + BANK_CONFIRMED_IDENTITY else identities
+        val markExplicitNonBank = !bankConfirmed && !alreadyConfirmedInDb &&
+            CaptureDedupMarkerSupport.isExplicitNonBankCapture(existing.type, bankCapture.origin, bankCapture.text)
+        val mergedIdentities = CaptureDedupMarkerSupport.withInternalMarkers(
+            identities, bankConfirmed = bankConfirmed, explicitNonBank = markExplicitNonBank,
+        )
         CapturePipelineSupport.mergeIdentitiesSafely(
             txId = existingTxId,
             incoming = mergedIdentities,
@@ -444,6 +451,8 @@ internal class CaptureDedupResolver(
         }
         if (bankConfirmed) {
             markTracked(bankConfirmedTxAtMs, existingTxId)
+        } else if (markExplicitNonBank) {
+            markTracked(explicitWalletBalanceTxAtMs, existingTxId)
         }
         if (eventKey != null) {
             captureEventRepo.remember(eventKey, bankCapture.receivedAt)
