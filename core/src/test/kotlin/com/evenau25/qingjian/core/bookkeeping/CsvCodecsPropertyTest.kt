@@ -32,7 +32,10 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.charset.Charset
+import java.time.Instant
 import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
 import java.util.Locale
 import java.util.UUID
 
@@ -897,7 +900,8 @@ class CsvCodecsPropertyTest {
             iterations = 40,
         ) { config ->
             val zone = ZoneId.of("Asia/Shanghai")
-            val expectedHeader = CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + listOf("优惠金额", "关联原单UID", "复核状态")
+            val legacy24Header = CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + listOf("优惠金额", "关联原单UID", "复核状态")
+            val expectedHeader = legacy24Header + listOf("时间ISO", "录入时间ISO")
             CsvCodecSupport.QINGJIAN_HEADER shouldBe expectedHeader
 
             checkAll(
@@ -981,7 +985,7 @@ class CsvCodecsPropertyTest {
                 reimported.rows[2].refundOfUid shouldBe numericParentUid
                 reimported.rows[2].reviewState shouldBe CsvCodecSupport.REVIEW_STATE_POSTED
 
-                // Column-order permutation invariance on 24-col QingJian CSV
+                // Column-order permutation invariance on 26-col QingJian CSV
                 val shuffledCsv = buildCsvMulti(
                     perm.map { grid.first()[it] },
                     grid.drop(1).map { r -> perm.map { r[it] } },
@@ -991,14 +995,14 @@ class CsvCodecsPropertyTest {
                 shuffledParsed.rows shouldBe reimported.rows
             }
 
-            // 2. Review state label aliases (POSTED/REVIEW/已入账/待核对/待复核/blank) + legacy 21/22-col compat
+            // 2. Review state label aliases (POSTED/REVIEW/已入账/待核对/待复核/blank) on legacy 24-col + 21/22-col compat
             val aliasRows = listOf(
                 listOf("2026-06-15 12:00:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店A", "", "u-alias-1", "", "手动记账", "manual", "2026-06-15 12:00:00", "交易时间", "", "", "", "", "", "", "", ""),
                 listOf("2026-06-15 12:01:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店B", "", "u-alias-2", "", "手动记账", "manual", "2026-06-15 12:01:00", "交易时间", "", "", "", "", "", "", "", "POSTED"),
                 listOf("2026-06-15 12:02:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店C", "", "u-alias-3", "", "手动记账", "manual", "2026-06-15 12:02:00", "交易时间", "", "", "", "", "", "", "", "REVIEW"),
                 listOf("2026-06-15 12:03:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店D", "", "u-alias-4", "", "手动记账", "manual", "2026-06-15 12:03:00", "交易时间", "", "", "", "", "", "", "", "待复核"),
             )
-            val aliasParsed = CsvImportParsers.parseText(buildCsvMulti(expectedHeader, aliasRows), zone)
+            val aliasParsed = CsvImportParsers.parseText(buildCsvMulti(legacy24Header, aliasRows), zone)
             aliasParsed.errors.shouldBeEmpty()
             aliasParsed.rows.map { it.reviewState } shouldBe listOf("POSTED", "POSTED", "REVIEW", "REVIEW")
 
@@ -1030,7 +1034,7 @@ class CsvCodecsPropertyTest {
                 // Unknown reviewState
                 listOf("2026-06-15 12:02:00", "默认账本", "支出", "餐饮美食", "10.00", "CNY", "微信零钱", "", "门店", "", "u-bad-3", "", "手动记账", "manual", "2026-06-15 12:02:00", "交易时间", "", "", "", "", "", "", "", "未知状态"),
             )
-            val badParsed = CsvImportParsers.parseText(buildCsvMulti(expectedHeader, invalidRows), zone)
+            val badParsed = CsvImportParsers.parseText(buildCsvMulti(legacy24Header, invalidRows), zone)
             badParsed.rows.shouldBeEmpty()
             badParsed.errors shouldHaveSize 3
 
@@ -1081,6 +1085,346 @@ class CsvCodecsPropertyTest {
                 )
             }
         }
+
+    @Test
+    fun `B11 QingJian CSV preserves exact occurredAtMs and recordedAtMs across UTC+8 to UTC and America New_York while keeping human-readable local time`() {
+        val shanghai = ZoneId.of("Asia/Shanghai")
+        val utc = ZoneId.of("UTC")
+        val newYork = ZoneId.of("America/New_York")
+        val occurredAtMs = ZonedDateTime.of(2026, 1, 1, 0, 30, 0, 456_000_000, shanghai)
+            .toInstant()
+            .toEpochMilli()
+        val recordedAtMs = occurredAtMs + 61_789L
+        val row = CsvExportRow(
+            uid = "b11-cross-tz-1",
+            occurredAtMs = occurredAtMs,
+            kind = TransactionKind.EXPENSE,
+            amountCents = 3_850L,
+            category = "餐饮美食",
+            accountName = "微信零钱",
+            merchant = "跨时区商户",
+            note = "UTC+8 跨日账单",
+            source = Source.MANUAL,
+            origin = "manual:test",
+            recordedAtMs = recordedAtMs,
+            timeExplicit = true,
+            ledgerName = "默认账本",
+        )
+
+        val bytes = CsvExporter.exportToBytes(listOf(row), shanghai)
+        val grid = CsvCodecSupport.parseRfc4180Rows(
+            bytes.toString(Charsets.UTF_8).removePrefix(CsvCodecSupport.UTF8_BOM),
+        )
+        val header = grid.first()
+        val dataRow = grid[1]
+        dataRow[header.indexOf("时间")] shouldBe "2026-01-01 00:30:00"
+        dataRow[header.indexOf("录入时间")] shouldBe "2026-01-01 00:31:02"
+
+        for (importZone in listOf(utc, newYork, shanghai)) {
+            val parsed = CsvImportParsers.parseBytes(bytes, importZone)
+            parsed.format shouldBe CsvImportFormat.QINGJIAN
+            parsed.errors.shouldBeEmpty()
+            parsed.rows shouldHaveSize 1
+            parsed.rows.single().occurredAtMs shouldBe occurredAtMs
+            parsed.rows.single().recordedAtMs shouldBe recordedAtMs
+        }
+
+        // Column-order permutation invariance across cross-timezone re-import.
+        val reversedOrder = header.indices.reversed()
+        val permutedCsv = buildCsvMulti(
+            reversedOrder.map { header[it] },
+            listOf(reversedOrder.map { dataRow[it] }),
+        )
+        val permutedParsed = CsvImportParsers.parseText(permutedCsv, utc)
+        permutedParsed.format shouldBe CsvImportFormat.QINGJIAN
+        permutedParsed.errors.shouldBeEmpty()
+        permutedParsed.rows shouldHaveSize 1
+        permutedParsed.rows.single().occurredAtMs shouldBe occurredAtMs
+        permutedParsed.rows.single().recordedAtMs shouldBe recordedAtMs
+    }
+
+    @Test
+    fun `B11 QingJian CSV disambiguates DST fall-back identical wall-clock instants across same-zone and cross-zone re-import`() {
+        val newYork = ZoneId.of("America/New_York")
+        val utc = ZoneId.of("UTC")
+        val shanghai = ZoneId.of("Asia/Shanghai")
+        val earlierInstant = ZonedDateTime.of(2026, 11, 1, 1, 30, 0, 123_000_000, ZoneOffset.ofHours(-4))
+            .toInstant()
+            .toEpochMilli()
+        val laterInstant = ZonedDateTime.of(2026, 11, 1, 1, 30, 0, 123_000_000, ZoneOffset.ofHours(-5))
+            .toInstant()
+            .toEpochMilli()
+        (laterInstant - earlierInstant) shouldBe 3_600_000L
+        Instant.ofEpochMilli(earlierInstant).atZone(newYork).format(CsvCodecSupport.exportTimestampFormatter) shouldBe
+            "2026-11-01 01:30:00"
+        Instant.ofEpochMilli(laterInstant).atZone(newYork).format(CsvCodecSupport.exportTimestampFormatter) shouldBe
+            "2026-11-01 01:30:00"
+
+        val rows = listOf(
+            CsvExportRow(
+                uid = "b11-dst-edt",
+                occurredAtMs = earlierInstant,
+                kind = TransactionKind.EXPENSE,
+                amountCents = 1_200L,
+                category = "餐饮美食",
+                accountName = "微信零钱",
+                merchant = "夏令时商户A",
+                recordedAtMs = earlierInstant + 5_000L,
+            ),
+            CsvExportRow(
+                uid = "b11-dst-est",
+                occurredAtMs = laterInstant,
+                kind = TransactionKind.EXPENSE,
+                amountCents = 2_400L,
+                category = "餐饮美食",
+                accountName = "微信零钱",
+                merchant = "冬令时商户B",
+                recordedAtMs = laterInstant + 5_000L,
+            ),
+        )
+
+        val bytes = CsvExporter.exportToBytes(rows, newYork)
+        val grid = CsvCodecSupport.parseRfc4180Rows(
+            bytes.toString(Charsets.UTF_8).removePrefix(CsvCodecSupport.UTF8_BOM),
+        )
+        val timeColIdx = grid.first().indexOf("时间")
+        grid[1][timeColIdx] shouldBe "2026-11-01 01:30:00"
+        grid[2][timeColIdx] shouldBe "2026-11-01 01:30:00"
+
+        for (importZone in listOf(newYork, utc, shanghai)) {
+            val parsed = CsvImportParsers.parseBytes(bytes, importZone)
+            parsed.format shouldBe CsvImportFormat.QINGJIAN
+            parsed.errors.shouldBeEmpty()
+            parsed.rows shouldHaveSize 2
+            parsed.rows[0].occurredAtMs shouldBe earlierInstant
+            parsed.rows[1].occurredAtMs shouldBe laterInstant
+            (parsed.rows[1].occurredAtMs - parsed.rows[0].occurredAtMs) shouldBe 3_600_000L
+            parsed.rows[0].recordedAtMs shouldBe (earlierInstant + 5_000L)
+            parsed.rows[1].recordedAtMs shouldBe (laterInstant + 5_000L)
+        }
+    }
+
+    @Test
+    fun `B11 legacy offset-less 21 to 24 column QingJian CSV and WeChat Alipay Qianji formats preserve exact backward compatibility`() {
+        val shanghai = ZoneId.of("Asia/Shanghai")
+        val utc = ZoneId.of("UTC")
+        val wallClock = "2026-01-01 00:30:00"
+        val expectedShanghaiMs = ZonedDateTime.of(2026, 1, 1, 0, 30, 0, 0, shanghai).toInstant().toEpochMilli()
+        val expectedUtcMs = ZonedDateTime.of(2026, 1, 1, 0, 30, 0, 0, utc).toInstant().toEpochMilli()
+
+        val base21Row = listOf(
+            wallClock, "默认账本", "支出", "餐饮美食", "25.00", "CNY",
+            "微信零钱", "", "旧版商户", "", "b11-legacy-uid", "",
+            "手动记账", "manual", wallClock, "交易时间",
+            "", "", "", "", "",
+        )
+        val legacyVariants = listOf(
+            CsvCodecSupport.QINGJIAN_REQUIRED_HEADER to base21Row,
+            (CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + "优惠金额") to (base21Row + "1.00"),
+            (CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + listOf("标签", "需要报销")) to (base21Row + listOf("[]", "否")),
+            (CsvCodecSupport.QINGJIAN_REQUIRED_HEADER + listOf("优惠金额", "关联原单UID", "复核状态")) to (base21Row + listOf("", "", "已入账")),
+        )
+        for ((legacyHeader, legacyRow) in legacyVariants) {
+            val csvText = buildCsvMulti(legacyHeader, listOf(legacyRow))
+            val parsedShanghai = CsvImportParsers.parseText(csvText, shanghai)
+            parsedShanghai.format shouldBe CsvImportFormat.QINGJIAN
+            parsedShanghai.errors.shouldBeEmpty()
+            parsedShanghai.rows.single().occurredAtMs shouldBe expectedShanghaiMs
+            parsedShanghai.rows.single().recordedAtMs shouldBe expectedShanghaiMs
+
+            val parsedUtc = CsvImportParsers.parseText(csvText, utc)
+            parsedUtc.format shouldBe CsvImportFormat.QINGJIAN
+            parsedUtc.errors.shouldBeEmpty()
+            parsedUtc.rows.single().occurredAtMs shouldBe expectedUtcMs
+        }
+
+        // WeChat Official CSV (UTF-8), Alipay Official CSV (GB18030), and Qianji V10 CSV regression sanity.
+        val wechatCsv = "微信支付账单明细\r\n----\r\n" + buildCsvMulti(
+            listOf("交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)", "支付方式", "当前状态", "交易单号", "商户单号", "备注"),
+            listOf(listOf(wallClock, "商户消费", "示例咖啡馆", "拿铁", "支出", "¥18.00", "零钱", "支付成功", "420000111122223333", "M1", "/")),
+        )
+        val wxParsed = CsvImportParsers.parseText(wechatCsv, shanghai)
+        wxParsed.format shouldBe CsvImportFormat.WECHAT_OFFICIAL
+        wxParsed.errors.shouldBeEmpty()
+        wxParsed.rows.single().occurredAtMs shouldBe expectedShanghaiMs
+
+        val alipayCsv = "支付宝交易记录明细查询\r\n----\r\n" + buildCsvMulti(
+            listOf("交易时间", "交易分类", "交易对方", "对方账号", "商品说明", "收/支", "金额", "收/付款方式", "交易状态", "交易订单号", "备注"),
+            listOf(listOf(wallClock, "餐饮美食", "示例餐馆", "", "午餐", "支出", "32.00", "余额宝", "交易成功", "202601010001", "")),
+        )
+        val aliParsed = CsvImportParsers.parseBytes(alipayCsv.toByteArray(gb18030), shanghai)
+        aliParsed.format shouldBe CsvImportFormat.ALIPAY_OFFICIAL
+        aliParsed.errors.shouldBeEmpty()
+        aliParsed.rows.single().occurredAtMs shouldBe expectedShanghaiMs
+
+        val qianjiCsv = buildCsvMulti(
+            listOf("时间", "分类", "二级分类", "类型", "金额", "账户1", "账户2", "备注", "账单标记", "手续费", "优惠券", "标签", "账单图片"),
+            listOf(listOf(wallClock, "餐饮", "早饭", "支出", "12.00", "微信零钱", "", "商户：示例早餐店", "", "", "", "", "")),
+        )
+        val qjParsed = CsvImportParsers.parseText(qianjiCsv, shanghai)
+        qjParsed.format shouldBe CsvImportFormat.QIANJI_V10
+        qjParsed.errors.shouldBeEmpty()
+        qjParsed.rows.single().occurredAtMs shouldBe expectedShanghaiMs
+    }
+
+    @Test
+    fun `B11 blank ISO cells fall back to local wall-clock and malformed ISO timestamps are strictly counted in errors`() {
+        val shanghai = ZoneId.of("Asia/Shanghai")
+        val utc = ZoneId.of("UTC")
+        val header = CsvCodecSupport.QINGJIAN_HEADER
+        val expectedLocalMs = ZonedDateTime.of(2026, 1, 1, 0, 30, 0, 0, shanghai).toInstant().toEpochMilli()
+
+        // 1. Blank 时间ISO / 录入时间ISO in 26-col CSV falls back cleanly to local 时间 / 录入时间 in zoneId.
+        val blankIsoRow = listOf(
+            "2026-01-01 00:30:00", "默认账本", "支出", "餐饮美食", "15.00", "CNY",
+            "微信零钱", "", "空白ISO商户", "", "b11-blank-iso", "",
+            "手动记账", "manual", "2026-01-01 00:30:00", "交易时间",
+            "", "", "", "", "", "", "", "已入账", "", "",
+        )
+        val blankParsed = CsvImportParsers.parseText(buildCsvMulti(header, listOf(blankIsoRow)), shanghai)
+        blankParsed.format shouldBe CsvImportFormat.QINGJIAN
+        blankParsed.errors.shouldBeEmpty()
+        blankParsed.rows.single().occurredAtMs shouldBe expectedLocalMs
+        blankParsed.rows.single().recordedAtMs shouldBe expectedLocalMs
+
+        // 2. Malformed non-blank 时间ISO or 录入时间ISO MUST be counted in errors (never silently ignored).
+        fun rowWithIso(uid: String, localTime: String, isoOccurred: String, isoRecorded: String): List<String> = listOf(
+            localTime, "默认账本", "支出", "餐饮美食", "15.00", "CNY",
+            "微信零钱", "", "异常ISO商户", "", uid, "",
+            "手动记账", "manual", "2026-01-01 00:30:00", "交易时间",
+            "", "", "", "", "", "", "", "已入账", isoOccurred, isoRecorded,
+        )
+        val invalidIsoRows = listOf(
+            rowWithIso("b11-bad-1", "2026-01-01 00:30:00", "not-a-timestamp", "2026-01-01T00:30:00+08:00"),
+            rowWithIso("b11-bad-2", "2026-01-01 00:30:00", "2026-01-01 00:30:00", "2026-01-01T00:30:00+08:00"),
+            rowWithIso("b11-bad-3", "2026-01-01 00:30:00", "2026-02-30T12:00:00+08:00", "2026-01-01T00:30:00+08:00"),
+            rowWithIso("b11-bad-4", "2026-01-01 00:30:00", "1970-01-01T00:00:00Z", "2026-01-01T00:30:00+08:00"),
+            rowWithIso("b11-bad-5", "2026-01-01 00:30:00", "2026-01-01T00:30:00+08:00", "2026-02-30T12:00:00+08:00"),
+            rowWithIso("b11-bad-6", "", "2026-01-01T00:30:00+08:00", "2026-01-01T00:30:00+08:00"),
+            rowWithIso("b11-bad-7", "2026-01-01 00:30:00", "2026-01-01T00:30:00+08:00" + "0".repeat(50), ""),
+        )
+        val badIsoParsed = CsvImportParsers.parseText(buildCsvMulti(header, invalidIsoRows), utc)
+        badIsoParsed.rows.shouldBeEmpty()
+        badIsoParsed.errors shouldHaveSize invalidIsoRows.size
+
+        // 3. CsvExporter rejects invalid recordedAtMs upfront.
+        shouldThrow<IllegalArgumentException> {
+            CsvExporter.exportToBytes(
+                listOf(
+                    CsvExportRow(
+                        uid = "b11-bad-recorded",
+                        occurredAtMs = expectedLocalMs,
+                        kind = TransactionKind.EXPENSE,
+                        amountCents = 1_000L,
+                        category = "餐饮美食",
+                        recordedAtMs = 0L,
+                    ),
+                ),
+                shanghai,
+            )
+        }
+    }
+
+    @Test
+    fun `B10 CsvExporter assessExport and exportStreamingWithMetrics enforce exact 50000 vs 50001 row and 16 MiB vs 16 MiB plus 1 byte boundaries with linkedRefundCount`() {
+        val shanghai = ZoneId.of("Asia/Shanghai")
+        val baseTs = ZonedDateTime.of(2026, 6, 15, 12, 0, 0, 0, shanghai).toInstant().toEpochMilli()
+
+        // 1. Linked refund counting & exact byte parity between assessExport and exportStreamingWithMetrics.
+        val sampleMixed = listOf(
+            CsvExportRow("e1", baseTs, TransactionKind.EXPENSE, 5_000L, "食", ledgerName = "L", merchant = "店A", note = "中文字段😀"),
+            CsvExportRow("r1", baseTs + 1_000L, TransactionKind.REFUND, 1_000L, "食", ledgerName = "L", refundOfUid = "e1"),
+            CsvExportRow("r2", baseTs + 2_000L, TransactionKind.REFUND, 500L, "食", ledgerName = "L", refundOfUid = null),
+            CsvExportRow("t1", baseTs + 3_000L, TransactionKind.TRANSFER, 2_000L, "转", accountName = "A", toAccountName = "B", ledgerName = "L"),
+        )
+        val assessedMixed = CsvExporter.assessExport(sampleMixed, shanghai)
+        val trackedOut = CloseTrackingOutputStream()
+        val writtenMixed = CsvExporter.exportStreamingWithMetrics(sampleMixed, trackedOut, shanghai)
+        trackedOut.closed.shouldBeFalse()
+        assessedMixed shouldBe writtenMixed
+        assessedMixed.rowCount shouldBe 4
+        assessedMixed.utf8ByteSize shouldBe trackedOut.size().toLong()
+        assessedMixed.linkedRefundCount shouldBe 1
+        assessedMixed.isRoundTripSafe.shouldBeTrue()
+
+        // 2. Exact 50,000 vs 50,001 row boundary (staying under 16 MiB).
+        val rowTemplate = CsvExportRow(
+            uid = "u00000",
+            occurredAtMs = baseTs,
+            kind = TransactionKind.EXPENSE,
+            amountCents = 100L,
+            category = "食",
+            ledgerName = "L",
+        )
+        val rows50k = List(CsvCodecSupport.MAX_ROWS) { rowTemplate }
+        val assessed50k = CsvExporter.assessExport(rows50k, shanghai)
+        assessed50k.rowCount shouldBe CsvCodecSupport.MAX_ROWS
+        assessed50k.exceedsRowLimit.shouldBeFalse()
+        assessed50k.exceedsByteLimit.shouldBeFalse()
+        assessed50k.isRoundTripSafe.shouldBeTrue()
+
+        val rows50001 = rows50k + rowTemplate
+        val assessed50001 = CsvExporter.assessExport(rows50001, shanghai)
+        assessed50001.rowCount shouldBe (CsvCodecSupport.MAX_ROWS + 1)
+        assessed50001.exceedsRowLimit.shouldBeTrue()
+        assessed50001.exceedsByteLimit.shouldBeFalse()
+        assessed50001.isRoundTripSafe.shouldBeFalse()
+
+        // 3. Exact 16,777,216 vs 16,777,217 UTF-8 byte boundary using multi-byte Chinese notes + BOM + header + CRLF + B11 ISO cols.
+        val chineseMerchant = "店".repeat(150)
+        val chineseNote = "账".repeat(400)
+        val headerBytes = CsvExporter.assessExport(emptyList(), shanghai).utf8ByteSize
+        val heavyRow = CsvExportRow(
+            uid = "zh00000",
+            occurredAtMs = baseTs,
+            kind = TransactionKind.EXPENSE,
+            amountCents = 100L,
+            category = "食",
+            merchant = chineseMerchant,
+            note = chineseNote,
+            ledgerName = "L",
+        )
+        val heavyRowBytes = CsvExporter.assessExport(listOf(heavyRow), shanghai).utf8ByteSize - headerBytes
+        val emptyNoteRow = heavyRow.copy(uid = "zh_pad", merchant = "", note = "")
+        val emptyNoteRowBytes = CsvExporter.assessExport(listOf(emptyNoteRow), shanghai).utf8ByteSize - headerBytes
+
+        val fullHeavyCount = ((CsvImportParsers.MAX_BYTES.toLong() - headerBytes - emptyNoteRowBytes) / heavyRowBytes).toInt()
+        val remainingBytes = (CsvImportParsers.MAX_BYTES.toLong() - headerBytes - fullHeavyCount * heavyRowBytes - emptyNoteRowBytes).toInt()
+        val merchantPadChars = minOf(150, remainingBytes / 3)
+        val afterMerchantBytes = remainingBytes - merchantPadChars * 3
+        val noteChinesePadChars = afterMerchantBytes / 3
+        val noteAsciiPadChars = afterMerchantBytes % 3
+        val exactPadRow = emptyNoteRow.copy(
+            merchant = "商".repeat(merchantPadChars),
+            note = "补".repeat(noteChinesePadChars) + "a".repeat(noteAsciiPadChars),
+        )
+        val exact16MiBRows = List(fullHeavyCount) { heavyRow } + exactPadRow
+
+        val assessedExact = CsvExporter.assessExport(exact16MiBRows, shanghai)
+        assessedExact.utf8ByteSize shouldBe CsvImportParsers.MAX_BYTES.toLong()
+        assessedExact.exceedsRowLimit.shouldBeFalse()
+        assessedExact.exceedsByteLimit.shouldBeFalse()
+        assessedExact.isRoundTripSafe.shouldBeTrue()
+
+        val exactOut = ByteArrayOutputStream(CsvImportParsers.MAX_BYTES)
+        val streamedExact = CsvExporter.exportStreamingWithMetrics(exact16MiBRows, exactOut, shanghai)
+        streamedExact shouldBe assessedExact
+        exactOut.size() shouldBe CsvImportParsers.MAX_BYTES
+        val parsedExact = CsvImportParsers.parseBytes(exactOut.toByteArray(), shanghai)
+        parsedExact.format shouldBe CsvImportFormat.QINGJIAN
+        parsedExact.errors.shouldBeEmpty()
+        parsedExact.totalDataRows shouldBe exact16MiBRows.size
+
+        val over1ByteRows = List(fullHeavyCount) { heavyRow } + exactPadRow.copy(note = exactPadRow.note + "x")
+        val assessedOver1 = CsvExporter.assessExport(over1ByteRows, shanghai)
+        assessedOver1.utf8ByteSize shouldBe (CsvImportParsers.MAX_BYTES.toLong() + 1L)
+        assessedOver1.exceedsRowLimit.shouldBeFalse()
+        assessedOver1.exceedsByteLimit.shouldBeTrue()
+        assessedOver1.isRoundTripSafe.shouldBeFalse()
+        shouldThrow<IllegalArgumentException> {
+            CsvImportParsers.parseBytes(CsvExporter.exportToBytes(over1ByteRows, shanghai), shanghai)
+        }
+    }
 
     private fun buildCsv(cols: List<Pair<String, String>>): String =
         buildCsvMulti(cols.map { it.first }, listOf(cols.map { it.second }))

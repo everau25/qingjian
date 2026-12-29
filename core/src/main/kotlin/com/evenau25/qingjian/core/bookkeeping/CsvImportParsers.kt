@@ -34,7 +34,15 @@ import java.util.UUID
 object CsvImportParsers {
     const val MAX_BYTES: Int = 16 * 1024 * 1024
 
-    private val qingJianOptionalColumns = setOf("标签", "需要报销", "优惠金额", "关联原单UID", "复核状态")
+    private val qingJianOptionalColumns = setOf(
+        "标签",
+        "需要报销",
+        "优惠金额",
+        "关联原单UID",
+        "复核状态",
+        "时间ISO",
+        "录入时间ISO",
+    )
 
     private val qianjiV10Header = listOf(
         "时间", "分类", "二级分类", "类型", "金额", "账户1", "账户2",
@@ -175,8 +183,18 @@ object CsvImportParsers {
                     amountCents = refund?.originalAmountCents ?: amount,
                     discountCents = discountCents,
                 )
-                val occurredAt = CsvCodecSupport.parseTimestamp(field("时间"), zoneId)
-                val recordedAt = CsvCodecSupport.parseTimestamp(field("录入时间"), zoneId)
+                val occurredAt = parseQingJianTimestamp(
+                    localRaw = field("时间"),
+                    isoRaw = f["时间ISO"],
+                    isoLabel = "时间ISO",
+                    zoneId = zoneId,
+                )
+                val recordedAt = parseQingJianTimestamp(
+                    localRaw = field("录入时间"),
+                    isoRaw = f["录入时间ISO"],
+                    isoLabel = "录入时间ISO",
+                    zoneId = zoneId,
+                )
                 val source = CsvCodecSupport.parseSourceLabel(field("识别来源"))
                 val timeExplicit = field("时间来源").also {
                     require(it in setOf("交易时间", "识别时间")) { "时间来源无效" }
@@ -291,6 +309,21 @@ object CsvImportParsers {
             }
         }
         return CsvImportResult(CsvImportFormat.QIANJI_V10, parsed, errors, dataRows.size)
+    }
+
+    private fun parseQingJianTimestamp(
+        localRaw: String,
+        isoRaw: String?,
+        isoLabel: String,
+        zoneId: ZoneId,
+    ): Long {
+        val trimmedIso = isoRaw?.trim().orEmpty()
+        if (trimmedIso.isNotEmpty()) {
+            require(trimmedIso.length <= 64) { "$isoLabel 过长" }
+            require(localRaw.trim().isNotEmpty()) { "时间为空" }
+            return CsvCodecSupport.parseIsoOffsetTimestamp(trimmedIso)
+        }
+        return CsvCodecSupport.parseTimestamp(localRaw, zoneId)
     }
 
     private fun parseOptionalRefund(

@@ -9,7 +9,9 @@ package com.evenau25.qingjian.core.bookkeeping
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.RefundInfo
 import com.evenau25.qingjian.core.Source
+import java.time.Instant
 import java.time.LocalDateTime
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
@@ -101,7 +103,16 @@ object CsvCodecSupport {
         "原付款金额", "已退款金额", "退款渠道", "退款模式", "退款单号",
     )
 
-    val QINGJIAN_HEADER: List<String> = QINGJIAN_REQUIRED_HEADER + listOf("优惠金额", "关联原单UID", "复核状态")
+    val QINGJIAN_HEADER: List<String> = QINGJIAN_REQUIRED_HEADER + listOf(
+        "优惠金额",
+        "关联原单UID",
+        "复核状态",
+        "时间ISO",
+        "录入时间ISO",
+    )
+
+    private val strictIsoOffsetDateTimeFormatter: DateTimeFormatter =
+        DateTimeFormatter.ISO_OFFSET_DATE_TIME.withResolverStyle(ResolverStyle.STRICT)
 
     private val timestampParsers: List<DateTimeFormatter> = listOf(
         "uuuu-MM-dd HH:mm:ss",
@@ -180,6 +191,49 @@ object CsvCodecSupport {
             if (epochMs in 1L..MAX_EPOCH_MS) return epochMs
         }
         throw IllegalArgumentException("时间格式无效：$value")
+    }
+
+    /** Formats [epochMs] as strict ISO-8601 with explicit UTC offset (and sub-second precision when non-zero). */
+    fun formatIsoOffsetTimestamp(epochMs: Long, zoneId: ZoneId = ZoneId.systemDefault()): String {
+        require(epochMs in 1L..MAX_EPOCH_MS) { "交易时间无效" }
+        return Instant.ofEpochMilli(epochMs)
+            .atZone(zoneId)
+            .toOffsetDateTime()
+            .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+    }
+
+    /** Strictly parses an ISO-8601 timestamp carrying an explicit UTC offset (`Z` or `±HH:MM[:SS]`). */
+    fun parseIsoOffsetTimestamp(raw: String): Long {
+        val value = raw.trim()
+        require(value.isNotEmpty()) { "ISO 时间为空" }
+        val odt = runCatching { OffsetDateTime.parse(value, strictIsoOffsetDateTimeFormatter) }.getOrNull()
+            ?: throw IllegalArgumentException("ISO 时间格式无效：$value")
+        val epochMs = odt.toInstant().toEpochMilli()
+        require(epochMs in 1L..MAX_EPOCH_MS) { "ISO 时间超出支持范围：$value" }
+        return epochMs
+    }
+
+    /** Zero-allocation exact UTF-8 byte length matching `OutputStreamWriter(Charsets.UTF_8)` output. */
+    fun utf8ByteLength(text: CharSequence): Long {
+        var bytes = 0L
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            val c = text[i]
+            val code = c.code
+            bytes += when {
+                code <= 0x7F -> 1L
+                code <= 0x7FF -> 2L
+                c.isHighSurrogate() && i + 1 < len && text[i + 1].isLowSurrogate() -> {
+                    i += 1
+                    4L
+                }
+                c.isSurrogate() -> 1L
+                else -> 3L
+            }
+            i += 1
+        }
+        return bytes
     }
 
     fun sourceLabel(source: Source): String = when (source) {

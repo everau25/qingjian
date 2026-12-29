@@ -10,6 +10,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.evenau25.qingjian.BuildConfig
+import com.evenau25.qingjian.core.bookkeeping.CsvExportAssessment
 import com.evenau25.qingjian.core.bookkeeping.CsvExportRow
 import com.evenau25.qingjian.core.bookkeeping.CsvExporter
 import com.evenau25.qingjian.core.bookkeeping.DecodedBackup
@@ -33,6 +34,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.OutputStreamWriter
 import java.time.ZoneId
+import java.util.Locale
+import kotlin.math.ceil
 
 /**
  * Durable IO helpers and process-lifetime concurrency gate for [DataBackupImportScreen].
@@ -56,26 +59,78 @@ internal object DataBackupImportActions {
         appContext.contentResolver.openInputStream(uri)?.use { PlainBackupCodec.decodeStream(it) }
             ?: error("无法读取备份文件")
 
+    suspend fun assessCsvExport(
+        data: QingJianDataLayer,
+        zoneId: ZoneId,
+    ): CsvExportAssessment {
+        val rows = loadCsvExportRows(data)
+        return CsvExporter.assessExport(rows, zoneId)
+    }
+
     suspend fun exportCsvBills(
         appContext: Context,
         data: QingJianDataLayer,
         uri: Uri,
         zoneId: ZoneId,
     ): String {
+        val rows = loadCsvExportRows(data)
+        val metrics = appContext.contentResolver.openTruncatingOutputStream(uri)?.use { out ->
+            CsvExporter.exportStreamingWithMetrics(rows, out, zoneId)
+        } ?: error("无法写入 CSV 文件")
+        return formatCsvExportResultMessage(metrics)
+    }
+
+    private suspend fun loadCsvExportRows(data: QingJianDataLayer): List<CsvExportRow> {
         val ledgersById = data.ledgerRepository.getAll().associateBy { it.id }
         val accountsById = data.accountRepository.getAll(includeArchived = true).associateBy { it.id }
         val catsById = data.categoryRepository.getAll(includeArchived = true).associateBy { it.id }
         val txs = data.transactionRepository.getAll()
-        val rows = buildCsvExportRows(
+        return buildCsvExportRows(
             txs = txs,
             ledgersById = ledgersById,
             accountsById = accountsById,
             catsById = catsById,
         )
-        val count = appContext.contentResolver.openTruncatingOutputStream(uri)?.use { out ->
-            CsvExporter.export(rows, out, zoneId)
-        } ?: error("无法写入 CSV 文件")
-        return "已导出 $count 笔账单（UTF-8 BOM CSV）"
+    }
+
+    internal fun formatCsvExportResultMessage(assessment: CsvExportAssessment): String {
+        if (assessment.isRoundTripSafe) {
+            return "已导出 ${assessment.rowCount} 笔账单（UTF-8 BOM CSV）"
+        }
+        val reasons = buildList {
+            if (assessment.exceedsRowLimit) add("${assessment.rowCount} 行超过 ${assessment.maxRows} 行")
+            if (assessment.exceedsByteLimit) {
+                add("约 ${formatMiB(assessment.utf8ByteSize, roundUp = true)} MB 超过 16 MB")
+            }
+        }.joinToString("、")
+        val refundSuffix = if (assessment.linkedRefundCount > 0) {
+            "；含 ${assessment.linkedRefundCount} 笔关联退款，手动拆分须将退款与原支出同批或在其后导入"
+        } else {
+            ""
+        }
+        return "已导出 ${assessment.rowCount} 笔账单（超出单文件导入上限：$reasons，仅供外部查看、无法直接原样导回$refundSuffix）"
+    }
+
+    internal fun formatOversizedCsvWarningText(assessment: CsvExportAssessment): String {
+        val sizeText = formatMiB(assessment.utf8ByteSize, roundUp = assessment.exceedsByteLimit)
+        val limitReasons = buildList {
+            if (assessment.exceedsRowLimit) add("行数 ${assessment.rowCount} 笔超过 ${assessment.maxRows} 行")
+            if (assessment.exceedsByteLimit) add("体积约 $sizeText MB 超过 16 MB")
+        }.joinToString("，且")
+        return buildString {
+            append("当前待导出账单共 ${assessment.rowCount} 笔（约 $sizeText MB），$limitReasons。")
+            append("\n\n青笺记单文件 CSV 导入上限为 50,000 行 / 16 MB。若继续导出单文件，该 CSV 仅供外部表格查看，无法直接原样导回青笺记。")
+            append("\n\n如需完整备份迁移，可尝试「导出 JSON」全量备份（注意：全量 JSON 亦有 32 MB 单文件上限，超大账本同样可能受限）。")
+            if (assessment.linkedRefundCount > 0) {
+                append("\n\n关联退款提醒：当前包含 ${assessment.linkedRefundCount} 笔关联退款。如手动拆分 CSV 后分批导入，务必保证每笔关联退款与对应原支出在同一批次，或在原支出之后导入，否则退款将被跳过。")
+            }
+        }
+    }
+
+    private fun formatMiB(bytes: Long, roundUp: Boolean): String {
+        val mib = bytes.toDouble() / (1024.0 * 1024.0)
+        val display = if (roundUp) ceil(mib * 100.0) / 100.0 else mib
+        return String.format(Locale.ROOT, "%.2f", display)
     }
 
     internal fun buildCsvExportRows(

@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.QingJianApp
 import com.evenau25.qingjian.R
+import com.evenau25.qingjian.core.bookkeeping.CsvExportAssessment
 import com.evenau25.qingjian.core.bookkeeping.DecodedBackup
 import com.evenau25.qingjian.domain.model.ImportBatch
 import com.evenau25.qingjian.domain.model.ImportPreview
@@ -53,7 +54,6 @@ import com.evenau25.qingjian.ui.components.CleanTopBar
 import com.evenau25.qingjian.ui.components.EmptyStateCard
 import com.evenau25.qingjian.ui.components.GlyphBadge
 import com.evenau25.qingjian.ui.components.PaperCard
-import com.evenau25.qingjian.ui.components.PaperHairlineDivider
 import com.evenau25.qingjian.ui.components.QingJianSnackbarHost
 import com.evenau25.qingjian.ui.components.ResponsiveContentBox
 import com.evenau25.qingjian.ui.components.SectionHeaderRow
@@ -96,6 +96,7 @@ fun DataBackupImportScreen(
     val busy by DataBackupImportActions.gate.busy.collectAsState()
     var pendingRestore by remember { mutableStateOf<DecodedBackup?>(null) }
     var pendingImport by remember { mutableStateOf<ImportPreview?>(null) }
+    var pendingCsvOversized by remember { mutableStateOf<CsvExportAssessment?>(null) }
     var confirmUndoBatch by remember { mutableStateOf<ImportBatch?>(null) }
 
     fun showMessage(msg: String) {
@@ -158,6 +159,12 @@ fun DataBackupImportScreen(
                     .onFailure { snackbar.showSnackbar("解析失败：${it.message}") }
             },
         )
+    }
+
+    fun launchCsvExportPicker() {
+        launchSafPickerSafely(::showMessage) {
+            csvExportLauncher.launch("qingjian-bills-${LocalDate.now()}.csv")
+        }
     }
 
     Scaffold(
@@ -273,9 +280,27 @@ fun DataBackupImportScreen(
                                 ) { Text("导入账单") }
                                 OutlinedButton(
                                     onClick = {
-                                        launchSafPickerSafely(::showMessage) {
-                                            csvExportLauncher.launch("qingjian-bills-${LocalDate.now()}.csv")
+                                        val layer = data
+                                        if (layer == null) {
+                                            showMessage("数据库未就绪")
+                                            return@OutlinedButton
                                         }
+                                        DataBackupImportActions.gate.runExclusive(
+                                            appScope = app.applicationScope,
+                                            uiScope = scope,
+                                            work = { DataBackupImportActions.assessCsvExport(layer, zoneId) },
+                                            onUiResult = { res ->
+                                                res.onSuccess { assessment ->
+                                                    if (assessment.isRoundTripSafe) {
+                                                        launchCsvExportPicker()
+                                                    } else {
+                                                        pendingCsvOversized = assessment
+                                                    }
+                                                }.onFailure { err ->
+                                                    snackbar.showSnackbar("导出检查失败：${err.message}")
+                                                }
+                                            },
+                                        )
                                     },
                                     enabled = !busy,
                                     shape = CircleShape,
@@ -335,93 +360,56 @@ fun DataBackupImportScreen(
         }
     }
 
+    DataBackupImportDialogs(
+        busy = busy,
+        pendingRestore = pendingRestore,
+        pendingImport = pendingImport,
+        pendingCsvOversized = pendingCsvOversized,
+        targetLedger = state.activeLedger ?: state.ledgers.firstOrNull(),
+        onDismissRestore = { pendingRestore = null },
+        onConfirmRestore = { decoded ->
+            pendingRestore = null
+            DataBackupImportActions.gate.runExclusive(
+                appScope = app.applicationScope,
+                uiScope = scope,
+                work = {
+                    DataBackupImportActions.restoreBackup(
+                        data = data,
+                        decoded = decoded,
+                        onClearFilters = viewModel::clearFilters,
+                        onRefreshUi = viewModel::refresh,
+                    )
+                },
+                onUiResult = { res ->
+                    if (res.isFailure) {
+                        viewModel.refresh()
+                    }
+                    snackbar.showSnackbar(res.getOrElse { "恢复失败：${it.message}" })
+                },
+            )
+        },
+        onDismissImport = { pendingImport = null },
+        onConfirmImport = { preview, ledgerId ->
+            pendingImport = null
+            DataBackupImportActions.gate.runExclusive(
+                appScope = app.applicationScope,
+                uiScope = scope,
+                work = { DataBackupImportActions.commitImport(data, preview, ledgerId) },
+                onUiResult = { res ->
+                    viewModel.refresh()
+                    snackbar.showSnackbar(res.getOrElse { "导入失败：${it.message}" })
+                },
+            )
+        },
+        onDismissCsvOversized = { pendingCsvOversized = null },
+        onConfirmCsvOversized = {
+            pendingCsvOversized = null
+            launchCsvExportPicker()
+        },
+    )
+
     val appLocked = LocalAppLocked.current
     if (!appLocked) {
-        pendingRestore?.let { decoded ->
-            val snap = decoded.snapshot
-            AlertDialog(
-                onDismissRequest = { pendingRestore = null },
-                title = { Text("确认恢复青笺记全量备份") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("将原子替换当前本地数据，校验已通过：", style = MaterialTheme.typography.bodyMedium)
-                        Text("账本 ${snap.ledgers.size} · 账户 ${snap.accounts.size} · 分类 ${snap.categories.size}", style = MaterialTheme.typography.bodySmall)
-                        Text("交易 ${snap.transactions.size} 笔 · 预算 ${snap.budgets.size} · 周期 ${snap.recurringRules.size}", style = MaterialTheme.typography.bodySmall)
-                        PaperHairlineDivider(modifier = Modifier.padding(vertical = 4.dp))
-                        Text("建议先导出一份当前 JSON 备份再覆盖。", style = MaterialTheme.typography.bodySmall, color = jade.statusWarn)
-                    }
-                },
-                dismissButton = { TextButton(onClick = { pendingRestore = null }) { Text("取消") } },
-                confirmButton = {
-                    TextButton(
-                        enabled = !busy,
-                        onClick = {
-                            if (busy) return@TextButton
-                            val target = decoded
-                            pendingRestore = null
-                            DataBackupImportActions.gate.runExclusive(
-                                appScope = app.applicationScope,
-                                uiScope = scope,
-                                work = {
-                                    DataBackupImportActions.restoreBackup(
-                                        data = data,
-                                        decoded = target,
-                                        onClearFilters = viewModel::clearFilters,
-                                        onRefreshUi = viewModel::refresh,
-                                    )
-                                },
-                                onUiResult = { res ->
-                                    if (res.isFailure) {
-                                        viewModel.refresh()
-                                    }
-                                    snackbar.showSnackbar(res.getOrElse { "恢复失败：${it.message}" })
-                                },
-                            )
-                        },
-                    ) { Text("确认恢复") }
-                },
-            )
-        }
-
-        pendingImport?.let { preview ->
-            val targetLedger = state.activeLedger ?: state.ledgers.firstOrNull()
-            AlertDialog(
-                onDismissRequest = { pendingImport = null },
-                title = { Text("确认导入 · ${DataBackupImportActions.formatBatchLabel(preview.format)}") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("文件：${preview.fileName}", style = MaterialTheme.typography.bodyMedium)
-                        Text("目标账本：${targetLedger?.name ?: "日常账本"}", style = MaterialTheme.typography.bodySmall)
-                        Text("总行数 ${preview.totalRows} · 可导入新账单 ${preview.newRowCount} 笔 · 重复跳过 ${preview.duplicateCount} 笔", style = MaterialTheme.typography.bodySmall)
-                        if (preview.errorCount > 0) {
-                            Text("异常行 ${preview.errorCount} 条：${preview.errorMessages.take(3).joinToString("；")}", style = MaterialTheme.typography.bodySmall, color = jade.statusWarn)
-                        }
-                    }
-                },
-                dismissButton = { TextButton(onClick = { pendingImport = null }) { Text("取消") } },
-                confirmButton = {
-                    TextButton(
-                        enabled = !busy && preview.newRowCount > 0 && targetLedger != null,
-                        onClick = {
-                            if (busy) return@TextButton
-                            val p = preview
-                            val ledgerId = targetLedger?.id ?: return@TextButton
-                            pendingImport = null
-                            DataBackupImportActions.gate.runExclusive(
-                                appScope = app.applicationScope,
-                                uiScope = scope,
-                                work = { DataBackupImportActions.commitImport(data, p, ledgerId) },
-                                onUiResult = { res ->
-                                    viewModel.refresh()
-                                    snackbar.showSnackbar(res.getOrElse { "导入失败：${it.message}" })
-                                },
-                            )
-                        },
-                    ) { Text("导入 ${preview.newRowCount} 笔") }
-                },
-            )
-        }
-
         confirmUndoBatch?.let { batch ->
             AlertDialog(
                 onDismissRequest = { confirmUndoBatch = null },

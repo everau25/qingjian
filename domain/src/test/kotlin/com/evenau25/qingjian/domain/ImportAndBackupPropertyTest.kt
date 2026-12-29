@@ -57,6 +57,8 @@ import java.nio.charset.Charset
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
 import java.util.UUID
 
 /**
@@ -1477,5 +1479,122 @@ class ImportAndBackupPropertyTest {
             )
             val exportedLegacy = fixLegacy.backup.exportSnapshot("1.3.0")
             exportedLegacy.recurringRules.single().nextDueDateIso shouldBe tomorrow.toString()
+        }
+
+    @Test
+    fun `B11 ImportBillsUseCase previewStream and commit preserve UTC+8 cross-day and DST fall-back timestamps`() =
+        runBugProperty(
+            bugId = "B11",
+            testName = "import_bills_use_case_cross_timezone_and_dst_round_trip",
+            iterations = 1,
+        ) { _ ->
+            val utc = ZoneId.of("UTC")
+            val newYork = ZoneId.of("America/New_York")
+
+            // 1. Export in UTC+8 (2026-01-01 00:30:00.456+08:00 == 2025-12-31T16:30:00.456Z), re-import in UTC.
+            val expAtMs = ZonedDateTime.of(2026, 1, 1, 0, 30, 0, 456_000_000, shanghai)
+                .toInstant()
+                .toEpochMilli()
+            val expRecordedMs = expAtMs + 15_250L
+            val refAtMs = expAtMs + 300_000L
+            val expUid = "b11-domain-exp-utc8"
+            val refUid = "b11-domain-ref-utc8"
+            val crossTzBytes = CsvExporter.exportToBytes(
+                rows = listOf(
+                    CsvExportRow(
+                        uid = refUid,
+                        occurredAtMs = refAtMs,
+                        kind = TransactionKind.REFUND,
+                        amountCents = 1_500L,
+                        category = "餐饮美食",
+                        accountName = "微信零钱",
+                        merchant = "跨时区餐馆",
+                        recordedAtMs = refAtMs + 500L,
+                        refundOfUid = expUid,
+                    ),
+                    CsvExportRow(
+                        uid = expUid,
+                        occurredAtMs = expAtMs,
+                        kind = TransactionKind.EXPENSE,
+                        amountCents = 5_000L,
+                        category = "餐饮美食",
+                        accountName = "微信零钱",
+                        merchant = "跨时区餐馆",
+                        recordedAtMs = expRecordedMs,
+                    ),
+                ),
+                zoneId = shanghai,
+            )
+
+            val utcDb = FakeDomainDatabase()
+            val utcFixture = utcDb.useCases(TestClockPort(expAtMs, utc))
+            val utcBasics = utcDb.seedBasicLedgerAndCategories()
+            utcDb.seedAccount("u_wx_utc", "微信零钱", AccountType.ASSET, 500_000L)
+
+            val utcPreview = utcFixture.importer.previewStream(
+                ByteArrayInputStream(crossTzBytes),
+                "qingjian-utc8.csv",
+            )
+            utcPreview.format shouldBe ImportBatchFormat.QINGJIAN_CSV
+            utcPreview.errorCount shouldBe 0
+            utcPreview.rows.size shouldBe 2
+            utcPreview.rows.single { it.uid == expUid }.recordedAtMs shouldBe expRecordedMs
+
+            val utcCommit = utcFixture.importer.commit(utcPreview, utcBasics.ledgerId, skipDuplicates = true)
+            utcCommit.batch.importedCount shouldBe 2
+            utcCommit.linkedRefundCount shouldBe 1
+            requireNotNull(utcDb.txRepo.getByUid(expUid)).occurredAtMs shouldBe expAtMs
+            requireNotNull(utcDb.txRepo.getByUid(refUid)).occurredAtMs shouldBe refAtMs
+
+            // 2. DST fall-back in America/New_York (2026-11-01 01:30 EDT vs EST) survives previewStream + commit.
+            val edtMs = ZonedDateTime.of(2026, 11, 1, 1, 30, 0, 123_000_000, ZoneOffset.ofHours(-4))
+                .toInstant()
+                .toEpochMilli()
+            val estMs = ZonedDateTime.of(2026, 11, 1, 1, 30, 0, 123_000_000, ZoneOffset.ofHours(-5))
+                .toInstant()
+                .toEpochMilli()
+            val dstBytes = CsvExporter.exportToBytes(
+                rows = listOf(
+                    CsvExportRow(
+                        uid = "b11-domain-dst-edt",
+                        occurredAtMs = edtMs,
+                        kind = TransactionKind.EXPENSE,
+                        amountCents = 1_100L,
+                        category = "餐饮美食",
+                        accountName = "微信零钱",
+                        merchant = "DST-EDT",
+                        recordedAtMs = edtMs,
+                    ),
+                    CsvExportRow(
+                        uid = "b11-domain-dst-est",
+                        occurredAtMs = estMs,
+                        kind = TransactionKind.EXPENSE,
+                        amountCents = 2_200L,
+                        category = "餐饮美食",
+                        accountName = "微信零钱",
+                        merchant = "DST-EST",
+                        recordedAtMs = estMs,
+                    ),
+                ),
+                zoneId = newYork,
+            )
+
+            val nyDb = FakeDomainDatabase()
+            val nyFixture = nyDb.useCases(TestClockPort(estMs, newYork))
+            val nyBasics = nyDb.seedBasicLedgerAndCategories()
+            nyDb.seedAccount("u_wx_ny", "微信零钱", AccountType.ASSET, 500_000L)
+
+            val dstPreview = nyFixture.importer.previewStream(
+                ByteArrayInputStream(dstBytes),
+                "qingjian-dst.csv",
+            )
+            dstPreview.errorCount shouldBe 0
+            val dstCommit = nyFixture.importer.commit(dstPreview, nyBasics.ledgerId, skipDuplicates = true)
+            dstCommit.batch.importedCount shouldBe 2
+            val savedEdt = requireNotNull(nyDb.txRepo.getByUid("b11-domain-dst-edt"))
+            val savedEst = requireNotNull(nyDb.txRepo.getByUid("b11-domain-dst-est"))
+            savedEdt.occurredAtMs shouldBe edtMs
+            savedEst.occurredAtMs shouldBe estMs
+            (savedEst.occurredAtMs - savedEdt.occurredAtMs) shouldBe 3_600_000L
         }
 }

@@ -209,8 +209,8 @@ class DiscountInvariantsPropertyTest {
 
             // Legacy 21-column CSV without "优惠金额" still parses cleanly with discountCents == 0L.
             CsvCodecSupport.QINGJIAN_REQUIRED_HEADER shouldHaveSize 21
-            CsvCodecSupport.QINGJIAN_HEADER shouldHaveSize 24
-            CsvCodecSupport.QINGJIAN_HEADER.takeLast(3) shouldBe listOf("优惠金额", "关联原单UID", "复核状态")
+            CsvCodecSupport.QINGJIAN_HEADER shouldHaveSize 26
+            CsvCodecSupport.QINGJIAN_HEADER.takeLast(5) shouldBe listOf("优惠金额", "关联原单UID", "复核状态", "时间ISO", "录入时间ISO")
 
             val legacy21Csv = buildString {
                 append(CsvCodecSupport.formatCsvRow(CsvCodecSupport.QINGJIAN_REQUIRED_HEADER)).append("\r\n")
