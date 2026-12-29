@@ -15,6 +15,7 @@ import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.ImportBatch
+import com.evenau25.qingjian.domain.model.ImportBatchFormat
 import com.evenau25.qingjian.domain.model.ImportCommitSummary
 import com.evenau25.qingjian.domain.model.ImportPreview
 import com.evenau25.qingjian.domain.model.ImportUndoSummary
@@ -180,6 +181,8 @@ class ImportBillsUseCase(
         }
 
         // Import root EXPENSE/INCOME/TRANSFER rows before standalone REFUND rows so refunds link cleanly.
+        val preserveRecordedAt = preview.format == ImportBatchFormat.QINGJIAN_CSV ||
+            preview.format == ImportBatchFormat.QINGJIAN_BACKUP_JSON
         val orderedRows = preview.rows.filter { it.kind != TransactionKind.REFUND } +
             preview.rows.filter { it.kind == TransactionKind.REFUND }
 
@@ -212,6 +215,7 @@ class ImportBillsUseCase(
             val effectiveUid = if (dup) UUID.randomUUID().toString() else row.uid
             val effectiveIdentities = if (dup) emptyList() else rowIdentities
             val effectiveDedupIdentities = if (dup) emptyList() else rowDedupIdentities
+            val importedCreatedAtMs = if (preserveRecordedAt) row.recordedAtMs else null
 
             when {
                 row.kind == TransactionKind.TRANSFER -> {
@@ -245,6 +249,7 @@ class ImportBillsUseCase(
                             reviewState = row.reviewState,
                             importBatchId = batchId,
                             identities = effectiveIdentities,
+                            importedCreatedAtMs = importedCreatedAtMs,
                         ),
                     )
                     importedIds += created.id
@@ -307,6 +312,7 @@ class ImportBillsUseCase(
                             },
                             importBatchId = batchId,
                             identities = effectiveIdentities,
+                            importedCreatedAtMs = importedCreatedAtMs,
                         ),
                     )
                     importedIds += created.id
@@ -341,6 +347,7 @@ class ImportBillsUseCase(
                             importBatchId = batchId,
                             identities = effectiveIdentities,
                             discountCents = row.discountCents,
+                            importedCreatedAtMs = importedCreatedAtMs,
                         ),
                     )
                     importedIds += origTx.id
@@ -369,6 +376,7 @@ class ImportBillsUseCase(
                             externalRefundId = refund.refundId,
                             reviewState = row.reviewState,
                             importBatchId = batchId,
+                            importedCreatedAtMs = importedCreatedAtMs,
                         ),
                     )
                     importedIds += childRefund.id
@@ -402,6 +410,7 @@ class ImportBillsUseCase(
                             importBatchId = batchId,
                             identities = effectiveIdentities,
                             discountCents = if (row.kind == TransactionKind.EXPENSE) row.discountCents else 0L,
+                            importedCreatedAtMs = importedCreatedAtMs,
                         ),
                     )
                     importedIds += created.id

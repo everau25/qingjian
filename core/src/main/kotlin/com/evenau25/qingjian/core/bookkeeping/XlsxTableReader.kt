@@ -33,7 +33,7 @@ internal object XlsxTableReader {
     private const val MAX_ENTRIES: Int = 128
     private const val MAX_SMALL_ENTRY_BYTES: Int = 4 * 1024 * 1024
     private const val MAX_LARGE_ENTRY_BYTES: Int = 48 * 1024 * 1024
-    private const val MAX_TOTAL_UNCOMPRESSED_BYTES: Int = 64 * 1024 * 1024
+    internal const val MAX_TOTAL_UNCOMPRESSED_BYTES: Int = 64 * 1024 * 1024
     private const val MAX_COLS: Int = 64
 
     private val OLE2_MAGIC: ByteArray = byteArrayOf(
@@ -62,8 +62,13 @@ internal object XlsxTableReader {
         return true
     }
 
-    fun readFirstSheetRows(bytes: ByteArray, maxRows: Int = CsvCodecSupport.MAX_ROWS): List<List<String>> {
-        val archive = extractRelevantXmlEntries(bytes)
+    fun readFirstSheetRows(
+        bytes: ByteArray,
+        maxRows: Int = CsvCodecSupport.MAX_ROWS,
+        maxTotalUncompressedBytes: Int = MAX_TOTAL_UNCOMPRESSED_BYTES,
+    ): List<List<String>> {
+        require(maxTotalUncompressedBytes > 0) { "XLSX 解压体积超过安全限制，请分批导入" }
+        val archive = extractRelevantXmlEntries(bytes, maxTotalUncompressedBytes)
         val workbookInfo = archive.entries["xl/workbook.xml"]
             ?.let(XlsxXmlSupport::parseWorkbook)
             ?: XlsxWorkbookInfo(firstSheetRelId = null, date1904 = false)
@@ -106,11 +111,15 @@ internal object XlsxTableReader {
         val containsNestedBillFile: Boolean,
     )
 
-    private fun extractRelevantXmlEntries(bytes: ByteArray): ArchiveParts {
+    private fun extractRelevantXmlEntries(
+        bytes: ByteArray,
+        maxTotalUncompressedBytes: Int,
+    ): ArchiveParts {
         val entries = LinkedHashMap<String, ByteArray>()
         var entryCount = 0
         var totalRead = 0
         var containsNestedBill = false
+        val scratchBuffer = ByteArray(8192)
         try {
             ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                 while (true) {
@@ -118,16 +127,22 @@ internal object XlsxTableReader {
                     entryCount += 1
                     require(entryCount <= MAX_ENTRIES) { "XLSX 条目过多，请分批导出后重试" }
                     val lowerName = entry.name.replace('\\', '/').trimStart('/').lowercase(Locale.ROOT)
+                    val remainingBudget = maxTotalUncompressedBytes - totalRead
                     if (!entry.isDirectory) {
                         if (lowerName.endsWith(".xlsx") || lowerName.endsWith(".csv") || lowerName.endsWith(".xls")) {
                             containsNestedBill = true
                         }
                         val limit = entrySizeLimit(lowerName)
                         if (limit != null) {
-                            val data = readBoundedEntry(zis, limit, MAX_TOTAL_UNCOMPRESSED_BYTES - totalRead)
+                            val data = readBoundedEntry(zis, limit, remainingBudget, scratchBuffer)
                             totalRead += data.size
                             entries[lowerName] = data
+                        } else {
+                            totalRead += drainBoundedEntry(zis, remainingBudget, scratchBuffer)
                         }
+                    } else {
+                        // Even directory-named entries ('/' suffix) can hold compressed bytes in crafted ZIPs.
+                        totalRead += drainBoundedEntry(zis, remainingBudget, scratchBuffer)
                     }
                     zis.closeEntry()
                 }
@@ -154,18 +169,38 @@ internal object XlsxTableReader {
         else -> null
     }
 
-    private fun readBoundedEntry(zis: ZipInputStream, maxEntryBytes: Int, maxRemainingTotal: Int): ByteArray {
+    private fun readBoundedEntry(
+        zis: ZipInputStream,
+        maxEntryBytes: Int,
+        maxRemainingTotal: Int,
+        buf: ByteArray,
+    ): ByteArray {
         val cap = minOf(maxEntryBytes, maxRemainingTotal)
-        require(cap > 0) { "XLSX 解压体积超过安全限制，请分批导入" }
+        require(cap >= 0) { "XLSX 解压体积超过安全限制，请分批导入" }
         val out = ByteArrayOutputStream()
-        val buf = ByteArray(8192)
         while (true) {
             val n = zis.read(buf)
             if (n < 0) break
-            require(out.size() + n <= cap) { "XLSX 解压体积超过安全限制，请分批导入" }
+            require(n <= cap - out.size()) { "XLSX 解压体积超过安全限制，请分批导入" }
             out.write(buf, 0, n)
         }
         return out.toByteArray()
+    }
+
+    private fun drainBoundedEntry(
+        zis: ZipInputStream,
+        maxRemainingTotal: Int,
+        buf: ByteArray,
+    ): Int {
+        require(maxRemainingTotal >= 0) { "XLSX 解压体积超过安全限制，请分批导入" }
+        var skipped = 0
+        while (true) {
+            val n = zis.read(buf)
+            if (n < 0) break
+            require(n <= maxRemainingTotal - skipped) { "XLSX 解压体积超过安全限制，请分批导入" }
+            skipped += n
+        }
+        return skipped
     }
 
     private fun parseWorksheet(

@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.R
 import com.evenau25.qingjian.domain.model.BudgetPeriodType
 import com.evenau25.qingjian.domain.model.CategoryStatItem
+import com.evenau25.qingjian.domain.model.PeriodStatsSummary
 import com.evenau25.qingjian.domain.model.StatsPeriodType
 import com.evenau25.qingjian.domain.usecase.BudgetCycleCalculator
 import com.evenau25.qingjian.ui.components.CategoryDonutChart
@@ -59,6 +60,7 @@ import com.evenau25.qingjian.ui.components.TrendBarOrLineChart
 import com.evenau25.qingjian.ui.state.LedgerViewModel
 import com.evenau25.qingjian.ui.state.MainUiState
 import com.evenau25.qingjian.ui.state.formatBudgetCycleRange
+import com.evenau25.qingjian.ui.state.formatDisplayMoney
 import com.evenau25.qingjian.ui.state.formatPeriodLabel
 import com.evenau25.qingjian.ui.theme.JadeRadii
 import com.evenau25.qingjian.ui.theme.JadeSpacing
@@ -177,93 +179,109 @@ fun StatsScreen(
                 )
             }
 
-            if (totalCents == 0L && breakdown.isEmpty() && netRefundBreakdown.isEmpty()) {
-                item(key = "stats_empty") {
-                    EmptyStateCard(
-                        icon = Icons.Rounded.BarChart,
-                        illustrationRes = R.drawable.art_empty_stats,
-                        title = "本期暂无${if (isIncome) "收入" else "支出"}记录",
-                        subtitle = "切换时间范围或新增一笔账单后将自动生成趋势与分类占比。",
-                    )
+            when (resolveStatsBodyState(isIncome = isIncome, summary = summary)) {
+                StatsBodyState.TRULY_EMPTY -> {
+                    item(key = "stats_empty") {
+                        EmptyStateCard(
+                            icon = Icons.Rounded.BarChart,
+                            illustrationRes = R.drawable.art_empty_stats,
+                            title = "本期暂无${if (isIncome) "收入" else "支出"}记录",
+                            subtitle = "切换时间范围或新增一笔账单后将自动生成趋势与分类占比。",
+                        )
+                    }
                 }
-            } else {
-                if (isIncome || totalCents > 0L || breakdown.isNotEmpty()) {
-                    item(key = "stats_trend") {
-                        PaperCard {
-                            Column(modifier = Modifier.padding(JadeSpacing.lg)) {
-                                Text(
-                                    text = "${if (isIncome) "收入" else "支出"}趋势",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                Spacer(modifier = Modifier.height(JadeSpacing.sm))
-                                TrendBarOrLineChart(
-                                    points = summary.trendPoints,
-                                    periodType = periodType,
-                                    isIncome = isIncome,
-                                    privacyMask = privacyMask,
-                                    selectedIndex = selectedTrendIdx,
-                                    onSelectIndex = { selectedTrendIdx = it },
-                                    dailyAvgCents = trendAvgRef.averageCents,
-                                    avgLabelPrefix = trendAvgRef.labelPrefix,
-                                )
+                StatsBodyState.FULLY_REFUNDED_ZERO -> {
+                    item(key = "stats_fully_refunded") {
+                        EmptyStateCard(
+                            icon = Icons.Rounded.BarChart,
+                            illustrationRes = R.drawable.art_empty_stats,
+                            title = "本期支出已全部退回",
+                            subtitle = formatFullyRefundedExpenseSubtitle(
+                                grossExpenseCents = summary.grossExpenseCents,
+                                privacyMask = privacyMask,
+                            ),
+                        )
+                    }
+                }
+                StatsBodyState.HAS_BREAKDOWN -> {
+                    if (isIncome || totalCents > 0L || breakdown.isNotEmpty()) {
+                        item(key = "stats_trend") {
+                            PaperCard {
+                                Column(modifier = Modifier.padding(JadeSpacing.lg)) {
+                                    Text(
+                                        text = "${if (isIncome) "收入" else "支出"}趋势",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Spacer(modifier = Modifier.height(JadeSpacing.sm))
+                                    TrendBarOrLineChart(
+                                        points = summary.trendPoints,
+                                        periodType = periodType,
+                                        isIncome = isIncome,
+                                        privacyMask = privacyMask,
+                                        selectedIndex = selectedTrendIdx,
+                                        onSelectIndex = { selectedTrendIdx = it },
+                                        dailyAvgCents = trendAvgRef.averageCents,
+                                        avgLabelPrefix = trendAvgRef.labelPrefix,
+                                    )
+                                }
                             }
                         }
                     }
-                }
 
-                item(key = "stats_breakdown") {
-                    PaperCard {
-                        Column(modifier = Modifier.padding(top = JadeSpacing.lg, bottom = JadeSpacing.sm)) {
-                            Text(
-                                text = "分类构成",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(horizontal = JadeSpacing.lg),
-                            )
-                            if (breakdown.isNotEmpty() || netRefundBreakdown.isEmpty()) {
-                                CategoryDonutChart(
-                                    items = breakdown,
-                                    totalCents = donutTotalCents,
-                                    isIncome = isIncome,
-                                    privacyMask = privacyMask,
-                                    selectedIndex = selectedSliceIdx,
-                                    onSelectIndex = { selectedSliceIdx = it },
-                                    centerLabel = if (!isIncome && netRefundBreakdown.isNotEmpty()) "分类支出" else null,
+                    item(key = "stats_breakdown") {
+                        PaperCard {
+                            Column(modifier = Modifier.padding(top = JadeSpacing.lg, bottom = JadeSpacing.sm)) {
+                                Text(
+                                    text = "分类构成",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = JadeSpacing.lg),
                                 )
-                            }
-                            if (breakdown.isNotEmpty()) {
-                                CategoryDonutLegendRow(
-                                    items = breakdown,
-                                    isIncome = isIncome,
-                                    selectedIndex = selectedSliceIdx,
-                                    onSelectIndex = { selectedSliceIdx = it },
-                                )
-                                Spacer(modifier = Modifier.height(JadeSpacing.sm))
-                                PaperHairlineDivider(startIndent = JadeSpacing.lg, endIndent = JadeSpacing.lg)
-                                breakdown.forEachIndexed { idx, item ->
-                                    CategoryRankRow(
-                                        item = item,
+                                if (donutTotalCents > 0L && (breakdown.isNotEmpty() || netRefundBreakdown.isEmpty())) {
+                                    CategoryDonutChart(
+                                        items = breakdown,
+                                        totalCents = donutTotalCents,
                                         isIncome = isIncome,
-                                        highlighted = selectedSliceIdx == idx,
                                         privacyMask = privacyMask,
-                                        onClick = { onOpenCategoryDetail(item) },
+                                        selectedIndex = selectedSliceIdx,
+                                        onSelectIndex = { selectedSliceIdx = it },
+                                        centerLabel = if (!isIncome && netRefundBreakdown.isNotEmpty()) "分类支出" else null,
                                     )
-                                    if (idx < breakdown.lastIndex) {
-                                        PaperHairlineDivider(startIndent = 70.dp, endIndent = JadeSpacing.lg)
+                                }
+                                if (breakdown.isNotEmpty()) {
+                                    CategoryDonutLegendRow(
+                                        items = breakdown,
+                                        isIncome = isIncome,
+                                        selectedIndex = selectedSliceIdx,
+                                        onSelectIndex = { selectedSliceIdx = it },
+                                    )
+                                    Spacer(modifier = Modifier.height(JadeSpacing.sm))
+                                    PaperHairlineDivider(startIndent = JadeSpacing.lg, endIndent = JadeSpacing.lg)
+                                    breakdown.forEachIndexed { idx, item ->
+                                        CategoryRankRow(
+                                            item = item,
+                                            isIncome = isIncome,
+                                            highlighted = selectedSliceIdx == idx,
+                                            privacyMask = privacyMask,
+                                            onClick = { onOpenCategoryDetail(item) },
+                                        )
+                                        if (idx < breakdown.lastIndex) {
+                                            PaperHairlineDivider(startIndent = 70.dp, endIndent = JadeSpacing.lg)
+                                        }
                                     }
                                 }
-                            }
-                            if (netRefundBreakdown.isNotEmpty()) {
-                                NetRefundCategorySection(
-                                    items = netRefundBreakdown,
-                                    hasPositiveCategories = breakdown.isNotEmpty(),
-                                    positiveTotalCents = summary.positiveExpenseTotalCents,
-                                    netExpenseCents = summary.netExpenseCents,
-                                    netRefundExcessCents = summary.netRefundExcessCents,
-                                    privacyMask = privacyMask,
-                                    onOpenCategoryDetail = onOpenCategoryDetail,
-                                )
+                                if (netRefundBreakdown.isNotEmpty()) {
+                                    NetRefundCategorySection(
+                                        items = netRefundBreakdown,
+                                        hasPositiveCategories = breakdown.isNotEmpty(),
+                                        positiveTotalCents = summary.positiveExpenseTotalCents,
+                                        netExpenseCents = summary.netExpenseCents,
+                                        netRefundExcessCents = summary.netRefundExcessCents,
+                                        privacyMask = privacyMask,
+                                        onOpenCategoryDetail = onOpenCategoryDetail,
+                                    )
+                                }
                             }
                         }
                     }
@@ -377,6 +395,41 @@ private fun StatsTopBar(
             onOpenMine = onOpenMine,
         )
     }
+}
+
+internal enum class StatsBodyState {
+    TRULY_EMPTY,
+    FULLY_REFUNDED_ZERO,
+    HAS_BREAKDOWN,
+}
+
+internal fun resolveStatsBodyState(
+    isIncome: Boolean,
+    summary: PeriodStatsSummary,
+): StatsBodyState {
+    if (isIncome) {
+        return if (summary.totalIncomeCents == 0L && summary.incomeCategoryBreakdown.isEmpty()) {
+            StatsBodyState.TRULY_EMPTY
+        } else {
+            StatsBodyState.HAS_BREAKDOWN
+        }
+    }
+    val hasExpenseActivity = summary.grossExpenseCents > 0L || summary.refundedCents > 0L
+    val hasCategoryRows = summary.categoryBreakdown.isNotEmpty() || summary.netRefundCategoryBreakdown.isNotEmpty()
+    return when {
+        !hasExpenseActivity && summary.netExpenseCents == 0L && !hasCategoryRows -> StatsBodyState.TRULY_EMPTY
+        summary.netExpenseCents == 0L && !hasCategoryRows -> StatsBodyState.FULLY_REFUNDED_ZERO
+        else -> StatsBodyState.HAS_BREAKDOWN
+    }
+}
+
+internal fun formatFullyRefundedExpenseSubtitle(
+    grossExpenseCents: Long,
+    privacyMask: Boolean,
+): String = when {
+    privacyMask -> "本期支出已全额退回，各分类净支出为零，暂不绘制占比图。"
+    grossExpenseCents > 0L -> "本期原支出 ${formatDisplayMoney(grossExpenseCents, privacyMask = false)} 已全部退回，各分类净支出均为 ¥0.00，暂不绘制占比图。"
+    else -> "本期退款已与支出抵清，各分类净支出均为 ¥0.00，暂不绘制占比图。"
 }
 
 internal data class TrendAverageReference(

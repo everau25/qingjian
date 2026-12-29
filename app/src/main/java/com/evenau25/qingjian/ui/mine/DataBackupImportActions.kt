@@ -38,6 +38,65 @@ import java.util.Locale
 import kotlin.math.ceil
 
 /**
+ * Non-round-trip CSV export risks already explicitly confirmed by the user before launching SAF.
+ * Any newly crossed limit, new overlong field label, increased overlong row count, or newly
+ * appearing linked refund on an oversized export triggers fresh confirmation before writing.
+ */
+internal data class ConfirmedCsvExportRisks(
+    val rowLimitConfirmed: Boolean = false,
+    val byteLimitConfirmed: Boolean = false,
+    val overlongFieldRowCountConfirmed: Int = 0,
+    val overlongFieldLabelsConfirmed: Set<String> = emptySet(),
+    val linkedRefundsConfirmed: Boolean = false,
+) {
+    fun covers(assessment: CsvExportAssessment): Boolean {
+        if (assessment.isRoundTripSafe) return true
+        if (assessment.exceedsRowLimit && !rowLimitConfirmed) return false
+        if (assessment.exceedsByteLimit && !byteLimitConfirmed) return false
+        if (assessment.hasOverlongFields) {
+            if (assessment.overlongFieldRowCount > overlongFieldRowCountConfirmed) return false
+            if (!overlongFieldLabelsConfirmed.containsAll(assessment.overlongFieldLabels)) return false
+        }
+        val exceedsFileLimits = assessment.exceedsRowLimit || assessment.exceedsByteLimit
+        if (exceedsFileLimits && assessment.linkedRefundCount > 0 && !linkedRefundsConfirmed) return false
+        return true
+    }
+
+    companion object {
+        val NONE = ConfirmedCsvExportRisks()
+
+        fun from(assessment: CsvExportAssessment): ConfirmedCsvExportRisks = ConfirmedCsvExportRisks(
+            rowLimitConfirmed = assessment.exceedsRowLimit,
+            byteLimitConfirmed = assessment.exceedsByteLimit,
+            overlongFieldRowCountConfirmed = assessment.overlongFieldRowCount,
+            overlongFieldLabelsConfirmed = assessment.overlongFieldLabels.toSet(),
+            linkedRefundsConfirmed = (assessment.exceedsRowLimit || assessment.exceedsByteLimit) &&
+                assessment.linkedRefundCount > 0,
+        )
+    }
+}
+
+/** Pending CSV round-trip warning shown either pre-picker or pre-write with an immutable row snapshot. */
+internal sealed interface PendingCsvExportWarning {
+    val assessment: CsvExportAssessment
+
+    data class BeforePicker(
+        override val assessment: CsvExportAssessment,
+    ) : PendingCsvExportWarning
+
+    data class BeforeWrite(
+        val uri: Uri,
+        val rows: List<CsvExportRow>,
+        override val assessment: CsvExportAssessment,
+    ) : PendingCsvExportWarning
+}
+
+internal sealed interface CsvExportAttemptResult {
+    data class Exported(val message: String) : CsvExportAttemptResult
+    data class NeedsConfirmation(val pending: PendingCsvExportWarning.BeforeWrite) : CsvExportAttemptResult
+}
+
+/**
  * Durable IO helpers and process-lifetime concurrency gate for [DataBackupImportScreen].
  * All output streams explicitly use `"wt"` truncation mode and operate on `applicationContext`
  * inside `applicationScope` so back navigation / rotation never truncates files or leaks UI state.
@@ -67,6 +126,47 @@ internal object DataBackupImportActions {
         return CsvExporter.assessExport(rows, zoneId)
     }
 
+    /**
+     * Loads ONE immutable [CsvExportRow] snapshot and evaluates import round-trip limits BEFORE
+     * opening [uri]. Writes immediately only when [confirmedRisks] covers the evaluated assessment;
+     * otherwise returns [CsvExportAttemptResult.NeedsConfirmation] without touching [uri].
+     */
+    suspend fun prepareOrExportCsvBills(
+        appContext: Context,
+        data: QingJianDataLayer,
+        uri: Uri,
+        zoneId: ZoneId,
+        confirmedRisks: ConfirmedCsvExportRisks = ConfirmedCsvExportRisks.NONE,
+    ): CsvExportAttemptResult {
+        val rows = loadCsvExportRows(data)
+        val assessment = CsvExporter.assessExport(rows, zoneId)
+        if (!confirmedRisks.covers(assessment)) {
+            return CsvExportAttemptResult.NeedsConfirmation(
+                PendingCsvExportWarning.BeforeWrite(
+                    uri = uri,
+                    rows = rows,
+                    assessment = assessment,
+                ),
+            )
+        }
+        return CsvExportAttemptResult.Exported(
+            writeCsvSnapshot(appContext, uri, rows, zoneId),
+        )
+    }
+
+    /** Writes an already-snapshotted immutable [rows] list to [uri] in `"wt"` truncation mode. */
+    fun writeCsvSnapshot(
+        appContext: Context,
+        uri: Uri,
+        rows: List<CsvExportRow>,
+        zoneId: ZoneId,
+    ): String {
+        val metrics = appContext.contentResolver.openTruncatingOutputStream(uri)?.use { out ->
+            CsvExporter.exportStreamingWithMetrics(rows, out, zoneId)
+        } ?: error("无法写入 CSV 文件")
+        return formatCsvExportResultMessage(metrics)
+    }
+
     suspend fun exportCsvBills(
         appContext: Context,
         data: QingJianDataLayer,
@@ -74,10 +174,7 @@ internal object DataBackupImportActions {
         zoneId: ZoneId,
     ): String {
         val rows = loadCsvExportRows(data)
-        val metrics = appContext.contentResolver.openTruncatingOutputStream(uri)?.use { out ->
-            CsvExporter.exportStreamingWithMetrics(rows, out, zoneId)
-        } ?: error("无法写入 CSV 文件")
-        return formatCsvExportResultMessage(metrics)
+        return writeCsvSnapshot(appContext, uri, rows, zoneId)
     }
 
     private suspend fun loadCsvExportRows(data: QingJianDataLayer): List<CsvExportRow> {

@@ -46,7 +46,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.QingJianApp
 import com.evenau25.qingjian.R
-import com.evenau25.qingjian.core.bookkeeping.CsvExportAssessment
 import com.evenau25.qingjian.core.bookkeeping.DecodedBackup
 import com.evenau25.qingjian.domain.model.ImportBatch
 import com.evenau25.qingjian.domain.model.ImportPreview
@@ -96,7 +95,8 @@ fun DataBackupImportScreen(
     val busy by DataBackupImportActions.gate.busy.collectAsState()
     var pendingRestore by remember { mutableStateOf<DecodedBackup?>(null) }
     var pendingImport by remember { mutableStateOf<ImportPreview?>(null) }
-    var pendingCsvOversized by remember { mutableStateOf<CsvExportAssessment?>(null) }
+    var pendingCsvWarning by remember { mutableStateOf<PendingCsvExportWarning?>(null) }
+    var confirmedCsvRisks by remember { mutableStateOf(ConfirmedCsvExportRisks.NONE) }
     var confirmUndoBatch by remember { mutableStateOf<ImportBatch?>(null) }
 
     fun showMessage(msg: String) {
@@ -135,13 +135,30 @@ fun DataBackupImportScreen(
     val csvExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv"),
     ) { uri ->
+        val priorConfirmed = confirmedCsvRisks
+        confirmedCsvRisks = ConfirmedCsvExportRisks.NONE
         if (uri == null || data == null) return@rememberLauncherForActivityResult
         DataBackupImportActions.gate.runExclusive(
             appScope = app.applicationScope,
             uiScope = scope,
-            work = { DataBackupImportActions.exportCsvBills(appContext, data, uri, zoneId) },
+            work = {
+                DataBackupImportActions.prepareOrExportCsvBills(
+                    appContext = appContext,
+                    data = data,
+                    uri = uri,
+                    zoneId = zoneId,
+                    confirmedRisks = priorConfirmed,
+                )
+            },
             onUiResult = { res ->
-                snackbar.showSnackbar(res.getOrElse { "导出失败：${it.message}" })
+                res.onSuccess { outcome ->
+                    when (outcome) {
+                        is CsvExportAttemptResult.Exported -> snackbar.showSnackbar(outcome.message)
+                        is CsvExportAttemptResult.NeedsConfirmation -> pendingCsvWarning = outcome.pending
+                    }
+                }.onFailure { err ->
+                    snackbar.showSnackbar("导出失败：${err.message}")
+                }
             },
         )
     }
@@ -161,9 +178,13 @@ fun DataBackupImportScreen(
         )
     }
 
-    fun launchCsvExportPicker() {
-        launchSafPickerSafely(::showMessage) {
+    fun launchCsvExportPicker(confirmed: ConfirmedCsvExportRisks = ConfirmedCsvExportRisks.NONE) {
+        confirmedCsvRisks = confirmed
+        val launched = launchSafPickerSafely(::showMessage) {
             csvExportLauncher.launch("qingjian-bills-${LocalDate.now()}.csv")
+        }
+        if (!launched) {
+            confirmedCsvRisks = ConfirmedCsvExportRisks.NONE
         }
     }
 
@@ -294,7 +315,7 @@ fun DataBackupImportScreen(
                                                     if (assessment.isRoundTripSafe) {
                                                         launchCsvExportPicker()
                                                     } else {
-                                                        pendingCsvOversized = assessment
+                                                        pendingCsvWarning = PendingCsvExportWarning.BeforePicker(assessment)
                                                     }
                                                 }.onFailure { err ->
                                                     snackbar.showSnackbar("导出检查失败：${err.message}")
@@ -364,7 +385,7 @@ fun DataBackupImportScreen(
         busy = busy,
         pendingRestore = pendingRestore,
         pendingImport = pendingImport,
-        pendingCsvOversized = pendingCsvOversized,
+        pendingCsvOversized = pendingCsvWarning?.assessment,
         targetLedger = state.activeLedger ?: state.ledgers.firstOrNull(),
         onDismissRestore = { pendingRestore = null },
         onConfirmRestore = { decoded ->
@@ -402,10 +423,37 @@ fun DataBackupImportScreen(
                 },
             )
         },
-        onDismissCsvOversized = { pendingCsvOversized = null },
+        onDismissCsvOversized = {
+            pendingCsvWarning = null
+            confirmedCsvRisks = ConfirmedCsvExportRisks.NONE
+        },
         onConfirmCsvOversized = {
-            pendingCsvOversized = null
-            launchCsvExportPicker()
+            when (val pending = pendingCsvWarning) {
+                is PendingCsvExportWarning.BeforePicker -> {
+                    pendingCsvWarning = null
+                    launchCsvExportPicker(ConfirmedCsvExportRisks.from(pending.assessment))
+                }
+                is PendingCsvExportWarning.BeforeWrite -> {
+                    pendingCsvWarning = null
+                    confirmedCsvRisks = ConfirmedCsvExportRisks.NONE
+                    DataBackupImportActions.gate.runExclusive(
+                        appScope = app.applicationScope,
+                        uiScope = scope,
+                        work = {
+                            DataBackupImportActions.writeCsvSnapshot(
+                                appContext = appContext,
+                                uri = pending.uri,
+                                rows = pending.rows,
+                                zoneId = zoneId,
+                            )
+                        },
+                        onUiResult = { res ->
+                            snackbar.showSnackbar(res.getOrElse { "导出失败：${it.message}" })
+                        },
+                    )
+                }
+                null -> Unit
+            }
         },
     )
 

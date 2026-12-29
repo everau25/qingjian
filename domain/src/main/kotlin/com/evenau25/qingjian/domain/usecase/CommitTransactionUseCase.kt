@@ -11,6 +11,7 @@ import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.AccountEffect
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
+import com.evenau25.qingjian.core.bookkeeping.CsvCodecSupport
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.Transaction
@@ -52,6 +53,7 @@ data class TransactionDraft(
     val importBatchId: Long? = null,
     val identities: List<TransactionIdentity> = emptyList(),
     val discountCents: Long = 0L,
+    val importedCreatedAtMs: Long? = null,
 )
 
 /**
@@ -94,6 +96,7 @@ class CommitTransactionUseCase(
 
     internal suspend fun addInTransaction(draft: TransactionDraft): Transaction {
         val nowMs = clock.nowMillis()
+        val createdAtMs = resolveCreatedAtMsForInsert(draft = draft, nowMs = nowMs)
         val resolved = validateAndResolve(draft = draft, existing = null)
         val deltas = buildBalanceDeltas(
             old = null,
@@ -128,13 +131,24 @@ class CommitTransactionUseCase(
             recurringRuleId = draft.recurringRuleId,
             recurringDueDay = draft.recurringDueDay,
             importBatchId = draft.importBatchId,
-            createdAtMs = nowMs,
+            createdAtMs = createdAtMs,
             updatedAtMs = nowMs,
             discountCents = resolved.discountCents,
         )
         val insertedId = txRepo.insert(entity)
         persistIdentities(insertedId, draft.identities)
         return entity.copy(id = insertedId)
+    }
+
+    private fun resolveCreatedAtMsForInsert(draft: TransactionDraft, nowMs: Long): Long {
+        val imported = draft.importedCreatedAtMs ?: return nowMs
+        if (draft.source != TransactionSource.IMPORT) {
+            throw DomainValidationException("仅导入账单可指定历史录入时间")
+        }
+        if (imported !in 1L..CsvCodecSupport.MAX_EPOCH_MS) {
+            throw DomainValidationException("历史录入时间无效")
+        }
+        return imported
     }
 
     internal suspend fun updateInTransaction(transactionId: Long, draft: TransactionDraft): Transaction {

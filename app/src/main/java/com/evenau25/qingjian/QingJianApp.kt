@@ -208,6 +208,7 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         debugSessionController.scheduleResetIfIdle()
         alarmScheduler = AlarmScheduler(this)
         liveUpdate = RecognitionLiveUpdate(this, privacyMaskProvider = { preferencesRepository.current.privacyMaskEnabled })
+        bindNotificationUndoLifecycle(liveUpdate, relockTracker, { readyData?.appLockUseCase }, clock)
         ocrClient = OcrClient(this)
         rootHealthWatchdog = RootHealthWatchdog(this)
         debugFloatingPill = DebugFloatingPillController(
@@ -344,6 +345,7 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
 
     override suspend fun evaluateNotificationUndoAccess(): NotificationUndoAccess =
         evaluateHostNotificationUndoAccess(preferencesRepository, readyData, relockTracker, clock)
+            .also { if (it != NotificationUndoAccess.ALLOWED) liveUpdate.reconcileUndoAction() }
 
     override fun setDebugPillTemporarilyHidden(hidden: Boolean) {
         if (::debugFloatingPill.isInitialized) {

@@ -272,6 +272,7 @@ class RootCaptureService : Service() {
 
     private fun pauseForScreenOff() {
         probeRunner?.cancelForScreenOff()
+        host?.liveUpdate?.reconcileUndoAction()
         LocalInferenceGate.shared.releaseWarmEngine()
         SuShellRunner.closeIdleShell()
     }

@@ -46,6 +46,7 @@ internal class BackgroundRelockTracker(
     private var activeOwnerInstanceId: Long? = null
     private val authInvalidationListeners = CopyOnWriteArraySet<(Long) -> Unit>()
     private val relockListeners = CopyOnWriteArraySet<(RelockReason) -> Unit>()
+    private val backgroundedListeners = CopyOnWriteArraySet<() -> Unit>()
     private val _lockRefreshSeq = MutableStateFlow(0L)
     val lockRefreshSeq: StateFlow<Long> = _lockRefreshSeq.asStateFlow()
 
@@ -64,6 +65,20 @@ internal class BackgroundRelockTracker(
         val bgAt = backgroundedAtElapsedMs ?: return false
         val awayMs = elapsedRealtimeMs - bgAt
         return awayMs >= gracePeriodMs || awayMs < 0L
+    }
+
+    /**
+     * Returns remaining milliseconds before background grace expires while no Activity is started
+     * (`0L` if already expired or immediate relock is forced), or `null` while active in foreground.
+     */
+    @Synchronized
+    fun remainingBackgroundGraceMs(elapsedRealtimeMs: Long): Long? {
+        if (pendingScreenOffRelock || forceImmediateRelock) return 0L
+        if (startedInstanceIds.isNotEmpty()) return null
+        val bgAt = backgroundedAtElapsedMs ?: return null
+        val awayMs = elapsedRealtimeMs - bgAt
+        if (awayMs < 0L || awayMs >= gracePeriodMs) return 0L
+        return gracePeriodMs - awayMs
     }
 
     /**
@@ -123,6 +138,14 @@ internal class BackgroundRelockTracker(
         relockListeners.remove(listener)
     }
 
+    fun addBackgroundedListener(listener: () -> Unit) {
+        backgroundedListeners.add(listener)
+    }
+
+    fun removeBackgroundedListener(listener: () -> Unit) {
+        backgroundedListeners.remove(listener)
+    }
+
     /**
      * Unconditionally handles a process-level `ACTION_SCREEN_OFF` broadcast:
      * - Immediately locks [lockUseCase] (invalidating session + in-flight auth) and increments
@@ -172,6 +195,7 @@ internal class BackgroundRelockTracker(
             _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
         }
         notifyAuthInvalidated(invalidatedGen)
+        notifyRelocked(RelockReason.SCREEN_OFF)
         return true
     }
 
@@ -204,6 +228,7 @@ internal class BackgroundRelockTracker(
     ): Boolean {
         var invalidatedGen: Long? = null
         var finishedSession = false
+        var enteredBackground = false
         val relocked = synchronized(this) {
             releaseStartedAndUpdateOwner(instanceId)
             if (instanceId in retiredInstanceIds) return@synchronized false
@@ -217,14 +242,17 @@ internal class BackgroundRelockTracker(
             if (isBiometricPromptActive) return@synchronized false
             if (!isScreenInteractive) {
                 forceImmediateRelock = true
+                enteredBackground = true
             }
             if (backgroundedAtElapsedMs == null) {
                 backgroundedAtElapsedMs = elapsedRealtimeMs
+                enteredBackground = true
             }
             false
         }
         invalidatedGen?.let(::notifyAuthInvalidated)
         if (finishedSession) notifyRelocked(RelockReason.ACTIVITY_FINISH)
+        if (enteredBackground) notifyBackgrounded()
         return relocked
     }
 
@@ -393,6 +421,12 @@ internal class BackgroundRelockTracker(
     private fun notifyRelocked(reason: RelockReason) {
         for (listener in relockListeners) {
             listener(reason)
+        }
+    }
+
+    private fun notifyBackgrounded() {
+        for (listener in backgroundedListeners) {
+            listener()
         }
     }
 

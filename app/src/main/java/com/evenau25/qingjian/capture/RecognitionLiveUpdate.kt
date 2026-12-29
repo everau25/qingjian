@@ -19,6 +19,7 @@ import android.content.Intent
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.TransactionReviewState
@@ -47,6 +48,30 @@ class RecognitionLiveUpdate(
 ) {
     private val appContext = context.applicationContext
     private val manager: NotificationManager? = appContext.getSystemService(NotificationManager::class.java)
+    private val undoTracker = SavedNotificationUndoTracker(
+        undoActionAllowedProvider = undoActionAllowedProvider,
+        isSavedNotificationStillPosted = { manager?.let(::isSavedNotificationStillPosted) == true },
+        refreshWithoutUndo = { active, remainingMs ->
+            val nm = manager ?: return@SavedNotificationUndoTracker false
+            postSavedNotification(
+                nm = nm,
+                summary = active.summary,
+                editIntent = active.editIntent,
+                privacyMask = active.privacyMask,
+                allowUndoAction = false,
+                timeoutMs = remainingMs,
+            )
+        },
+        cancelSavedNotification = { manager?.cancel(SAVED_NOTIFICATION_ID) },
+    )
+
+    internal fun bindUndoLifecycle(
+        elapsedRealtimeProvider: () -> Long = SystemClock::elapsedRealtime,
+        remainingGraceMsProvider: () -> Long? = { null },
+        reconcileBeforeCheck: () -> Unit = {},
+    ) = undoTracker.bindLifecycle(elapsedRealtimeProvider, remainingGraceMsProvider, reconcileBeforeCheck)
+
+    internal fun currentSavedNotificationGeneration(): Long = undoTracker.currentGeneration()
 
     fun canPromote(): Boolean = Build.VERSION.SDK_INT >= 36 &&
         manager?.canPostPromotedNotifications() == true
@@ -71,8 +96,10 @@ class RecognitionLiveUpdate(
                 promote = promote,
                 criticalText = LOADING_CRITICAL_TEXT,
             ).setProgress(0, 0, true).build()
-            nm.cancel(SAVED_NOTIFICATION_ID)
-            nm.notify(PROGRESS_NOTIFICATION_ID, notification)
+            undoTracker.replaceNonUndoSlot {
+                nm.cancel(SAVED_NOTIFICATION_ID)
+                nm.notify(PROGRESS_NOTIFICATION_ID, notification)
+            }
             true
         }.getOrDefault(false)
     }
@@ -84,6 +111,42 @@ class RecognitionLiveUpdate(
         allowUndoAction: Boolean = undoActionAllowedProvider(),
     ): Boolean {
         val nm = manager ?: return false
+        if (!nm.areNotificationsEnabled()) return false
+        return undoTracker.postSavedSlot(
+            summary = summary,
+            editIntent = editIntent,
+            privacyMask = privacyMask,
+            allowUndoAction = allowUndoAction,
+        ) {
+            postSavedNotification(
+                nm = nm,
+                summary = summary,
+                editIntent = editIntent,
+                privacyMask = privacyMask,
+                allowUndoAction = allowUndoAction,
+                timeoutMs = SAVED_TIMEOUT_MS,
+            )
+        }
+    }
+
+    fun onAppBackgrounded() = undoTracker.onAppBackgrounded()
+
+    /**
+     * Re-evaluates whether the active saved notification (4701) may still show "撤销".
+     * Strips "撤销" (or withdraws 4701) when no longer allowed; mismatched [expectedGeneration]
+     * is ignored so stale timers never delete or clobber a newer notification 4701.
+     */
+    fun reconcileUndoAction(expectedGeneration: Long? = null): Boolean =
+        undoTracker.reconcile(expectedGeneration)
+
+    private fun postSavedNotification(
+        nm: NotificationManager,
+        summary: CapturedTxSummary,
+        editIntent: Intent?,
+        privacyMask: Boolean,
+        allowUndoAction: Boolean,
+        timeoutMs: Long,
+    ): Boolean {
         if (!nm.areNotificationsEnabled()) return false
         return runCatching {
             val channel = ensureChannel(nm, loading = false)
@@ -102,7 +165,7 @@ class RecognitionLiveUpdate(
                 title = title,
                 subtitle = subtitle,
                 contentIntent = editPending,
-                timeoutMs = SAVED_TIMEOUT_MS,
+                timeoutMs = timeoutMs,
                 ongoing = promote,
                 promote = promote,
                 criticalText = formatShortCriticalText(summary, privacyMask),
@@ -118,6 +181,11 @@ class RecognitionLiveUpdate(
             nm.notify(SAVED_NOTIFICATION_ID, notification)
             true
         }.getOrDefault(false)
+    }
+
+    private fun isSavedNotificationStillPosted(nm: NotificationManager): Boolean {
+        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return true
+        return active.any { it.id == SAVED_NOTIFICATION_ID }
     }
 
     fun showNotice(
@@ -142,8 +210,10 @@ class RecognitionLiveUpdate(
                 .setCategory(Notification.CATEGORY_STATUS)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .build()
-            nm.cancel(PROGRESS_NOTIFICATION_ID)
-            nm.notify(SAVED_NOTIFICATION_ID, notification)
+            undoTracker.replaceNonUndoSlot {
+                nm.cancel(PROGRESS_NOTIFICATION_ID)
+                nm.notify(SAVED_NOTIFICATION_ID, notification)
+            }
             true
         }.getOrDefault(false)
     }
@@ -165,14 +235,18 @@ class RecognitionLiveUpdate(
                 promote = promote,
                 criticalText = formatPreviewCriticalText(privacyMask),
             ).setAutoCancel(!promote).build()
-            nm.notify(SAVED_NOTIFICATION_ID, notification)
+            undoTracker.replaceNonUndoSlot {
+                nm.notify(SAVED_NOTIFICATION_ID, notification)
+            }
             true
         }.getOrDefault(false)
     }
 
     fun cancel() {
-        val nm = manager ?: return
-        NOTIFICATION_IDS.forEach(nm::cancel)
+        undoTracker.replaceNonUndoSlot {
+            val nm = manager ?: return@replaceNonUndoSlot
+            NOTIFICATION_IDS.forEach(nm::cancel)
+        }
     }
 
     private fun baseBuilder(
@@ -255,6 +329,7 @@ class RecognitionLiveUpdate(
         const val PROGRESS_NOTIFICATION_ID = 4700
         const val SAVED_NOTIFICATION_ID = 4701
         const val SAVED_TIMEOUT_MS = 8_000L
+        internal const val UNDO_WATCHDOG_INTERVAL_MS = 500L
         const val LOADING_TIMEOUT_MS = 60_000L
         const val NOTICE_TIMEOUT_MS = 4_000L
         const val MAX_CRITICAL_TEXT_CHARS = 7
