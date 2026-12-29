@@ -778,4 +778,163 @@ class PlainBackupCodecPropertyTest {
                 }
             }
         }
+
+    @Test
+    fun `B07 validateSnapshot rejects nextDue before startEpochDay and out-of-range epoch days while accepting completed historical and month-end rules`() {
+        val ts = 1_750_000_000_000L
+        val base = QingJianBackupSnapshot(
+            exportedAtMs = ts,
+            ledgers = listOf(BackupLedger("l1", "日常账本", isDefault = true)),
+            accounts = listOf(BackupAccount("a1", "微信零钱", AccountType.ASSET, 100_000L)),
+            categories = listOf(BackupCategory("c_exp", "餐饮美食", Direction.EXPENSE)),
+        )
+        val today = java.time.LocalDate.of(2026, 6, 15)
+        val tomorrow = today.plusDays(1)
+
+        fun rule(
+            id: String,
+            nextDueIso: String,
+            startDay: Long?,
+            endDay: Long? = null,
+            lastExecDay: Long? = null,
+            anchorDay: Int = 15,
+            freq: RecurrenceFrequency = RecurrenceFrequency.MONTHLY,
+            enabled: Boolean = true,
+            timeOfDayMinutes: Int = 540,
+        ) = BackupRecurringRule(
+            id = id,
+            ledgerId = "l1",
+            kind = TransactionKind.EXPENSE,
+            amountCents = 10_000L,
+            categoryId = "c_exp",
+            accountId = "a1",
+            merchant = "房租",
+            frequency = freq,
+            interval = 1,
+            anchorDay = anchorDay,
+            nextDueDateIso = nextDueIso,
+            enabled = enabled,
+            name = "房租",
+            timeOfDayMinutes = timeOfDayMinutes,
+            startEpochDay = startDay,
+            endEpochDay = endDay,
+            lastExecutedEpochDay = lastExecDay,
+            autoPost = true,
+        )
+
+        // 1. Contradictory nextDue < start MUST be rejected (enabled AND disabled, with or without endEpochDay).
+        for (enabled in listOf(true, false)) {
+            val badSnap = base.copy(
+                recurringRules = listOf(
+                    rule("r_bad_$enabled", today.toString(), startDay = tomorrow.toEpochDay(), enabled = enabled),
+                ),
+            )
+            shouldThrow<IllegalArgumentException> { PlainBackupCodec.validateSnapshot(badSnap) }
+                .message.orEmpty() shouldContain "开始日期"
+
+            val rawJson = """
+                {
+                  "format": "qingjian-ledger",
+                  "schemaVersion": 1,
+                  "exportedAtMs": $ts,
+                  "ledgers": [{"id": "l1", "name": "日常账本", "isDefault": true}],
+                  "accounts": [{"id": "a1", "name": "微信零钱", "type": "ASSET", "balanceCents": 100000}],
+                  "categories": [{"id": "c_exp", "name": "餐饮美食", "direction": "EXPENSE"}],
+                  "recurringRules": [{
+                    "id": "r_bad_json_$enabled", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": 10000,
+                    "categoryId": "c_exp", "accountId": "a1", "merchant": "房租",
+                    "frequency": "DAILY", "interval": 1, "anchorDay": 15,
+                    "nextDueDateIso": "$today", "enabled": $enabled, "autoPost": true,
+                    "timeOfDayMinutes": 60, "startEpochDay": ${tomorrow.toEpochDay()}
+                  }]
+                }
+            """.trimIndent()
+            shouldThrow<IllegalArgumentException> { PlainBackupCodec.decode(rawJson) }
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.decodeStream(ByteArrayInputStream(rawJson.toByteArray(Charsets.UTF_8)))
+            }
+        }
+
+        // 2. Out-of-range startEpochDay / endEpochDay / lastExecutedEpochDay MUST be rejected without DateTimeException.
+        for (badEpochDay in listOf(-1L, Long.MIN_VALUE, 50_000L, Long.MAX_VALUE)) {
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    base.copy(recurringRules = listOf(rule("r_bad_start", today.toString(), startDay = badEpochDay))),
+                )
+            }
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    base.copy(
+                        recurringRules = listOf(
+                            rule("r_bad_end", today.toString(), startDay = today.toEpochDay(), endDay = badEpochDay),
+                        ),
+                    ),
+                )
+            }
+            shouldThrow<IllegalArgumentException> {
+                PlainBackupCodec.validateSnapshot(
+                    base.copy(
+                        recurringRules = listOf(
+                            rule("r_bad_last", today.toString(), startDay = today.toEpochDay(), lastExecDay = badEpochDay),
+                        ),
+                    ),
+                )
+            }
+        }
+
+        // 3. Valid scenarios MUST ALL pass cleanly:
+        //    (a) start == today, nextDue == today (time not yet reached)
+        //    (b) month-end anchor rules (Jan 31 -> Feb 28/29, Feb 28 with anchorDay 31, leap Feb 29 -> Feb 28)
+        //    (c) CRITICAL REDLINE: normally completed historical rules (nextDue > endEpochDay >= startEpochDay)
+        //    (d) legacy backups omitting startEpochDay (startEpochDay == null)
+        val validSnapshot = base.copy(
+            recurringRules = listOf(
+                rule("r_start_today", today.toString(), startDay = today.toEpochDay(), timeOfDayMinutes = 22 * 60),
+                rule(
+                    "r_leap_anchor31",
+                    "2024-02-29",
+                    startDay = java.time.LocalDate.of(2024, 1, 31).toEpochDay(),
+                    anchorDay = 31,
+                ),
+                rule(
+                    "r_nonleap_anchor31",
+                    "2026-02-28",
+                    startDay = java.time.LocalDate.of(2026, 1, 31).toEpochDay(),
+                    anchorDay = 31,
+                ),
+                rule(
+                    "r_start_feb28_anchor31",
+                    "2026-02-28",
+                    startDay = java.time.LocalDate.of(2026, 2, 28).toEpochDay(),
+                    anchorDay = 31,
+                ),
+                rule(
+                    "r_completed_enabled",
+                    "2026-01-01",
+                    startDay = java.time.LocalDate.of(2025, 1, 1).toEpochDay(),
+                    endDay = java.time.LocalDate.of(2025, 12, 31).toEpochDay(),
+                    lastExecDay = java.time.LocalDate.of(2025, 12, 31).toEpochDay(),
+                    enabled = true,
+                ),
+                rule(
+                    "r_completed_disabled",
+                    "2026-01-31",
+                    startDay = java.time.LocalDate.of(2025, 1, 31).toEpochDay(),
+                    endDay = java.time.LocalDate.of(2025, 12, 31).toEpochDay(),
+                    anchorDay = 31,
+                    enabled = false,
+                ),
+                rule("r_legacy_null_start", "2026-08-15", startDay = null),
+                rule(
+                    "r_legacy_null_start_completed",
+                    "2026-01-01",
+                    startDay = null,
+                    endDay = java.time.LocalDate.of(2025, 12, 31).toEpochDay(),
+                ),
+            ),
+        )
+        PlainBackupCodec.validateSnapshot(validSnapshot)
+        val encoded = PlainBackupCodec.encode(validSnapshot)
+        PlainBackupCodec.decode(encoded).snapshot.recurringRules.size shouldBe 8
+    }
 }

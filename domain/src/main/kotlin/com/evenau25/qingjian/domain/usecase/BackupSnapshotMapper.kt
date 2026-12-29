@@ -23,6 +23,7 @@ import com.evenau25.qingjian.core.bookkeeping.BackupTransaction
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
 import com.evenau25.qingjian.core.bookkeeping.PlainBackupCodec
 import com.evenau25.qingjian.core.bookkeeping.QingJianBackupSnapshot
+import com.evenau25.qingjian.core.bookkeeping.RecurringSchedule
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Budget
@@ -182,6 +183,7 @@ internal object BackupSnapshotMapper {
             recurringRules = recurringRules.mapNotNull { r ->
                 val ledgerUid = ledgerUidById[r.ledgerId] ?: return@mapNotNull null
                 val anchor = (r.dayOfMonth ?: LocalDate.ofEpochDay(r.startEpochDay).dayOfMonth).coerceIn(1, 31)
+                val effectiveNextDue = RecurringSchedule.effectiveNextDueEpochDay(r.startEpochDay, r.nextDueEpochDay)
                 BackupRecurringRule(
                     id = r.uid,
                     ledgerId = ledgerUid,
@@ -195,7 +197,7 @@ internal object BackupSnapshotMapper {
                     frequency = r.frequency,
                     interval = r.intervalCount,
                     anchorDay = anchor,
-                    nextDueDateIso = LocalDate.ofEpochDay(r.nextDueEpochDay).toString(),
+                    nextDueDateIso = LocalDate.ofEpochDay(effectiveNextDue).toString(),
                     enabled = r.isEnabled,
                     name = r.name,
                     dayOfWeek = r.dayOfWeek,

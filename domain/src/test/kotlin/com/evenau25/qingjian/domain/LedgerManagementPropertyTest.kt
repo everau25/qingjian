@@ -1301,4 +1301,60 @@ class LedgerManagementPropertyTest {
                 db.recurringRepo.getById(directRuleId).shouldNotBeNull().isEnabled.shouldBeTrue()
             }
         }
+
+    @Test
+    fun `B07 saveRecurringRule rejects nextDue before startEpochDay while allowing completed rules and toggleRecurringRule clamps legacy rows`() =
+        runTest {
+            val shanghai = ZoneId.of("Asia/Shanghai")
+            val today = LocalDate.of(2026, 6, 15)
+            val tomorrow = today.plusDays(1)
+            val clock = TestClockPort(today.atTime(9, 0).atZone(shanghai).toInstant().toEpochMilli(), shanghai)
+            val db = FakeDomainDatabase()
+            val fixture = db.useCases(clock)
+            val basics = db.seedBasicLedgerAndCategories()
+            val acc = db.seedAccount("acc_b07", "主力卡", AccountType.ASSET, 200_000L)
+
+            // 1. saveRecurringRule rejects nextDueEpochDay < startEpochDay.
+            shouldThrow<DomainValidationException> {
+                fixture.manage.saveRecurringRule(
+                    sampleRecurring(basics.ledgerId, acc.id, basics.foodCategoryId).copy(
+                        startEpochDay = tomorrow.toEpochDay(),
+                        nextDueEpochDay = today.toEpochDay(),
+                    ),
+                )
+            }.message.shouldNotBeNull().shouldContain("开始日期")
+
+            // 2. saveRecurringRule ALLOWS normally completed historical rule (nextDue > end >= start).
+            val completedId = fixture.manage.saveRecurringRule(
+                sampleRecurring(basics.ledgerId, acc.id, basics.foodCategoryId).copy(
+                    startEpochDay = today.minusDays(30).toEpochDay(),
+                    endEpochDay = today.minusDays(1).toEpochDay(),
+                    nextDueEpochDay = today.toEpochDay(),
+                ),
+            )
+            db.recurringRepo.getById(completedId).shouldNotBeNull().nextDueEpochDay shouldBe today.toEpochDay()
+
+            // 3. Re-enabling a legacy on-disk disabled rule with start = tomorrow, nextDue = today
+            //    clamps nextDueEpochDay to tomorrow (never stays < start and never skips start to next month!).
+            val legacyRuleId = db.recurringRepo.upsert(
+                RecurringRule(
+                    uid = "rec_legacy_b07",
+                    name = "旧库规则",
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 10_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    frequency = RecurrenceFrequency.MONTHLY,
+                    dayOfMonth = tomorrow.dayOfMonth,
+                    startEpochDay = tomorrow.toEpochDay(),
+                    nextDueEpochDay = today.toEpochDay(),
+                    isEnabled = false,
+                ),
+            )
+            fixture.manage.toggleRecurringRule(legacyRuleId, true)
+            val reenabled = db.recurringRepo.getById(legacyRuleId).shouldNotBeNull()
+            reenabled.isEnabled.shouldBeTrue()
+            reenabled.nextDueEpochDay shouldBe tomorrow.toEpochDay()
+        }
 }

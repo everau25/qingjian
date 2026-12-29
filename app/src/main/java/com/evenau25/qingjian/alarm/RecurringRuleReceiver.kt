@@ -161,10 +161,27 @@ class RecurringRuleReceiver : BroadcastReceiver() {
 
         internal fun formatFailuresJson(failures: List<RecurringRuleFailure>): String {
             val items = failures.take(10).joinToString(",") { failure ->
-                """{"ruleId":${failure.ruleId},"reason":"${escapeJson(failure.message.take(120))}"}"""
+                val safeCode = sanitizeAsciiToken(failure.reasonCode.code, maxLength = 64)
+                    .ifEmpty { "execution_error" }
+                val safeErrorType = sanitizeAsciiToken(failure.errorType, maxLength = 64)
+                if (safeErrorType.isNotEmpty()) {
+                    """{"ruleId":${failure.ruleId},"reasonCode":"${escapeJson(safeCode)}","errorType":"${escapeJson(safeErrorType)}"}"""
+                } else {
+                    """{"ruleId":${failure.ruleId},"reasonCode":"${escapeJson(safeCode)}"}"""
+                }
             }
             return """{"failedCount":${failures.size},"failures":[$items]}"""
         }
+
+        private fun sanitizeAsciiToken(value: String, maxLength: Int): String =
+            buildString(minOf(value.length, maxLength)) {
+                for (ch in value) {
+                    if (length >= maxLength) break
+                    if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '_' || ch == '$' || ch == '-') {
+                        append(ch)
+                    }
+                }
+            }
 
         private fun escapeJson(value: String): String = buildString(value.length) {
             for (ch in value) {

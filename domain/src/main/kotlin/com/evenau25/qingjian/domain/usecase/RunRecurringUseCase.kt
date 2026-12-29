@@ -7,6 +7,7 @@
 package com.evenau25.qingjian.domain.usecase
 
 import com.evenau25.qingjian.core.bookkeeping.RecurringSchedule
+import com.evenau25.qingjian.domain.model.DomainConstraintException
 import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.model.TransactionReviewState
@@ -26,11 +27,21 @@ import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.util.UUID
 
+/** Machine-readable, Zero-PII classification for per-rule failures during [RunRecurringUseCase.runDue]. */
+enum class RecurringRuleFailureCode(val code: String) {
+    ARCHIVED_ACCOUNT_AUTO_PAUSED("archived_account_auto_paused"),
+    VALIDATION_FAILED("validation_failed"),
+    CONSTRAINT_FAILED("constraint_failed"),
+    EXECUTION_ERROR("execution_error"),
+}
+
 /** Per-rule failure detail captured during [RunRecurringUseCase.runDue] without aborting sibling rules. */
 data class RecurringRuleFailure(
     val ruleId: Long,
     val ruleUid: String,
     val message: String,
+    val reasonCode: RecurringRuleFailureCode = RecurringRuleFailureCode.EXECUTION_ERROR,
+    val errorType: String = "",
 )
 
 /** Summary of a single recurring catch-up or scheduled execution sweep. */
@@ -48,9 +59,11 @@ data class RecurringRunSummary(
 /**
  * Concurrency-safe, idempotent runner for due recurring bookkeeping rules.
  * - Serializes concurrent AlarmManager + app-launch invocations with a [Mutex].
- * - Double-checks idempotent `(ruleId, dueEpochDay)` uniqueness inside [TransactionRunner.inTransaction].
- * - Preserves `anchorDay = 31` across short months via [RecurringSchedule.dueDatesUpTo] &
- *   [RecurringSchedule.advanceDueDate] with zero permanent date drift.
+ * - Re-reads the latest rule and recomputes eligibility & next due date strictly inside each
+ *   per-occurrence [TransactionRunner.inTransaction] so mid-run schedule edits are never overwritten
+ *   by a stale pre-transaction snapshot.
+ * - Enforces `startEpochDay` as a hard lower bound via [RecurringSchedule.effectiveNextDueEpochDay]
+ *   and preserves `anchorDay = 31` across short months with zero permanent date drift.
  */
 class RunRecurringUseCase(
     private val txRunner: TransactionRunner,
@@ -61,6 +74,22 @@ class RunRecurringUseCase(
     private val accountRepo: AccountRepositoryPort? = null,
 ) {
     private val executionMutex = Mutex()
+
+    private sealed interface OccurrenceStep {
+        data object Stop : OccurrenceStep
+
+        data class Executed(
+            val createdTxId: Long?,
+            val skippedDuplicate: Boolean,
+            val hasMoreDue: Boolean,
+        ) : OccurrenceStep
+
+        data class PausedArchivedAccount(
+            val ruleUid: String,
+            val ruleName: String,
+            val accountName: String,
+        ) : OccurrenceStep
+    }
 
     /**
      * Executes all recurring rules due up to the current instant reported by [clock]
@@ -96,21 +125,31 @@ class RunRecurringUseCase(
             val ruleCreatedIds = mutableListOf<Long>()
             var ruleSkipped = 0
             try {
-                executeRuleLocked(
-                    rule = rule,
+                val pauseFailure = executeRuleLocked(
+                    ruleId = rule.id,
                     upToDate = upToDate,
                     upToMinuteOfDay = clampedUpToMinute,
                     onCreated = { ruleCreatedIds += it },
                     onSkipped = { ruleSkipped += 1 },
                 )
+                if (pauseFailure != null) {
+                    failedRules += pauseFailure
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                val reasonCode = when (t) {
+                    is DomainValidationException -> RecurringRuleFailureCode.VALIDATION_FAILED
+                    is DomainConstraintException -> RecurringRuleFailureCode.CONSTRAINT_FAILED
+                    else -> RecurringRuleFailureCode.EXECUTION_ERROR
+                }
                 failedRules += RecurringRuleFailure(
                     ruleId = rule.id,
                     ruleUid = rule.uid,
                     message = t.message?.takeIf { it.isNotBlank() }
                         ?: (t::class.simpleName ?: "周期规则执行失败"),
+                    reasonCode = reasonCode,
+                    errorType = t::class.simpleName.orEmpty(),
                 )
             } finally {
                 createdIds += ruleCreatedIds
@@ -127,56 +166,35 @@ class RunRecurringUseCase(
     }
 
     private suspend fun executeRuleLocked(
-        rule: RecurringRule,
+        ruleId: Long,
         upToDate: LocalDate,
         upToMinuteOfDay: Int,
         onCreated: (Long) -> Unit,
         onSkipped: () -> Unit,
-    ) {
-        val ruleMinutes = rule.timeOfDayMinutes.coerceIn(0, END_OF_DAY_MINUTES)
-        val maxDueEpochDay = if (ruleMinutes > upToMinuteOfDay) {
-            upToDate.toEpochDay() - 1L
-        } else {
-            upToDate.toEpochDay()
-        }
-        val effectiveEndEpochDay = rule.endEpochDay?.let { minOf(maxDueEpochDay, it) }
-            ?: maxDueEpochDay
-        if (rule.nextDueEpochDay > effectiveEndEpochDay) {
-            return
-        }
-
-        val anchorDay = resolveAnchorDay(rule)
-        val startDue = LocalDate.ofEpochDay(rule.nextDueEpochDay)
-        val effectiveUpTo = LocalDate.ofEpochDay(effectiveEndEpochDay)
-        val dueDates = RecurringSchedule.dueDatesUpTo(
-            anchorDay = anchorDay,
-            startDue = startDue,
-            freq = rule.frequency,
-            interval = rule.intervalCount.coerceAtLeast(1),
-            upTo = effectiveUpTo,
-        )
-        if (dueDates.isEmpty()) return
-
+    ): RecurringRuleFailure? {
         val zoneId = clock.zoneId()
+        val upToEpochDay = upToDate.toEpochDay()
+        var steps = 0
 
-        for (dueDate in dueDates) {
-            val dueEpochDay = dueDate.toEpochDay()
-            val nextDueDate = RecurringSchedule.advanceDueDate(
-                anchorDay = anchorDay,
-                currentDue = dueDate,
-                freq = rule.frequency,
-                interval = rule.intervalCount.coerceAtLeast(1),
-            )
-            var pausedArchivedAccountName: String? = null
-            txRunner.inTransaction {
-                val latestRule = recurringRepo.getById(rule.id) ?: return@inTransaction
-                if (!latestRule.isEnabled || latestRule.nextDueEpochDay > dueEpochDay) {
-                    return@inTransaction
+        while (steps < MAX_OCCURRENCES_PER_RULE) {
+            val step = txRunner.inTransaction {
+                val latestRule = recurringRepo.getById(ruleId) ?: return@inTransaction OccurrenceStep.Stop
+                if (!latestRule.isEnabled) return@inTransaction OccurrenceStep.Stop
+
+                val dueEpochDay = RecurringSchedule.effectiveNextDueEpochDay(
+                    startEpochDay = latestRule.startEpochDay,
+                    nextDueEpochDay = latestRule.nextDueEpochDay,
+                )
+                val ruleMinutes = latestRule.timeOfDayMinutes.coerceIn(0, END_OF_DAY_MINUTES)
+                val maxDueEpochDay = if (ruleMinutes > upToMinuteOfDay) {
+                    upToEpochDay - 1L
+                } else {
+                    upToEpochDay
                 }
-                if (dueEpochDay == upToDate.toEpochDay() &&
-                    latestRule.timeOfDayMinutes.coerceIn(0, END_OF_DAY_MINUTES) > upToMinuteOfDay
-                ) {
-                    return@inTransaction
+                val effectiveEndEpochDay = latestRule.endEpochDay?.let { minOf(maxDueEpochDay, it) }
+                    ?: maxDueEpochDay
+                if (dueEpochDay > effectiveEndEpochDay) {
+                    return@inTransaction OccurrenceStep.Stop
                 }
 
                 val archivedAccount = accountRepo?.let { repo ->
@@ -184,12 +202,19 @@ class RunRecurringUseCase(
                 }
                 if (archivedAccount != null) {
                     recurringRepo.upsert(latestRule.copy(isEnabled = false))
-                    pausedArchivedAccountName = archivedAccount.name
-                    return@inTransaction
+                    return@inTransaction OccurrenceStep.PausedArchivedAccount(
+                        ruleUid = latestRule.uid,
+                        ruleName = latestRule.name,
+                        accountName = archivedAccount.name,
+                    )
                 }
 
+                val dueDate = LocalDate.ofEpochDay(dueEpochDay)
+                val createdTxId: Long?
+                val skippedDuplicate: Boolean
                 if (txRepo.existsRecurringOccurrence(latestRule.id, dueEpochDay)) {
-                    onSkipped()
+                    createdTxId = null
+                    skippedDuplicate = true
                 } else {
                     val occurredAtMs = computeOccurrenceEpochMs(dueDate, latestRule.timeOfDayMinutes, zoneId)
                     val deterministicUid = UUID.nameUUIDFromBytes(
@@ -220,21 +245,47 @@ class RunRecurringUseCase(
                             recurringDueDay = dueEpochDay,
                         ),
                     )
-                    onCreated(created.id)
+                    createdTxId = created.id
+                    skippedDuplicate = false
                 }
 
+                val anchorDay = resolveAnchorDay(latestRule)
+                val nextDueEpochDay = RecurringSchedule.advanceDueDate(
+                    anchorDay = anchorDay,
+                    currentDue = dueDate,
+                    freq = latestRule.frequency,
+                    interval = latestRule.intervalCount.coerceAtLeast(1),
+                ).toEpochDay()
                 recurringRepo.advanceSchedule(
                     ruleId = latestRule.id,
-                    nextDueEpochDay = nextDueDate.toEpochDay(),
+                    nextDueEpochDay = nextDueEpochDay,
                     lastExecutedEpochDay = dueEpochDay,
                 )
-            }
-            if (pausedArchivedAccountName != null) {
-                throw DomainValidationException(
-                    "周期规则「${rule.name}」关联账户「$pausedArchivedAccountName」已归档，已自动暂停",
+                OccurrenceStep.Executed(
+                    createdTxId = createdTxId,
+                    skippedDuplicate = skippedDuplicate,
+                    hasMoreDue = nextDueEpochDay > dueEpochDay && nextDueEpochDay <= effectiveEndEpochDay,
                 )
             }
+
+            when (step) {
+                OccurrenceStep.Stop -> return null
+                is OccurrenceStep.PausedArchivedAccount -> return RecurringRuleFailure(
+                    ruleId = ruleId,
+                    ruleUid = step.ruleUid,
+                    message = "周期规则「${step.ruleName}」关联账户「${step.accountName}」已归档，已自动暂停",
+                    reasonCode = RecurringRuleFailureCode.ARCHIVED_ACCOUNT_AUTO_PAUSED,
+                    errorType = DomainValidationException::class.simpleName.orEmpty(),
+                )
+                is OccurrenceStep.Executed -> {
+                    if (step.createdTxId != null) onCreated(step.createdTxId)
+                    if (step.skippedDuplicate) onSkipped()
+                    steps += 1
+                    if (!step.hasMoreDue) return null
+                }
+            }
         }
+        return null
     }
 
     private fun resolveAnchorDay(rule: RecurringRule): Int {
@@ -254,5 +305,6 @@ class RunRecurringUseCase(
 
     companion object {
         const val END_OF_DAY_MINUTES: Int = 23 * 60 + 59
+        const val MAX_OCCURRENCES_PER_RULE: Int = 1_000
     }
 }

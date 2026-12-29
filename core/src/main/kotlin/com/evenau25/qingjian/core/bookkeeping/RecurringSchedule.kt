@@ -19,6 +19,36 @@ enum class RecurrenceFrequency { DAILY, WEEKLY, MONTHLY, YEARLY }
  */
 object RecurringSchedule {
     const val ONE_DAY_MS: Long = 24L * 60L * 60L * 1_000L
+    const val MIN_VALID_YEAR: Int = 1970
+    const val MAX_VALID_YEAR: Int = 2100
+    val MIN_EPOCH_DAY: Long = LocalDate.of(MIN_VALID_YEAR, 1, 1).toEpochDay()
+    val MAX_EPOCH_DAY: Long = LocalDate.of(MAX_VALID_YEAR, 12, 31).toEpochDay()
+
+    /** Returns `true` iff [epochDay] lies within `1970-01-01..2100-12-31` (safe for `LocalDate.ofEpochDay`). */
+    fun isEpochDayInRange(epochDay: Long): Boolean = epochDay in MIN_EPOCH_DAY..MAX_EPOCH_DAY
+
+    /**
+     * Validates recurring schedule date bounds:
+     * - `nextDueEpochDay >= startEpochDay` (never fires before `startEpochDay`).
+     * - `endEpochDay == null || endEpochDay >= startEpochDay`.
+     * - Explicitly allows `nextDueEpochDay > endEpochDay` (normally completed historical rules).
+     */
+    fun isScheduleBoundsValid(
+        startEpochDay: Long,
+        nextDueEpochDay: Long,
+        endEpochDay: Long? = null,
+    ): Boolean = nextDueEpochDay >= startEpochDay && (endEpochDay == null || endEpochDay >= startEpochDay)
+
+    /**
+     * Enforces [startEpochDay] as a hard lower bound on [nextDueEpochDay].
+     * Identity on every valid rule (`nextDueEpochDay >= startEpochDay`), and shields runtime
+     * execution, alarm scheduling, UI display, and backup export against legacy on-disk rows with
+     * `nextDueEpochDay < startEpochDay`.
+     */
+    fun effectiveNextDueEpochDay(
+        startEpochDay: Long,
+        nextDueEpochDay: Long,
+    ): Long = maxOf(startEpochDay, nextDueEpochDay)
 
     /**
      * Advances [currentDue] by [interval] steps of [freq] while strictly preserving [anchorDay]

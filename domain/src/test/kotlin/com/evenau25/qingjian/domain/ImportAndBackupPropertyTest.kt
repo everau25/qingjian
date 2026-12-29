@@ -1287,4 +1287,195 @@ class ImportAndBackupPropertyTest {
                 db.accountRepo.getById(importedRenamedAcc.id)!!.balanceCents shouldBe 0L
             }
         }
+
+    @Test
+    fun `B07 full restore blocks nextDue before startEpochDay pre-tx and preserves start-today month-end and completed historical rules`() =
+        runBugProperty(
+            bugId = "B07",
+            testName = "backup_restore_recurring_start_lower_bound_and_completed_rules",
+            iterations = 1,
+        ) { _ ->
+            val today = LocalDate.of(2026, 6, 15)
+            val tomorrow = today.plusDays(1)
+            val at0800Ms = today.atTime(8, 0).atZone(shanghai).toInstant().toEpochMilli()
+            val clock = TestClockPort(at0800Ms, shanghai)
+
+            // 1. Mandatory scenario 1: start = tomorrow, nextDue = today (time already passed at 06:00), enabled + autoPost.
+            val db1 = FakeDomainDatabase()
+            val fix1 = db1.useCases(clock)
+            db1.seedBasicLedgerAndCategories()
+            db1.seedAccount("keep_acc", "保留账户", AccountType.ASSET, 50_000L)
+            val before1 = db1.snapshot()
+            db1.recordWriteLog = true
+
+            val badBackupJson = """
+                {
+                  "format": "qingjian-ledger",
+                  "schemaVersion": 1,
+                  "exportedAtMs": $at0800Ms,
+                  "appVersion": "1.3.0",
+                  "ledgers": [{"id": "l1", "name": "日常账本", "isDefault": true}],
+                  "accounts": [{"id": "a1", "name": "微信零钱", "type": "ASSET", "balanceCents": 100000}],
+                  "categories": [{"id": "c_exp", "name": "餐饮美食", "direction": "EXPENSE"}],
+                  "recurringRules": [{
+                    "id": "rr_premature",
+                    "ledgerId": "l1",
+                    "kind": "EXPENSE",
+                    "amountCents": 8800,
+                    "categoryId": "c_exp",
+                    "accountId": "a1",
+                    "merchant": "提前扣款规则",
+                    "name": "提前扣款规则",
+                    "frequency": "DAILY",
+                    "interval": 1,
+                    "anchorDay": 15,
+                    "nextDueDateIso": "$today",
+                    "enabled": true,
+                    "autoPost": true,
+                    "timeOfDayMinutes": 360,
+                    "startEpochDay": ${tomorrow.toEpochDay()}
+                  }]
+                }
+            """.trimIndent()
+
+            shouldThrow<IllegalArgumentException> { fix1.backup.restoreFromJson(badBackupJson) }
+            db1.writeLog.isEmpty().shouldBeTrue()
+            db1.snapshot() shouldBe before1
+            fix1.recurring.runDue().createdCount shouldBe 0
+
+            // 2. Mandatory scenario 2: start = today, nextDue = today, timeOfDay = 22:00 (not yet reached at 08:00).
+            val db2 = FakeDomainDatabase()
+            val fix2 = db2.useCases(clock)
+            val startTodayJson = """
+                {
+                  "format": "qingjian-ledger",
+                  "schemaVersion": 1,
+                  "exportedAtMs": $at0800Ms,
+                  "appVersion": "1.3.0",
+                  "ledgers": [{"id": "l1", "name": "日常账本", "isDefault": true}],
+                  "accounts": [{"id": "a1", "name": "微信零钱", "type": "ASSET", "balanceCents": 100000}],
+                  "categories": [{"id": "c_exp", "name": "餐饮美食", "direction": "EXPENSE"}],
+                  "recurringRules": [{
+                    "id": "rr_start_today",
+                    "ledgerId": "l1",
+                    "kind": "EXPENSE",
+                    "amountCents": 3500,
+                    "categoryId": "c_exp",
+                    "accountId": "a1",
+                    "merchant": "晚间扣费",
+                    "name": "晚间扣费",
+                    "frequency": "DAILY",
+                    "interval": 1,
+                    "anchorDay": 15,
+                    "nextDueDateIso": "$today",
+                    "enabled": true,
+                    "autoPost": true,
+                    "timeOfDayMinutes": 1320,
+                    "startEpochDay": ${today.toEpochDay()}
+                  }]
+                }
+            """.trimIndent()
+            fix2.backup.restoreFromJson(startTodayJson).recurringRuleCount shouldBe 1
+            fix2.recurring.runDue().createdCount shouldBe 0
+            clock.setNow(today.atTime(22, 0).atZone(shanghai).toInstant().toEpochMilli())
+            fix2.recurring.runDue().createdCount shouldBe 1
+
+            // 3. Mandatory scenario 3 & 4: Month-end anchor rules (Jan 31 / Feb 28-29) AND completed historical rules
+            //    (nextDue > endEpochDay, both with startEpochDay and legacy startEpochDay == null) restore cleanly!
+            val jan31Leap = LocalDate.of(2024, 1, 31)
+            val jan31NonLeap = LocalDate.of(2026, 1, 31)
+            val histStart = LocalDate.of(2025, 1, 1)
+            val histEnd = LocalDate.of(2025, 12, 31)
+            val validRulesJson = """
+                {
+                  "format": "qingjian-ledger",
+                  "schemaVersion": 1,
+                  "exportedAtMs": $at0800Ms,
+                  "appVersion": "1.3.0",
+                  "ledgers": [{"id": "l1", "name": "日常账本", "isDefault": true}],
+                  "accounts": [{"id": "a1", "name": "微信零钱", "type": "ASSET", "balanceCents": 500000}],
+                  "categories": [{"id": "c_exp", "name": "餐饮美食", "direction": "EXPENSE"}],
+                  "recurringRules": [
+                    {
+                      "id": "rr_anchor31_leap", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": 1000,
+                      "categoryId": "c_exp", "accountId": "a1", "merchant": "闰年月底", "name": "闰年月底",
+                      "frequency": "MONTHLY", "interval": 1, "anchorDay": 31,
+                      "nextDueDateIso": "2024-02-29", "enabled": true, "autoPost": true,
+                      "timeOfDayMinutes": 540, "startEpochDay": ${jan31Leap.toEpochDay()}
+                    },
+                    {
+                      "id": "rr_anchor31_nonleap", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": 2000,
+                      "categoryId": "c_exp", "accountId": "a1", "merchant": "平年月底", "name": "平年月底",
+                      "frequency": "MONTHLY", "interval": 1, "anchorDay": 31,
+                      "nextDueDateIso": "2026-02-28", "enabled": true, "autoPost": true,
+                      "timeOfDayMinutes": 540, "startEpochDay": ${jan31NonLeap.toEpochDay()}
+                    },
+                    {
+                      "id": "rr_completed_enabled", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": 3000,
+                      "categoryId": "c_exp", "accountId": "a1", "merchant": "已结束规则", "name": "已结束规则",
+                      "frequency": "MONTHLY", "interval": 1, "anchorDay": 1,
+                      "nextDueDateIso": "2026-01-01", "enabled": true, "autoPost": true,
+                      "timeOfDayMinutes": 540,
+                      "startEpochDay": ${histStart.toEpochDay()},
+                      "endEpochDay": ${histEnd.toEpochDay()},
+                      "lastExecutedEpochDay": ${histEnd.toEpochDay()}
+                    },
+                    {
+                      "id": "rr_completed_legacy_null_start", "ledgerId": "l1", "kind": "EXPENSE", "amountCents": 4000,
+                      "categoryId": "c_exp", "accountId": "a1", "merchant": "旧版已结束", "name": "旧版已结束",
+                      "frequency": "MONTHLY", "interval": 1, "anchorDay": 1,
+                      "nextDueDateIso": "2026-01-01", "enabled": false, "autoPost": true,
+                      "timeOfDayMinutes": 540,
+                      "endEpochDay": ${histEnd.toEpochDay()}
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val db3 = FakeDomainDatabase()
+            val fix3 = db3.useCases(clock)
+            fix3.backup.restoreFromJson(validRulesJson).recurringRuleCount shouldBe 4
+
+            // Leap Feb 29 advances to Mar 31; non-leap Feb 28 advances to Mar 31; completed rules produce 0 tx!
+            val runFeb29 = fix3.recurring.runDue(LocalDate.of(2024, 2, 29))
+            runFeb29.createdCount shouldBe 1
+            db3.recurringRepo.getAll().single { it.uid == "rr_anchor31_leap" }.nextDueEpochDay shouldBe
+                LocalDate.of(2024, 3, 31).toEpochDay()
+
+            val runFeb28 = fix3.recurring.runDue(LocalDate.of(2026, 2, 28))
+            runFeb28.createdCount shouldBe 25 // 24 leap-rule months (2024-03..2026-02) + 1 non-leap 2026-02-28
+            db3.recurringRepo.getAll().single { it.uid == "rr_anchor31_nonleap" }.nextDueEpochDay shouldBe
+                LocalDate.of(2026, 3, 31).toEpochDay()
+
+            val completedEnabledId = db3.recurringRepo.getAll().single { it.uid == "rr_completed_enabled" }.id
+            val completedLegacyId = db3.recurringRepo.getAll().single { it.uid == "rr_completed_legacy_null_start" }.id
+            db3.txRepo.getAll().none { it.recurringRuleId == completedEnabledId || it.recurringRuleId == completedLegacyId }
+                .shouldBeTrue()
+
+            // Re-export -> restore round-trip succeeds cleanly even with completed & legacy-null-start rules.
+            val roundTripJson = fix3.backup.exportJson("1.3.0")
+            val db3b = FakeDomainDatabase()
+            db3b.useCases(clock).backup.restoreFromJson(roundTripJson).recurringRuleCount shouldBe 4
+
+            // 4. Legacy on-disk DB containing a corrupt rule (nextDue < start) MUST NOT be locked out of exporting a backup!
+            val dbLegacy = FakeDomainDatabase()
+            val fixLegacy = dbLegacy.useCases(clock)
+            val basics = dbLegacy.seedBasicLedgerAndCategories()
+            val acc = dbLegacy.seedAccount("acc_leg", "旧库卡", AccountType.ASSET, 50_000L)
+            dbLegacy.recurringRepo.upsert(
+                RecurringRule(
+                    uid = "rr_legacy_corrupt",
+                    name = "旧库矛盾规则",
+                    ledgerId = basics.ledgerId,
+                    type = TransactionKind.EXPENSE,
+                    amountCents = 5_000L,
+                    categoryId = basics.foodCategoryId,
+                    accountId = acc.id,
+                    frequency = RecurrenceFrequency.DAILY,
+                    startEpochDay = tomorrow.toEpochDay(),
+                    nextDueEpochDay = today.toEpochDay(),
+                ),
+            )
+            val exportedLegacy = fixLegacy.backup.exportSnapshot("1.3.0")
+            exportedLegacy.recurringRules.single().nextDueDateIso shouldBe tomorrow.toString()
+        }
 }

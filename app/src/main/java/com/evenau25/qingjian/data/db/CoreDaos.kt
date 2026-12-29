@@ -227,7 +227,8 @@ interface RecurringRuleDao {
     suspend fun getByUid(uid: String): RecurringRuleEntity?
 
     @Query(
-        "SELECT * FROM recurring_rules WHERE is_enabled = 1 AND next_due_epoch_day <= :upToEpochDay " +
+        "SELECT * FROM recurring_rules " +
+            "WHERE is_enabled = 1 AND next_due_epoch_day <= :upToEpochDay AND start_epoch_day <= :upToEpochDay " +
             "ORDER BY next_due_epoch_day ASC, time_of_day_minutes ASC, id ASC",
     )
     suspend fun getDueRules(upToEpochDay: Long): List<RecurringRuleEntity>

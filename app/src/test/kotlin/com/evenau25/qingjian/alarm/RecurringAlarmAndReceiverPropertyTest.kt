@@ -13,6 +13,7 @@ import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.RecurringRepositoryPort
 import com.evenau25.qingjian.domain.usecase.RecurringRuleFailure
+import com.evenau25.qingjian.domain.usecase.RecurringRuleFailureCode
 import com.evenau25.qingjian.domain.usecase.RecurringRunSummary
 import com.evenau25.qingjian.pbt.SyntheticArbs
 import com.evenau25.qingjian.pbt.runBugProperty
@@ -20,6 +21,7 @@ import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.string.shouldNotContain
 import io.kotest.property.checkAll
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -27,6 +29,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Test
 import java.io.File
 import java.time.Instant
@@ -272,4 +280,197 @@ class RecurringAlarmAndReceiverPropertyTest {
         receiverSrc.contains("scope.cancel()") shouldBe true
         receiverSrc.contains("NonCancellable") shouldBe true
     }
+
+    @Test
+    fun `B07 alarm scheduler clamps legacy nextDue before start to startEpochDay without 60s loop and skips completed rules`() =
+        runBugProperty(
+            bugId = "B07",
+            testName = "alarm_scheduler_start_lower_bound_and_completed_rule_skip",
+        ) { config ->
+            val zone = ZoneId.of("Asia/Shanghai")
+            checkAll(config, SyntheticArbs.localDate(2024, 2029)) { today ->
+                val at0805 = ZonedDateTime.of(today, java.time.LocalTime.of(8, 5), zone)
+                val tomorrow = today.plusDays(1)
+                val expectedTomorrow0800Ms =
+                    ZonedDateTime.of(tomorrow, java.time.LocalTime.of(8, 0), zone).toInstant().toEpochMilli()
+                val expectedToday2200Ms =
+                    ZonedDateTime.of(today, java.time.LocalTime.of(22, 0), zone).toInstant().toEpochMilli()
+
+                // 1. Legacy DB row with start = tomorrow, nextDue = today (time already passed at 08:05):
+                //    MUST schedule tomorrow 08:00 instead of looping every 60s on today!
+                val legacyEarlyNextDue = sampleRule(
+                    id = 101L,
+                    nextDueDate = today,
+                    timeOfDayMinutes = 8 * 60,
+                ).copy(startEpochDay = tomorrow.toEpochDay())
+                AlarmScheduler.computeNextRecurringTriggerMs(
+                    rules = listOf(legacyEarlyNextDue),
+                    nowZdt = at0805,
+                ) shouldBe expectedTomorrow0800Ms
+
+                // 2. Valid rule with start == today and future due time 22:00 schedules today 22:00.
+                val startTodayEvening = sampleRule(
+                    id = 102L,
+                    nextDueDate = today,
+                    timeOfDayMinutes = 22 * 60,
+                ).copy(startEpochDay = today.toEpochDay())
+                AlarmScheduler.computeNextRecurringTriggerMs(
+                    rules = listOf(startTodayEvening),
+                    nowZdt = at0805,
+                ) shouldBe expectedToday2200Ms
+
+                // 3. Normally completed historical rule (nextDue > endEpochDay) returns null.
+                val completedRule = sampleRule(
+                    id = 103L,
+                    nextDueDate = today,
+                    timeOfDayMinutes = 8 * 60,
+                ).copy(
+                    startEpochDay = today.minusDays(10).toEpochDay(),
+                    endEpochDay = today.minusDays(1).toEpochDay(),
+                )
+                AlarmScheduler.computeNextRecurringTriggerMs(
+                    rules = listOf(completedRule),
+                    nowZdt = at0805,
+                ).shouldBeNull()
+
+                // 4. Legacy row where clamped effectiveNextDue (= start) exceeds endEpochDay also returns null.
+                val clampedPastEnd = sampleRule(
+                    id = 104L,
+                    nextDueDate = today,
+                    timeOfDayMinutes = 8 * 60,
+                ).copy(
+                    startEpochDay = today.plusDays(2).toEpochDay(),
+                    endEpochDay = today.plusDays(1).toEpochDay(),
+                )
+                AlarmScheduler.computeNextRecurringTriggerMs(
+                    rules = listOf(clampedPastEnd),
+                    nowZdt = at0805,
+                ).shouldBeNull()
+            }
+        }
+
+    @Test
+    fun `A05 formatFailuresJson and executeRecurringSweep emit Zero-PII structured codes without leaking custom names`() =
+        runTest {
+            val zone = ZoneId.of("Asia/Shanghai")
+            val today = LocalDate.of(2026, 6, 15)
+            val at1000 = ZonedDateTime.of(today, java.time.LocalTime.of(10, 0), zone)
+            val clock = StubClock(at1000.toInstant().toEpochMilli(), zone)
+
+            val failures = listOf(
+                RecurringRuleFailure(
+                    ruleId = 10L,
+                    ruleUid = "rule_AliceRent_01",
+                    message = "周期规则「AliceRent」关联账户「AliceCard」已归档，已自动暂停",
+                    reasonCode = RecurringRuleFailureCode.ARCHIVED_ACCOUNT_AUTO_PAUSED,
+                    errorType = "DomainValidationException",
+                ),
+                RecurringRuleFailure(
+                    ruleId = 11L,
+                    ruleUid = "rule_Bob_01",
+                    message = "周期规则「房租AliceRent」关联账户「工资卡Bob_01」已归档，已自动暂停",
+                    reasonCode = RecurringRuleFailureCode.ARCHIVED_ACCOUNT_AUTO_PAUSED,
+                    errorType = "DomainValidationException",
+                ),
+                RecurringRuleFailure(
+                    ruleId = 12L,
+                    ruleUid = "rule_val_12",
+                    message = "所属账本不存在：999",
+                    reasonCode = RecurringRuleFailureCode.VALIDATION_FAILED,
+                    errorType = "DomainValidationException",
+                ),
+                RecurringRuleFailure(
+                    ruleId = 13L,
+                    ruleUid = "rule_sql_13",
+                    message = "SQLiteConstraintException failed for AliceCard / Bob_01",
+                    reasonCode = RecurringRuleFailureCode.EXECUTION_ERROR,
+                    errorType = "SQLiteConstraintException",
+                ),
+                // Backwards-compatible 3-arg failure with blank errorType omits errorType cleanly.
+                RecurringRuleFailure(
+                    ruleId = 14L,
+                    ruleUid = "rule_legacy_14",
+                    message = "CustomSecretRuleName failed unexpectedly",
+                ),
+            )
+
+            val recorded = mutableListOf<String>()
+            RecurringRuleReceiver.executeRecurringSweep(
+                runDue = {
+                    RecurringRunSummary(
+                        evaluatedRules = failures.size,
+                        createdTransactionIds = emptyList(),
+                        skippedDuplicates = 0,
+                        failedRules = failures,
+                    )
+                },
+                recurringRepo = StubRecurringRepo(emptyList()),
+                clock = clock,
+                diagnostics = CaptureDiagnosticSink { _, _, _, detailJson ->
+                    recorded += detailJson
+                },
+                reschedule = { _, _, _ -> null },
+            )
+
+            recorded shouldHaveSize 1
+            val rawJson = recorded.single()
+            // ZERO leakage of any custom rule name, account name, ruleUid, or raw exception message.
+            for (secret in listOf(
+                "AliceRent",
+                "AliceCard",
+                "房租",
+                "工资卡",
+                "Bob_01",
+                "rule_AliceRent_01",
+                "rule_Bob_01",
+                "所属账本不存在",
+                "CustomSecretRuleName",
+                "failed for",
+            )) {
+                rawJson shouldNotContain secret
+            }
+
+            val root = Json.parseToJsonElement(rawJson).jsonObject
+            root["failedCount"]!!.jsonPrimitive.int shouldBe 5
+            val items = root["failures"]!!.jsonArray
+            items.size shouldBe 5
+
+            items[0].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 10L
+            items[0].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "archived_account_auto_paused"
+            items[0].jsonObject["errorType"]!!.jsonPrimitive.content shouldBe "DomainValidationException"
+            items[0].jsonObject["reason"].shouldBeNull()
+
+            items[1].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 11L
+            items[1].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "archived_account_auto_paused"
+            items[1].jsonObject["reason"].shouldBeNull()
+
+            items[2].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 12L
+            items[2].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "validation_failed"
+
+            items[3].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 13L
+            items[3].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "execution_error"
+            items[3].jsonObject["errorType"]!!.jsonPrimitive.content shouldBe "SQLiteConstraintException"
+
+            items[4].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 14L
+            items[4].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "execution_error"
+            items[4].jsonObject["errorType"].shouldBeNull()
+            items[4].jsonObject["reason"].shouldBeNull()
+
+            // Caps serialized failure items at 10 while preserving exact total failedCount.
+            val twelveFailures = (1..12).map { idx ->
+                RecurringRuleFailure(
+                    ruleId = idx.toLong(),
+                    ruleUid = "rule_Secret_$idx",
+                    message = "周期规则「SecretRule$idx」关联账户「SecretCard$idx」已归档，已自动暂停",
+                    reasonCode = RecurringRuleFailureCode.ARCHIVED_ACCOUNT_AUTO_PAUSED,
+                    errorType = "DomainValidationException",
+                )
+            }
+            val cappedJson = RecurringRuleReceiver.formatFailuresJson(twelveFailures)
+            cappedJson shouldNotContain "SecretRule"
+            cappedJson shouldNotContain "SecretCard"
+            val cappedRoot = Json.parseToJsonElement(cappedJson).jsonObject
+            cappedRoot["failedCount"]!!.jsonPrimitive.int shouldBe 12
+            cappedRoot["failures"]!!.jsonArray.size shouldBe 10
+        }
 }

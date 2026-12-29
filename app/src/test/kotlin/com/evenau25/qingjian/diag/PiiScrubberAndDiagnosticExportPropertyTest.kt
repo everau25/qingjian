@@ -6,13 +6,18 @@
  */
 package com.evenau25.qingjian.diag
 
+import com.evenau25.qingjian.alarm.RecurringRuleReceiver
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.domain.model.DiagnosticEvent
 import com.evenau25.qingjian.domain.model.RecognitionTask
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
+import com.evenau25.qingjian.domain.usecase.RecurringRuleFailure
+import com.evenau25.qingjian.domain.usecase.RecurringRuleFailureCode
 import com.evenau25.qingjian.pbt.SyntheticArbs
 import com.evenau25.qingjian.pbt.runBugProperty
 import io.kotest.matchers.booleans.shouldBeFalse
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
@@ -409,5 +414,286 @@ class PiiScrubberAndDiagnosticExportPropertyTest {
         val root = requireNotNull(repoRoot)
         val actionsSrc = java.io.File(root, "app/src/main/java/com/evenau25/qingjian/ui/rootcenter/RootCenterDiagActions.kt").readText()
         actionsSrc shouldContain "recognitionTaskPort.getRecent("
+    }
+
+    @Test
+    fun `A05 default redacted diagnostic bundle prevents custom name leakage across new and legacy recurring events`() {
+        val dir = Files.createTempDirectory("qingjian-a05-recurring-diag-").toFile()
+        try {
+            val exporter = DiagnosticBundleExporter(outputDir = dir, clockMs = { 1_760_000_000_000L })
+
+            // (a) Newly produced recurring partial_failure event via RecurringRuleReceiver.formatFailuresJson
+            val newDetailsJson = RecurringRuleReceiver.formatFailuresJson(
+                listOf(
+                    RecurringRuleFailure(
+                        ruleId = 1L,
+                        ruleUid = "rule_AliceRent",
+                        message = "周期规则「AliceRent」关联账户「AliceCard」已归档，已自动暂停",
+                        reasonCode = RecurringRuleFailureCode.ARCHIVED_ACCOUNT_AUTO_PAUSED,
+                        errorType = "DomainValidationException",
+                    ),
+                    RecurringRuleFailure(
+                        ruleId = 2L,
+                        ruleUid = "rule_BobMix",
+                        message = "周期规则「房租AliceRent」关联账户「工资卡Bob_01」已归档，已自动暂停",
+                        reasonCode = RecurringRuleFailureCode.ARCHIVED_ACCOUNT_AUTO_PAUSED,
+                        errorType = "DomainValidationException",
+                    ),
+                    RecurringRuleFailure(
+                        ruleId = 3L,
+                        ruleUid = "rule_SqlErr",
+                        message = "SQLiteException while posting AliceCard",
+                        reasonCode = RecurringRuleFailureCode.EXECUTION_ERROR,
+                        errorType = "SQLiteException",
+                    ),
+                ),
+            )
+
+            // (b) Legacy persisted diagnostic_events rows already on disk in SQLite (old free-text format)
+            val legacyValidEnglishAndMixedJson = """
+                {
+                  "failedCount": 4,
+                  "failures": [
+                    {"ruleId": 10, "reason": "周期规则「AliceRent」关联账户「AliceCard」已归档，已自动暂停"},
+                    {"ruleId": 11, "reason": "周期规则「房租AliceRent」关联账户「工资卡Bob_01」已归档，已自动暂停"},
+                    {"ruleId": 12, "reason": "所属账本不存在：999 AliceLedger"},
+                    {"ruleId": 13, "reason": "IllegalStateException: failed updating BobCard_99"}
+                  ]
+                }
+            """.trimIndent()
+
+            // Legacy row truncated at 120 chars BEFORE closing '」' and BEFORE "已自动暂停"
+            val legacyTruncated120Json = """
+                {
+                  "failedCount": 2,
+                  "failures": [
+                    {"ruleId": 20, "reason": "周期规则「VeryLongAliceRentRule」关联账户「AliceCard_Truncated」已归档"},
+                    {"ruleId": 21, "reason": "周期规则「房租AliceRent」关联账户「BobCard_UnclosedTrunc"}
+                  ]
+                }
+            """.trimIndent()
+
+            // Legacy malformed/truncated JSON row (missing closing quote/brace)
+            val legacyMalformedJson =
+                """{"failedCount":1,"failures":[{"ruleId":30,"reason":"SQLite failed on MalformedAliceCard"""
+
+            // Legacy corrupt shape: non-array failures + unexpected top-level reason
+            val legacyCorruptShapeJson =
+                """{"failedCount":1,"failures":"CorruptAliceRent","reason":"TopLevelBobCard"}"""
+
+            val events = listOf(
+                DiagnosticEvent(
+                    id = 100L,
+                    atMs = 1_760_000_000_100L,
+                    channel = "recurring",
+                    stage = "run_due",
+                    outcome = "partial_failure",
+                    detailsJson = newDetailsJson,
+                ),
+                DiagnosticEvent(
+                    id = 101L,
+                    atMs = 1_760_000_000_200L,
+                    channel = "recurring",
+                    stage = "run_due",
+                    outcome = "partial_failure",
+                    detailsJson = legacyValidEnglishAndMixedJson,
+                ),
+                DiagnosticEvent(
+                    id = 102L,
+                    atMs = 1_760_000_000_300L,
+                    channel = "recurring",
+                    stage = "startup_run_due",
+                    outcome = "partial_failure",
+                    detailsJson = legacyTruncated120Json,
+                ),
+                DiagnosticEvent(
+                    id = 103L,
+                    atMs = 1_760_000_000_400L,
+                    channel = "recurring",
+                    stage = "startup_run_due",
+                    outcome = "partial_failure",
+                    detailsJson = legacyMalformedJson,
+                ),
+                DiagnosticEvent(
+                    id = 104L,
+                    atMs = 1_760_000_000_500L,
+                    channel = "recurring",
+                    stage = "run_due",
+                    outcome = "partial_failure",
+                    detailsJson = legacyCorruptShapeJson,
+                ),
+            )
+
+            val forbiddenSecrets = listOf(
+                "AliceRent",
+                "AliceCard",
+                "房租",
+                "工资卡",
+                "Bob_01",
+                "AliceLedger",
+                "BobCard_99",
+                "VeryLongAliceRentRule",
+                "AliceCard_Truncated",
+                "BobCard_UnclosedTrunc",
+                "MalformedAliceCard",
+                "CorruptAliceRent",
+                "TopLevelBobCard",
+                "rule_AliceRent",
+            )
+
+            // Verify BOTH default fullRedaction = true AND fullRedaction = false with empty extraSensitiveTerms!
+            for (fullRedaction in listOf(true, false)) {
+                val bundle = exporter.buildBundle(
+                    appVersion = DiagnosticAppVersion("1.3.0", 8, "com.evenau25.qingjian", "paddle-v6-tiny"),
+                    device = DiagnosticDeviceInfo("DemoMfg", "DemoBrand", "TestPhone", "16", 36),
+                    rootStatus = DiagnosticRootStatus(authorized = true),
+                    recentTrace = emptyList(),
+                    diagnosticEvents = events,
+                    recentCrashes = emptyList(),
+                    fullRedaction = fullRedaction,
+                )
+                val serialized = exporter.toJson(bundle)
+                Json.parseToJsonElement(serialized)
+
+                for (secret in forbiddenSecrets) {
+                    serialized shouldNotContain secret
+                }
+
+                // 1. New event keeps counts, ruleIds, reasonCodes, errorTypes.
+                val newEv = Json.parseToJsonElement(bundle.diagnosticEvents[0].detailsJson).jsonObject
+                newEv["failedCount"]!!.jsonPrimitive.int shouldBe 3
+                val newFailures = newEv["failures"]!!.jsonArray
+                newFailures.size shouldBe 3
+                newFailures[0].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 1L
+                newFailures[0].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "archived_account_auto_paused"
+                newFailures[0].jsonObject["errorType"]!!.jsonPrimitive.content shouldBe "DomainValidationException"
+                newFailures[0].jsonObject["reason"].shouldBeNull()
+                newFailures[1].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 2L
+                newFailures[1].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "archived_account_auto_paused"
+                newFailures[2].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 3L
+                newFailures[2].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "execution_error"
+
+                // 2. Legacy valid JSON normalizes reason -> stable reasonCode & drops raw reason.
+                val legacyEv = Json.parseToJsonElement(bundle.diagnosticEvents[1].detailsJson).jsonObject
+                legacyEv["failedCount"]!!.jsonPrimitive.int shouldBe 4
+                val legacyFailures = legacyEv["failures"]!!.jsonArray
+                legacyFailures.size shouldBe 4
+                legacyFailures[0].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 10L
+                legacyFailures[0].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "archived_account_auto_paused"
+                legacyFailures[0].jsonObject["reason"].shouldBeNull()
+                legacyFailures[1].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 11L
+                legacyFailures[1].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "archived_account_auto_paused"
+                legacyFailures[1].jsonObject["reason"].shouldBeNull()
+                legacyFailures[2].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 12L
+                legacyFailures[2].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "validation_failed"
+                legacyFailures[2].jsonObject["reason"].shouldBeNull()
+                legacyFailures[3].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 13L
+                legacyFailures[3].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "legacy_redacted"
+                legacyFailures[3].jsonObject["reason"].shouldBeNull()
+
+                // 3. Legacy 120-char truncated JSON preserves archived_account_auto_paused when "已归档" present and redacts unclosed bracket.
+                val truncEv = Json.parseToJsonElement(bundle.diagnosticEvents[2].detailsJson).jsonObject
+                truncEv["failedCount"]!!.jsonPrimitive.int shouldBe 2
+                val truncFailures = truncEv["failures"]!!.jsonArray
+                truncFailures[0].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 20L
+                truncFailures[0].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "archived_account_auto_paused"
+                truncFailures[0].jsonObject["reason"].shouldBeNull()
+                truncFailures[1].jsonObject["ruleId"]!!.jsonPrimitive.long shouldBe 21L
+                truncFailures[1].jsonObject["reasonCode"]!!.jsonPrimitive.content shouldBe "legacy_redacted"
+                truncFailures[1].jsonObject["reason"].shouldBeNull()
+
+                // 4. Malformed legacy recurring JSON collapses to safe constant without leaking broken text.
+                val malEv = Json.parseToJsonElement(bundle.diagnosticEvents[3].detailsJson).jsonObject
+                malEv["legacyMalformed"]!!.jsonPrimitive.boolean.shouldBeTrue()
+                malEv["reasonCode"]!!.jsonPrimitive.content shouldBe "legacy_redacted"
+
+                // 5. Corrupt shape still parses cleanly with zero leaked custom names.
+                val corruptEv = Json.parseToJsonElement(bundle.diagnosticEvents[4].detailsJson).jsonObject
+                corruptEv["failedCount"]!!.jsonPrimitive.int shouldBe 1
+                corruptEv["reason"].shouldBeNull()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `A05 PiiScrubber redacts legacy json reason keys and corner-bracketed names without breaking json or debug text`() {
+        // 1. scrubJson redacts "reason" unconditionally while preserving "reasonCode" and "detectReason".
+        val legacyJson = """
+            {
+              "failedCount": 1,
+              "detectReason": "matched_amount_status",
+              "failures": [
+                {"ruleId": 7, "reasonCode": "archived_account_auto_paused", "reason": "周期规则「AliceRent」关联账户「AliceCard」已归档，已自动暂停"}
+              ]
+            }
+        """.trimIndent()
+        for (redactCjk in listOf(true, false)) {
+            val scrubbed = PiiScrubber.scrubJson(legacyJson, redactCjk = redactCjk)
+            val parsed = Json.parseToJsonElement(scrubbed).jsonObject
+            parsed["detectReason"]!!.jsonPrimitive.content shouldBe "matched_amount_status"
+            val item = parsed["failures"]!!.jsonArray.single().jsonObject
+            item["ruleId"]!!.jsonPrimitive.long shouldBe 7L
+            item["reasonCode"]!!.jsonPrimitive.content shouldBe "archived_account_auto_paused"
+            item["reason"]!!.jsonPrimitive.content shouldBe PiiScrubber.REDACTED
+            scrubbed shouldNotContain "AliceRent"
+            scrubbed shouldNotContain "AliceCard"
+        }
+
+        // 2. scrub(..., redactCjk = true) redacts closed & truncated corner-bracketed names (pure English & mixed)
+        //    and preserves JSON syntax even when quotes/backslashes appear in flat JSON strings.
+        val closedMsg = "周期规则「AliceRent」关联账户「AliceCard」已归档，已自动暂停"
+        val scrubbedClosed = PiiScrubber.scrub(closedMsg, redactCjk = true)
+        scrubbedClosed shouldNotContain "AliceRent"
+        scrubbedClosed shouldNotContain "AliceCard"
+        cjkRegex.containsMatchIn(scrubbedClosed).shouldBeFalse()
+
+        val mixedTruncatedMsg = "周期规则「房租AliceRent」关联账户「工资卡Bob_01_CutOff"
+        val scrubbedTrunc = PiiScrubber.scrub(mixedTruncatedMsg, redactCjk = true)
+        scrubbedTrunc shouldNotContain "AliceRent"
+        scrubbedTrunc shouldNotContain "Bob_01"
+        cjkRegex.containsMatchIn(scrubbedTrunc).shouldBeFalse()
+
+        val flatJsonWithEscapedQuote = """{"msg":"「Alice\"Rent」","unclosed":"关联账户「BobCard","ok":true}"""
+        val scrubbedFlat = PiiScrubber.scrub(flatJsonWithEscapedQuote, redactCjk = true)
+        val parsedFlat = Json.parseToJsonElement(scrubbedFlat).jsonObject
+        parsedFlat["ok"]!!.jsonPrimitive.boolean.shouldBeTrue()
+        scrubbedFlat shouldNotContain "Alice"
+        scrubbedFlat shouldNotContain "BobCard"
+
+        // 3. RecognitionTask.message carrying DomainValidationException corner-bracketed account name is redacted on export.
+        val dir = Files.createTempDirectory("qingjian-a05-task-msg-").toFile()
+        try {
+            val exporter = DiagnosticBundleExporter(outputDir = dir, clockMs = { 1_760_000_000_000L })
+            val bundle = exporter.buildBundle(
+                appVersion = DiagnosticAppVersion("1.3.0", 8, "com.evenau25.qingjian", "paddle-v6-tiny"),
+                device = DiagnosticDeviceInfo("DemoMfg", "DemoBrand", "TestPhone", "16", 36),
+                rootStatus = DiagnosticRootStatus(authorized = true),
+                recentTrace = emptyList(),
+                diagnosticEvents = emptyList(),
+                recentCrashes = emptyList(),
+                fullRedaction = true,
+                recentRecognitionTasks = listOf(
+                    RecognitionTask(
+                        id = 1L,
+                        source = Source.OCR,
+                        origin = "payment_auto:com.tencent.mm",
+                        status = RecognitionTaskStatus.FAILED,
+                        message = "关联账户「AliceCard」已归档",
+                        createdAtMs = 1_760_000_000_000L,
+                        updatedAtMs = 1_760_000_000_100L,
+                    ),
+                ),
+            )
+            val json = exporter.toJson(bundle)
+            json shouldNotContain "AliceCard"
+            bundle.recentRecognitionTasks.single().message shouldContain PiiScrubber.REDACTED
+        } finally {
+            dir.deleteRecursively()
+        }
+
+        // 4. scrubForDebugText (explicit Manual Debug Session text mode) still preserves UI labels like 「完成」.
+        PiiScrubber.scrubForDebugText("点击「完成」返回微信") shouldBe "点击「完成」返回微信"
     }
 }

@@ -229,6 +229,10 @@ class BackupRestoreUseCase(
                 val accId = r.accountId?.let(accountIdByUid::get) ?: return@forEach
                 val nextDueDay = runCatching { LocalDate.parse(r.nextDueDateIso).toEpochDay() }
                     .getOrElse { throw DomainValidationException("周期规则下次执行日期无效：${r.nextDueDateIso}") }
+                val resolvedStartDay = r.startEpochDay ?: minOf(nextDueDay, r.endEpochDay ?: nextDueDay)
+                if (nextDueDay < resolvedStartDay) {
+                    throw DomainValidationException("周期规则下次执行日期早于开始日期：${r.id}")
+                }
                 val insertedRuleId = recurringRepo.upsert(
                     RecurringRule(
                         id = 0L,
@@ -248,7 +252,7 @@ class BackupRestoreUseCase(
                         dayOfMonth = r.anchorDay.coerceIn(1, 31),
                         monthOfYear = r.monthOfYear,
                         timeOfDayMinutes = r.timeOfDayMinutes.coerceIn(0, 1439),
-                        startEpochDay = r.startEpochDay ?: nextDueDay,
+                        startEpochDay = resolvedStartDay,
                         endEpochDay = r.endEpochDay,
                         nextDueEpochDay = nextDueDay,
                         lastExecutedEpochDay = r.lastExecutedEpochDay,

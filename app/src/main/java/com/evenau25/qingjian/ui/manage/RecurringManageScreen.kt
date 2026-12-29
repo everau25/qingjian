@@ -54,6 +54,7 @@ import com.evenau25.qingjian.R
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.bookkeeping.RecurrenceFrequency
+import com.evenau25.qingjian.core.bookkeeping.RecurringSchedule
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
@@ -148,7 +149,9 @@ fun RecurringManageScreen(
                         isDark = jade.isDark,
                         fallback = MaterialTheme.colorScheme.primary,
                     )
-                    val nextDate = LocalDate.ofEpochDay(rule.nextDueEpochDay)
+                    val nextDate = LocalDate.ofEpochDay(
+                        RecurringSchedule.effectiveNextDueEpochDay(rule.startEpochDay, rule.nextDueEpochDay),
+                    )
                     PaperCard {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = JadeSpacing.lg, vertical = JadeSpacing.md),

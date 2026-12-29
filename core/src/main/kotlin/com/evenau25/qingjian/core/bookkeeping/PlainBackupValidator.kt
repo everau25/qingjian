@@ -118,9 +118,25 @@ internal object PlainBackupValidator {
             rule.monthOfYear?.let { require(it in 1..12) { "周期规则月份参数无效：$it" } }
             val parsedNextDue = runCatching { LocalDate.parse(rule.nextDueDateIso) }
                 .getOrElse { throw IllegalArgumentException("周期规则下次执行日期无效：${rule.nextDueDateIso}") }
-            require(parsedNextDue.year in 1970..2100) { "周期规则下次执行日期超出范围：${rule.nextDueDateIso}" }
-            if (rule.startEpochDay != null && rule.endEpochDay != null) {
-                require(rule.endEpochDay >= rule.startEpochDay) { "周期规则结束日期早于开始日期" }
+            require(parsedNextDue.year in RecurringSchedule.MIN_VALID_YEAR..RecurringSchedule.MAX_VALID_YEAR) {
+                "周期规则下次执行日期超出范围：${rule.nextDueDateIso}"
+            }
+            rule.startEpochDay?.let { startDay ->
+                require(RecurringSchedule.isEpochDayInRange(startDay)) { "周期规则开始日期超出范围：${rule.id}" }
+            }
+            rule.endEpochDay?.let { endDay ->
+                require(RecurringSchedule.isEpochDayInRange(endDay)) { "周期规则结束日期超出范围：${rule.id}" }
+            }
+            rule.lastExecutedEpochDay?.let { lastDay ->
+                require(RecurringSchedule.isEpochDayInRange(lastDay)) { "周期规则上次执行日期超出范围：${rule.id}" }
+            }
+            if (rule.startEpochDay != null) {
+                require(parsedNextDue.toEpochDay() >= rule.startEpochDay) {
+                    "周期规则下次执行日期早于开始日期：${rule.id}"
+                }
+                if (rule.endEpochDay != null) {
+                    require(rule.endEpochDay >= rule.startEpochDay) { "周期规则结束日期早于开始日期" }
+                }
             }
             if (ledgerIds.isNotEmpty()) {
                 require(rule.ledgerId in ledgerIds) { "周期规则关联账本不存在：${rule.ledgerId}" }

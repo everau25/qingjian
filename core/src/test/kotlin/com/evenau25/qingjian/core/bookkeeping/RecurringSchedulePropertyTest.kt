@@ -191,4 +191,38 @@ class RecurringSchedulePropertyTest {
                 minDate = LocalDate.of(2024, 3, 15),
             ) shouldBe LocalDate.of(2024, 3, 31)
         }
+
+    @Test
+    fun `B07 schedule bounds and effectiveNextDueEpochDay enforce start lower bound while preserving completed rules`() =
+        runBugProperty(
+            bugId = "B07",
+            testName = "schedule_bounds_and_effective_next_due_invariants",
+        ) { config ->
+            val offsetArb = Arb.int(-365..365).withEdgecases(-31, -1, 0, 1, 31)
+            checkAll(
+                config,
+                SyntheticArbs.localDate(1975, 2095),
+                offsetArb,
+                offsetArb,
+            ) { startDate, dueOffset, endOffset ->
+                val startDay = startDate.toEpochDay()
+                val dueDay = startDate.plusDays(dueOffset.toLong()).toEpochDay()
+                val endDay = startDate.plusDays(endOffset.toLong()).toEpochDay()
+
+                RecurringSchedule.isEpochDayInRange(startDay) shouldBe true
+                RecurringSchedule.effectiveNextDueEpochDay(startDay, dueDay) shouldBe maxOf(startDay, dueDay)
+
+                val validWithoutEnd = RecurringSchedule.isScheduleBoundsValid(startDay, dueDay, null)
+                validWithoutEnd shouldBe (dueDay >= startDay)
+
+                // Completed historical rules (nextDue > end >= start) MUST be valid!
+                val validWithEnd = RecurringSchedule.isScheduleBoundsValid(startDay, dueDay, endDay)
+                validWithEnd shouldBe (dueDay >= startDay && endDay >= startDay)
+            }
+
+            RecurringSchedule.isEpochDayInRange(LocalDate.of(1970, 1, 1).toEpochDay()) shouldBe true
+            RecurringSchedule.isEpochDayInRange(LocalDate.of(2100, 12, 31).toEpochDay()) shouldBe true
+            RecurringSchedule.isEpochDayInRange(LocalDate.of(1969, 12, 31).toEpochDay()) shouldBe false
+            RecurringSchedule.isEpochDayInRange(LocalDate.of(2101, 1, 1).toEpochDay()) shouldBe false
+        }
 }

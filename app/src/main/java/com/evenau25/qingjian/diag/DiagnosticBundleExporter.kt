@@ -18,6 +18,12 @@ import com.evenau25.qingjian.domain.model.RecognitionTask
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 import java.io.File
 import java.io.OutputStream
 
@@ -156,7 +162,7 @@ class DiagnosticBundleExporter(
                 stage = ColorOsGuidance.sanitize(ev.stage, 64),
                 outcome = ColorOsGuidance.sanitize(ev.outcome, 64),
                 detailsJson = PiiScrubber.scrubJson(
-                    rawJson = ev.detailsJson,
+                    rawJson = normalizeEventDetailsForExport(ev),
                     redactCjk = fullRedaction,
                     extraSensitiveTerms = extraSensitiveTerms,
                 ),
@@ -311,6 +317,14 @@ class DiagnosticBundleExporter(
         const val DEFAULT_MAX_BUNDLES: Int = 5
         const val MAX_RECOGNITION_TASKS: Int = 50
         private const val MAX_TRACE_LINES = 200
+        private const val ARCHIVED_ACCOUNT_REASON_CODE = "archived_account_auto_paused"
+        private const val VALIDATION_FAILED_REASON_CODE = "validation_failed"
+        private const val LEGACY_REDACTED_REASON_CODE = "legacy_redacted"
+        private const val LEGACY_MALFORMED_RECURRING_JSON =
+            """{"legacyMalformed":true,"reasonCode":"$LEGACY_REDACTED_REASON_CODE"}"""
+        private val LEGACY_VALIDATION_MARKERS: List<String> = listOf("不存在", "无效", "超出", "不能相同", "不可", "必须")
+        private val SAFE_REASON_CODE_REGEX: Regex = Regex("""^[a-z][a-z0-9_]{1,63}$""")
+        private val SAFE_ERROR_TYPE_REGEX: Regex = Regex("""^[A-Za-z][A-Za-z0-9_$]{0,63}$""")
         private val BUNDLE_NAME_REGEX: Regex = Regex("""^qingjian-diag-(\d+)(?:-(\d+))?\.json$""")
         private val BUNDLE_NEWEST_FIRST: Comparator<File> = Comparator { a, b ->
             val ma = BUNDLE_NAME_REGEX.matchEntire(a.name)
@@ -328,6 +342,86 @@ class DiagnosticBundleExporter(
             prettyPrint = true
             encodeDefaults = true
             ignoreUnknownKeys = true
+        }
+
+        private val compactJson: Json = Json {
+            encodeDefaults = true
+            ignoreUnknownKeys = true
+        }
+
+        private fun normalizeEventDetailsForExport(event: DiagnosticEvent): String {
+            if (!event.channel.equals("recurring", ignoreCase = true) ||
+                !event.outcome.equals("partial_failure", ignoreCase = true)
+            ) {
+                return event.detailsJson
+            }
+            val parsed = try {
+                compactJson.parseToJsonElement(event.detailsJson)
+            } catch (_: Exception) {
+                null
+            }
+            if (parsed !is JsonObject) {
+                return LEGACY_MALFORMED_RECURRING_JSON
+            }
+            val failedCount = (parsed["failedCount"] as? JsonPrimitive)
+                ?.takeIf { !it.isString }
+                ?.longOrNull
+            val rawFailures = parsed["failures"]
+            val normalized = if (rawFailures is JsonArray) {
+                val safeItems = rawFailures.map { sanitizeRecurringFailureEntry(it) }
+                JsonObject(
+                    mapOf(
+                        "failedCount" to JsonPrimitive(failedCount ?: safeItems.size.toLong()),
+                        "failures" to JsonArray(safeItems),
+                    ),
+                )
+            } else {
+                val existingCode = (parsed["reasonCode"] as? JsonPrimitive)
+                    ?.takeIf { it.isString }
+                    ?.contentOrNull
+                    ?.takeIf { SAFE_REASON_CODE_REGEX.matches(it) }
+                val topLevelReason = (parsed["reason"] as? JsonPrimitive)
+                    ?.takeIf { it.isString }
+                    ?.contentOrNull
+                JsonObject(
+                    buildMap {
+                        if (failedCount != null) put("failedCount", JsonPrimitive(failedCount))
+                        put("reasonCode", JsonPrimitive(existingCode ?: inferLegacyRecurringReasonCode(topLevelReason)))
+                    },
+                )
+            }
+            return compactJson.encodeToString(JsonElement.serializer(), normalized)
+        }
+
+        private fun sanitizeRecurringFailureEntry(entry: JsonElement): JsonObject {
+            if (entry !is JsonObject) {
+                return JsonObject(mapOf("reasonCode" to JsonPrimitive(LEGACY_REDACTED_REASON_CODE)))
+            }
+            val ruleId = (entry["ruleId"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
+            val existingCode = (entry["reasonCode"] as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.contentOrNull
+                ?.takeIf { SAFE_REASON_CODE_REGEX.matches(it) }
+            val legacyReason = (entry["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            val safeErrorType = (entry["errorType"] as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.contentOrNull
+                ?.takeIf { SAFE_ERROR_TYPE_REGEX.matches(it) }
+            return JsonObject(
+                buildMap(3) {
+                    if (ruleId != null) put("ruleId", JsonPrimitive(ruleId))
+                    put("reasonCode", JsonPrimitive(existingCode ?: inferLegacyRecurringReasonCode(legacyReason)))
+                    if (safeErrorType != null) put("errorType", JsonPrimitive(safeErrorType))
+                },
+            )
+        }
+
+        private fun inferLegacyRecurringReasonCode(rawReason: String?): String {
+            val text = rawReason?.trim().orEmpty()
+            if (text.isEmpty()) return LEGACY_REDACTED_REASON_CODE
+            if (text.contains("已归档")) return ARCHIVED_ACCOUNT_REASON_CODE
+            if (LEGACY_VALIDATION_MARKERS.any { text.contains(it) }) return VALIDATION_FAILED_REASON_CODE
+            return LEGACY_REDACTED_REASON_CODE
         }
 
         fun forContext(context: Context): DiagnosticBundleExporter =

@@ -694,6 +694,61 @@ class RealSqliteRoomIntegrationTest {
     }
 
     @Test
+    fun recurringRuleDaoGetDueRulesEnforcesStartEpochDayLowerBound() {
+        runBlocking {
+            withFreshDb { db, _ ->
+                val ledgerId = db.ledgerDao().insert(sampleLedger("l-b07"))
+                val acc1 = db.accountDao().insert(sampleAccount("a-b07-1", "工资卡"))
+                val catId = db.categoryDao().insert(sampleCategory("c-b07-1", "居住"))
+
+                val todayDay = 20_619L
+                val tomorrowDay = todayDay + 1L
+
+                val futureStartId = db.recurringRuleDao().insert(
+                    sampleRecurringRule(
+                        uid = "rr-b07-future-start",
+                        ledgerId = ledgerId,
+                        categoryId = catId,
+                        accountId = acc1,
+                    ).copy(
+                        startEpochDay = tomorrowDay,
+                        nextDueEpochDay = todayDay,
+                        isEnabled = true,
+                    ),
+                )
+                val validDueId = db.recurringRuleDao().insert(
+                    sampleRecurringRule(
+                        uid = "rr-b07-valid-due",
+                        ledgerId = ledgerId,
+                        categoryId = catId,
+                        accountId = acc1,
+                    ).copy(
+                        startEpochDay = todayDay,
+                        nextDueEpochDay = todayDay,
+                        isEnabled = true,
+                    ),
+                )
+                db.recurringRuleDao().insert(
+                    sampleRecurringRule(
+                        uid = "rr-b07-disabled",
+                        ledgerId = ledgerId,
+                        categoryId = catId,
+                        accountId = acc1,
+                    ).copy(
+                        startEpochDay = todayDay,
+                        nextDueEpochDay = todayDay,
+                        isEnabled = false,
+                    ),
+                )
+
+                db.recurringRuleDao().getDueRules(todayDay).map { it.id } shouldBe listOf(validDueId)
+                db.recurringRuleDao().getDueRules(tomorrowDay).map { it.id } shouldContainExactlyInAnyOrder
+                    listOf(validDueId, futureStartId)
+            }
+        }
+    }
+
+    @Test
     fun categoryRootUniqueTriggersEnforceNullParentScopeWhileAllowingOtherDirectionsAndChildren() {
         runBlocking {
             withFreshDb { db, _ ->

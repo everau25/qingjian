@@ -381,6 +381,9 @@ class LedgerManagementUseCase(
         if (rule.endEpochDay != null && rule.endEpochDay < rule.startEpochDay) {
             throw DomainValidationException("结束日期不可早于开始日期")
         }
+        if (rule.nextDueEpochDay < rule.startEpochDay) {
+            throw DomainValidationException("下次执行日期不可早于开始日期")
+        }
         val sanitizedToAccountId: Long?
         val sanitizedCategoryId: Long?
         if (rule.type == TransactionKind.TRANSFER) {

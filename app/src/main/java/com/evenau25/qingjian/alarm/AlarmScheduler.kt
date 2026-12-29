@@ -11,6 +11,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
+import com.evenau25.qingjian.core.bookkeeping.RecurringSchedule
 import com.evenau25.qingjian.domain.model.RecurringRule
 import com.evenau25.qingjian.root.RootWatchdogReceiver
 import java.time.LocalDate
@@ -113,9 +114,13 @@ class AlarmScheduler(context: Context) {
             for (rule in rules) {
                 if (!rule.isEnabled) continue
                 if (rule.id in excludedRuleIds) continue
+                val effectiveDueDay = RecurringSchedule.effectiveNextDueEpochDay(
+                    startEpochDay = rule.startEpochDay,
+                    nextDueEpochDay = rule.nextDueEpochDay,
+                )
                 val endDay = rule.endEpochDay
-                if (endDay != null && rule.nextDueEpochDay > endDay) continue
-                val dueDate = LocalDate.ofEpochDay(rule.nextDueEpochDay)
+                if (endDay != null && effectiveDueDay > endDay) continue
+                val dueDate = LocalDate.ofEpochDay(effectiveDueDay)
                 val safeMinutes = rule.timeOfDayMinutes.coerceIn(0, 23 * 60 + 59)
                 val time = LocalTime.of(safeMinutes / 60, safeMinutes % 60)
                 val scheduledMs = ZonedDateTime.of(dueDate, time, zone).toInstant().toEpochMilli()

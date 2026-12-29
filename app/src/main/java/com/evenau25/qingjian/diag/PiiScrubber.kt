@@ -75,7 +75,7 @@ object PiiScrubber {
             """([ \t]*[:=：][ \t]*)(\\"(?:\\[^"\\]|\\\\|[^"\\\n\r])*\\"|"(?:\\.|[^"\\\n\r])*"|'[^'\n\r]*'|\[[A-Z_]+\]|[^\s,;&|)\]}\n\r"'\\]+)""",
     )
     private val jsonSensitiveField = Regex(
-        """(?i)("(?:merchant|merch|store|shop|payee|payer|recipient|note|memo|remark|desc|description|""" +
+        """(?i)("(?:merchant|merch|store|shop|payee|payer|recipient|note|memo|remark|desc|description|reason|""" +
             """account|accountName|name|user|username|phone|mobile|tel|email|idcard|card|cardNo|cardTail|card_tail|tail|pin|""" +
             """otp|passcode|verificationCode|verifyCode|smsCode|securityCode|authCode|""" +
             """pass|password|passwd|pwd|token|secret|cookie|auth|authorization|order|orderId|txId|""" +
@@ -86,7 +86,7 @@ object PiiScrubber {
     )
     private val sensitiveJsonKeys: Set<String> = setOf(
         "merchant", "merch", "store", "shop", "payee", "payer", "recipient",
-        "note", "memo", "remark", "desc", "description", "account", "accountname",
+        "note", "memo", "remark", "desc", "description", "reason", "account", "accountname",
         "name", "user", "username", "phone", "mobile", "tel", "email", "idcard",
         "card", "cardno", "cardtail", "card_tail", "tail", "pin", "otp", "passcode",
         "verificationcode", "verifycode", "smscode", "securitycode", "authcode",
@@ -100,6 +100,7 @@ object PiiScrubber {
         "验证码", "短信验证码", "动态验证码", "校验码", "动态码", "动态口令", "确认码", "安全码",
         "订单", "订单号", "单号", "流水号", "交易号", "交易单号", "金额", "实付", "实付款", "地址",
     )
+    private val cornerBracketQuoted = Regex("""「(?:\\[^\r\n]|[^」"\\\r\n])*(?:」|(?=["\\\r\n]|$))""")
     private val cjkRun = Regex("""[\p{IsHan}\u3400-\u4DBF]+""")
 
     fun scrub(
@@ -130,6 +131,7 @@ object PiiScrubber {
         out = currencyPrefix.replace(out, "[AMOUNT]")
         out = currencySuffix.replace(out, "[AMOUNT]")
         if (redactCjk) {
+            out = cornerBracketQuoted.replace(out, REDACTED)
             out = cjkRun.replace(out, "[CJK]")
         }
         return truncate(out, maxLength)
@@ -203,6 +205,7 @@ object PiiScrubber {
     ): String {
         var out = scrubCorePatterns(rawKey, extraSensitiveTerms)
         if (redactCjk) {
+            out = cornerBracketQuoted.replace(out, REDACTED)
             out = cjkRun.replace(out, "[CJK]")
         }
         return truncate(out, MAX_JSON_KEY_LENGTH)

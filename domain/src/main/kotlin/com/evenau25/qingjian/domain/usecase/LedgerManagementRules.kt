@@ -345,16 +345,24 @@ suspend fun toggleRecurringRuleValidated(
     }
     val today = clock.today(clock.zoneId())
     val todayEpochDay = today.toEpochDay()
-    val resolvedNextDue = if (!existing.isEnabled && enabled && existing.nextDueEpochDay < todayEpochDay) {
-        val anchorDay = (existing.dayOfMonth ?: LocalDate.ofEpochDay(existing.startEpochDay).dayOfMonth)
-            .coerceIn(1, 31)
-        RecurringSchedule.nextDueOnOrAfter(
-            anchorDay = anchorDay,
-            currentDue = LocalDate.ofEpochDay(existing.nextDueEpochDay),
-            freq = existing.frequency,
-            interval = existing.intervalCount.coerceAtLeast(1),
-            minDate = today,
-        ).toEpochDay()
+    val resolvedNextDue = if (enabled) {
+        val baseDueDay = RecurringSchedule.effectiveNextDueEpochDay(
+            startEpochDay = existing.startEpochDay,
+            nextDueEpochDay = existing.nextDueEpochDay,
+        )
+        if (!existing.isEnabled && baseDueDay < todayEpochDay) {
+            val anchorDay = (existing.dayOfMonth ?: LocalDate.ofEpochDay(existing.startEpochDay).dayOfMonth)
+                .coerceIn(1, 31)
+            RecurringSchedule.nextDueOnOrAfter(
+                anchorDay = anchorDay,
+                currentDue = LocalDate.ofEpochDay(baseDueDay),
+                freq = existing.frequency,
+                interval = existing.intervalCount.coerceAtLeast(1),
+                minDate = today,
+            ).toEpochDay()
+        } else {
+            baseDueDay
+        }
     } else {
         existing.nextDueEpochDay
     }
