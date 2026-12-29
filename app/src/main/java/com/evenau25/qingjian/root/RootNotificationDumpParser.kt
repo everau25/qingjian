@@ -6,12 +6,14 @@
  */
 package com.evenau25.qingjian.root
 
-/** Parsed notification enqueue event from Android 14–16 `logcat -b events`. */
+/** Parsed notification lifecycle event from Android 14–16 `logcat -b events`. */
 data class RootNotificationEvent(
     val userId: Int,
     val packageName: String,
     val notificationId: Int,
     val eventEpochMs: Long?,
+    val isCancel: Boolean = false,
+    val isCancelAll: Boolean = false,
 )
 
 /** Parsed active notification record from UID-0 `dumpsys notification --noredact`. */
@@ -24,6 +26,9 @@ data class ActiveNotificationRecord(
     val text: String,
     val bigText: String,
     val textLines: List<String> = emptyList(),
+    val notificationId: Int? = null,
+    val creationTimeMs: Long = 0L,
+    val earliestTimeMs: Long = 0L,
 ) {
     /** Prefers un-truncated `bigText` over ellipsized `text` (e.g. "详情请..."). */
     val bestBody: String
@@ -53,12 +58,15 @@ data class ActiveNotificationRecord(
  */
 object RootNotificationDumpParser {
     private val NOTIF_EVENT_REGEX =
-        Regex("""notification_(?:enqueue|posted)(?:\(\s*\d+\))?\s*:\s*\[([^\]]+)]""")
+        Regex("""(notification_(?:enqueue|posted|cancel_all|cancel))(?:\(\s*\d+\))?\s*:\s*\[([^\]]+)]""")
     private val RECORD_HEADER_REGEX =
         Regex("""NotificationRecord\([^)]*\bpkg=([a-zA-Z0-9_.]+)\b[^)]*\)""")
     private val USER_IN_HEADER_REGEX = Regex("""\buser=UserHandle\{(-?\d+)\}""")
     private val KEY_IN_HEADER_REGEX = Regex("""\bkey=([^\s)]+)""")
+    private val ID_IN_HEADER_REGEX = Regex("""\bid=(-?\d+)\b""")
+    private val TAG_IN_HEADER_REGEX = Regex("""\btag=([^\s)]+)""")
     private val POST_TIME_REGEX = Regex("""\b(?:mPostTimeMs|postTime|mUpdateTimeMs|when)\s*=\s*(\d{10,16})\b""")
+    private val CREATION_TIME_REGEX = Regex("""\bmCreationTimeMs\s*=\s*(\d{10,16})\b""")
     private val EXTRA_KEY_VALUE_REGEX =
         Regex("""^\s*(android\.(?:title|text|bigText|subText|tickerText|textLines))\s*=\s*(.+?)\s*$""")
     private val ANY_EXTRA_KEY_REGEX = Regex("""^\s*android\.[a-zA-Z0-9_.]+\s*=""")
@@ -74,11 +82,28 @@ object RootNotificationDumpParser {
     private const val MAX_MULTILINE_CHARS = 1_500
 
     fun isNotificationEventLine(line: String): Boolean =
-        line.contains("notification_enqueue") || line.contains("notification_posted")
+        line.contains("notification_enqueue") ||
+            line.contains("notification_posted") ||
+            line.contains("notification_cancel")
 
     /**
-     * Parses `notification_enqueue: [uid,pid,pkg,id,tag,userid,notification,status]` (AOSP/ColorOS)
-     * or shorter variants, falling back to `uid / 100000` when `tag` contains commas.
+     * Checks whether non-blank [dumpOutput] carries a recognizable `dumpsys notification` header
+     * or record marker (used to distinguish a healthy empty/filtered dump from error garbage).
+     */
+    fun hasValidDumpHeader(dumpOutput: String): Boolean {
+        if (dumpOutput.isBlank()) return false
+        return dumpOutput.contains("NotificationRecord(") ||
+            dumpOutput.contains("Notification List:") ||
+            dumpOutput.contains("Current Notification Manager state:") ||
+            dumpOutput.contains("mNotificationList") ||
+            dumpOutput.contains("mArchive:") ||
+            dumpOutput.contains("Notification History:")
+    }
+
+    /**
+     * Parses `notification_enqueue` / `notification_posted` / `notification_cancel` /
+     * `notification_cancel_all` lines from Android 14–16 `logcat -b events`, falling back to
+     * `uid / 100000` when `tag` contains commas.
      */
     fun parseNotificationEventLine(
         line: String,
@@ -86,7 +111,34 @@ object RootNotificationDumpParser {
     ): RootNotificationEvent? = runCatching {
         if (!isNotificationEventLine(line)) return null
         val match = NOTIF_EVENT_REGEX.find(line) ?: return null
-        val parts = match.groupValues[1].split(',', limit = 8)
+        val kind = match.groupValues[1]
+        val parts = match.groupValues[2].split(',', limit = 8)
+        val epochMs = RootEventParser.parseLeadingEpochMs(line)
+
+        if (kind == "notification_cancel_all") {
+            if (parts.size < 4) return null
+            val uid = parts[0].trim().toIntOrNull()
+            val rawPkg = parts[2].trim()
+            val pkg = if (rawPkg.isEmpty() || rawPkg.equals("NULL", ignoreCase = true)) {
+                ""
+            } else {
+                if (runCatching { RootPrivilegeCommands.validatePackageName(rawPkg) }.isFailure) return null
+                rawPkg
+            }
+            val explicitUser = parts[3].trim().toIntOrNull()
+            val derivedUser = uid?.takeIf { it >= 0 }?.div(100_000)
+            val userId = explicitUser ?: derivedUser ?: -1
+            if (userId >= 0 && userId !in allowedUserIds) return null
+            return RootNotificationEvent(
+                userId = userId,
+                packageName = pkg,
+                notificationId = 0,
+                eventEpochMs = epochMs,
+                isCancel = true,
+                isCancelAll = true,
+            )
+        }
+
         if (parts.size < 4) return null
         val uid = parts[0].trim().toIntOrNull()
         val pkg = parts[2].trim()
@@ -96,12 +148,14 @@ object RootNotificationDumpParser {
         val derivedUser = uid?.takeIf { it >= 0 }?.div(100_000)
         val userId = explicitUser ?: derivedUser ?: 0
         if (userId !in allowedUserIds) return null
-        val epochMs = RootEventParser.parseLeadingEpochMs(line)
+        val isCancel = kind == "notification_cancel"
         RootNotificationEvent(
             userId = userId,
             packageName = pkg,
             notificationId = notifId,
             eventEpochMs = epochMs,
+            isCancel = isCancel,
+            isCancelAll = false,
         )
     }.getOrNull()
 
@@ -120,7 +174,11 @@ object RootNotificationDumpParser {
         var currentPkg = ""
         var currentUser = 0
         var currentKey = ""
+        var currentNotifId: Int? = null
+        var currentTag = ""
         var currentPostTime = 0L
+        var currentEarliestTime = 0L
+        var currentCreationTime = 0L
         var currentTitle = ""
         var currentText = ""
         var currentBigText = ""
@@ -161,9 +219,11 @@ object RootNotificationDumpParser {
                 if (currentTitle.isNotBlank() || effectiveText.isNotBlank() ||
                     currentBigText.isNotBlank() || currentTextLines.isNotEmpty()
                 ) {
+                    val stableFallbackKey =
+                        "$currentUser|$currentPkg|id=${currentNotifId ?: "slot$activeBlockCount"}|tag=${currentTag.ifBlank { "null" }}"
                     results.add(
                         ActiveNotificationRecord(
-                            key = currentKey.ifBlank { "$currentUser|$currentPkg|$currentPostTime|$activeBlockCount" },
+                            key = currentKey.ifBlank { stableFallbackKey },
                             packageName = currentPkg,
                             userId = currentUser,
                             postTimeMs = currentPostTime,
@@ -171,6 +231,9 @@ object RootNotificationDumpParser {
                             text = effectiveText,
                             bigText = currentBigText,
                             textLines = currentTextLines.toList(),
+                            notificationId = currentNotifId,
+                            creationTimeMs = currentCreationTime,
+                            earliestTimeMs = currentEarliestTime,
                         ),
                     )
                 }
@@ -179,7 +242,11 @@ object RootNotificationDumpParser {
             currentPkg = ""
             currentUser = 0
             currentKey = ""
+            currentNotifId = null
+            currentTag = ""
             currentPostTime = 0L
+            currentEarliestTime = 0L
+            currentCreationTime = 0L
             currentTitle = ""
             currentText = ""
             currentBigText = ""
@@ -205,7 +272,9 @@ object RootNotificationDumpParser {
                     inTargetRecord = true
                     currentPkg = pkg
                     currentUser = USER_IN_HEADER_REGEX.find(rawLine)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                    currentKey = KEY_IN_HEADER_REGEX.find(rawLine)?.groupValues?.get(1).orEmpty()
+                    currentKey = KEY_IN_HEADER_REGEX.find(rawLine)?.groupValues?.get(1)?.trimEnd(':').orEmpty()
+                    currentNotifId = ID_IN_HEADER_REGEX.find(rawLine)?.groupValues?.get(1)?.toIntOrNull()
+                    currentTag = TAG_IN_HEADER_REGEX.find(rawLine)?.groupValues?.get(1)?.trimEnd(':').orEmpty()
                 }
                 continue
             }
@@ -243,9 +312,22 @@ object RootNotificationDumpParser {
                 }
             }
 
+            CREATION_TIME_REGEX.find(rawLine)?.let { cm ->
+                val v = cm.groupValues[1].toLongOrNull() ?: 0L
+                if (v >= 1_000_000_000_000L && (currentCreationTime == 0L || v < currentCreationTime)) {
+                    currentCreationTime = v
+                }
+                if (v >= 1_000_000_000_000L && (currentEarliestTime == 0L || v < currentEarliestTime)) {
+                    currentEarliestTime = v
+                }
+            }
+
             POST_TIME_REGEX.findAll(rawLine).forEach { pm ->
                 val v = pm.groupValues[1].toLongOrNull() ?: 0L
-                if (v >= 1_000_000_000_000L && v > currentPostTime) currentPostTime = v
+                if (v >= 1_000_000_000_000L) {
+                    if (v > currentPostTime) currentPostTime = v
+                    if (currentEarliestTime == 0L || v < currentEarliestTime) currentEarliestTime = v
+                }
             }
 
             val extraMatch = EXTRA_KEY_VALUE_REGEX.matchEntire(rawLine)

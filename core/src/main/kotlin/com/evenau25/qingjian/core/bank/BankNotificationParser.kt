@@ -53,6 +53,7 @@ data class ParsedBankNotification(
     val rawBody: String,
     val discountCents: Long = 0L,
     val isRefund: Boolean = false,
+    val requireReview: Boolean = false,
 ) {
     val kind: TransactionKind
         get() = when {
@@ -80,7 +81,7 @@ data class ParsedBankNotification(
             category = inferBankCategory(merchant, rawBody, effectiveDirection),
             occurredAt = occurredAtMs,
             transactionId = null,
-            reliable = !isRefund,
+            reliable = !isRefund && !requireReview,
             reason = if (isRefund) "已解析银行退款通知" else "已解析银行动账通知",
             timeExplicit = timeExplicit,
             refund = if (isRefund) {
@@ -97,6 +98,9 @@ data class ParsedBankNotification(
             discountCents = if (!isRefund && direction == Direction.EXPENSE) discountCents.coerceAtLeast(0L) else 0L,
         )
     }
+
+    fun disambiguateFoldedOccurrence(occ: Int): ParsedBankNotification =
+        if (occ <= 1) this else copy(eventIdentity = BankNotificationParser.disambiguateFoldedEventIdentity(eventIdentity, occ))
 
     companion object {
         const val ORIGIN_PREFIX: String = "bank_notify:"
@@ -469,6 +473,9 @@ object BankNotificationParser {
         val raw = "bank_notify|$packageName|$bankId|${cardTail.orEmpty()}|$kindTag|$amountCents|$timeKey|${normBody.take(96)}"
         return "bank_notify:${sha256Hex(raw)}"
     }
+
+    internal fun disambiguateFoldedEventIdentity(base: String, occ: Int): String =
+        if (occ <= 1) base else "bank_notify:${sha256Hex("$base|folded_occ=$occ")}"
 
     private fun sha256Hex(value: String): String =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))

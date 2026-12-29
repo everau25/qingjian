@@ -151,7 +151,16 @@ object RootEventCommandBuilder {
                     append("$passiveCase) echo \"\$l\" || break ;; ")
                 }
             }
-            "*notification_enqueue*|*notification_posted*) case \"\$l\" in $cases esac ;; "
+            val cancelBranch = buildString {
+                // Forward passive notification_cancel ONLY for low-frequency bank/wallet/SMS apps (zero ROOT_WAKE).
+                // High-frequency WeChat/e-commerce apps rely on mCreationTimeMs change + empty dump reconciliation.
+                if (activeWakePkgs.isNotEmpty()) {
+                    val cancelCase = activeWakePkgs.joinToString("|") { "*$it*" }
+                    append("*notification_cancel:*) case \"\$l\" in $cancelCase) echo \"\$l\" || break ;; esac ;; ")
+                }
+                append("*notification_cancel_all*) echo \"\$l\" || break ;; ")
+            }
+            "*notification_enqueue*|*notification_posted*) case \"\$l\" in $cases esac ;; $cancelBranch"
         } else {
             ""
         }
@@ -207,18 +216,20 @@ object RootEventCommandBuilder {
             else -> null
         }
         return if (kwPattern == null) {
-            "dumpsys notification --noredact | { keep=0; while IFS= read -r l; do " +
+            "dumpsys notification --noredact | { hdr=0; keep=0; while IFS= read -r l; do " +
                 "case \"\$l\" in " +
-                "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) break ;; " +
-                "*\"NotificationRecord(\"*) " +
+                "*\"Notification List:\"*|*\"Current Notification Manager state:\"*|*mNotificationList*) hdr=1 ;; " +
+                "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) hdr=1; break ;; " +
+                "*\"NotificationRecord(\"*) hdr=1; " +
                 "case \"\$l\" in *\"pkg=$pkg \"*|*\"pkg=$pkg)\"*) keep=1; printf '%s\\n' \"\$l\" ;; *) keep=0 ;; esac ;; " +
                 "*) if [ \"\$keep\" = 1 ]; then printf '%s\\n' \"\$l\"; fi ;; " +
-                "esac; done; }"
+                "esac; done; test \"\$hdr\" = 1; }"
         } else {
-            "dumpsys notification --noredact | { keep=0; hit=0; buf=\"\"; while IFS= read -r l; do " +
+            "dumpsys notification --noredact | { hdr=0; keep=0; hit=0; buf=\"\"; while IFS= read -r l; do " +
                 "case \"\$l\" in " +
-                "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) break ;; " +
-                "*\"NotificationRecord(\"*) " +
+                "*\"Notification List:\"*|*\"Current Notification Manager state:\"*|*mNotificationList*) hdr=1 ;; " +
+                "*mArchive:*|*\"Notification History:\"*|*\"Historical Notifications:\"*) hdr=1; break ;; " +
+                "*\"NotificationRecord(\"*) hdr=1; " +
                 "if [ \"\$keep\" = 1 ] && [ \"\$hit\" = 1 ]; then printf '%s' \"\$buf\"; fi; " +
                 "buf=\"\"; hit=0; " +
                 "case \"\$l\" in *\"pkg=$pkg \"*|*\"pkg=$pkg)\"*) keep=1; buf=\"\$l\n\" ;; *) keep=0 ;; esac ;; " +
@@ -227,7 +238,7 @@ object RootEventCommandBuilder {
                 "case \"\$l\" in $kwPattern) hit=1 ;; esac; " +
                 "fi ;; " +
                 "esac; done; " +
-                "if [ \"\$keep\" = 1 ] && [ \"\$hit\" = 1 ]; then printf '%s' \"\$buf\"; fi; }"
+                "if [ \"\$keep\" = 1 ] && [ \"\$hit\" = 1 ]; then printf '%s' \"\$buf\"; fi; test \"\$hdr\" = 1; }"
         }
     }
 

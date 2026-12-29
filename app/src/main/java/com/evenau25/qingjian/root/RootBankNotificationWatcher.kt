@@ -31,7 +31,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -39,11 +38,10 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * - Runs a shell-pruned `dumpsys notification --noredact` command via the persistent interactive
  *   `su` shell (stopping immediately at `mArchive:`, piping ~2KB instead of 2–5MB).
- * - For opt-in WeChat (`com.tencent.mm`), enforces a 1500ms group-chat merge debounce + 3s cooldown
- *   AND shell-side payment-keyword filtering so ordinary friend/group chat texts never enter JVM.
- * - Serializes scans per package without ever cancelling an in-flight inspection when a newer
- *   notification arrives; marks the package dirty and runs a follow-up scan after completion.
- * - Commits `seenKeys` strictly after confirming a body is non-matching or ingestion succeeds.
+ * - Tracks per-notification active lines via [FoldedNotificationLineTracker] so folded refreshes
+ *   process only newly added lines while cleared notifications reset cleanly.
+ * - Serializes scans per package without cancelling in-flight inspection; commits lines strictly
+ *   after parse-ignore or successful ingestion.
  */
 internal class RootBankNotificationWatcher private constructor(
     private val settingsProvider: () -> CaptureSettingsSnapshot,
@@ -73,21 +71,9 @@ internal class RootBankNotificationWatcher private constructor(
         wechatCooldownMs: Long = WECHAT_COOLDOWN_MS,
         isDatabaseAvailable: () -> Boolean = { true },
     ) : this(
-        settingsProvider = settingsProvider,
-        diagnostics = diagnostics,
-        manualDebugRecorderProvider = manualDebugRecorderProvider,
-        scope = scope,
-        shouldStayActive = shouldStayActive,
-        isDatabaseAvailable = isDatabaseAvailable,
-        ingestNotificationWithAck = { parsed, allowed ->
-            ingestNotification(parsed, allowed)
-            true
-        },
-        shell = shell,
-        nowWallMs = nowWallMs,
-        debounceMs = debounceMs,
-        wechatDebounceMs = wechatDebounceMs,
-        wechatCooldownMs = wechatCooldownMs,
+        settingsProvider, diagnostics, manualDebugRecorderProvider, scope, shouldStayActive, isDatabaseAvailable,
+        { parsed, allowed -> ingestNotification(parsed, allowed); true },
+        shell, nowWallMs, debounceMs, wechatDebounceMs, wechatCooldownMs,
     )
 
     constructor(
@@ -101,22 +87,10 @@ internal class RootBankNotificationWatcher private constructor(
         wechatCooldownMs: Long = WECHAT_COOLDOWN_MS,
         ingestNotification: (suspend (ParsedBankNotification, () -> Boolean) -> Unit)? = null,
     ) : this(
-        settingsProvider = host::settingsSnapshot,
-        diagnostics = host.diagnostics,
-        manualDebugRecorderProvider = { host.manualDebugRecorder },
-        scope = scope,
-        shouldStayActive = shouldStayActive,
-        isDatabaseAvailable = { host.isDatabaseAvailable },
-        ingestNotificationWithAck = if (ingestNotification != null) {
-            { parsed, allowed -> ingestNotification(parsed, allowed); true }
-        } else {
-            defaultIngestWithAck(host)
-        },
-        shell = shell,
-        nowWallMs = nowWallMs,
-        debounceMs = debounceMs,
-        wechatDebounceMs = wechatDebounceMs,
-        wechatCooldownMs = wechatCooldownMs,
+        host::settingsSnapshot, host.diagnostics, { host.manualDebugRecorder }, scope, shouldStayActive,
+        { host.isDatabaseAvailable },
+        ingestNotification?.let { fn -> { parsed, allowed -> fn(parsed, allowed); true } } ?: defaultIngestWithAck(host),
+        shell, nowWallMs, debounceMs, wechatDebounceMs, wechatCooldownMs,
     )
 
     private class PackageWorkerState {
@@ -129,13 +103,23 @@ internal class RootBankNotificationWatcher private constructor(
     private val packageStates = HashMap<String, PackageWorkerState>()
     private val inspectMutexByPkg = ConcurrentHashMap<String, Mutex>()
     private val lastInspectWallByPkg = ConcurrentHashMap<String, Long>()
-    private val seenLock = Any()
-    private val seenKeys = object : LinkedHashMap<String, Long>(MAX_SEEN_KEYS, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
-            size > MAX_SEEN_KEYS
+    private val lineTracker = FoldedNotificationLineTracker(watcherStartedAtMs = nowWallMs())
+
+    fun seedActiveBaseline(records: List<ActiveNotificationRecord>) {
+        lineTracker.seedBaseline(records)
     }
 
+    internal fun trackedNotificationCount(): Int = lineTracker.trackedCount()
+
     fun onNotificationEvent(event: RootNotificationEvent) {
+        if (event.isCancelAll) {
+            lineTracker.onCancelAll(event.userId.takeIf { it >= 0 }, event.packageName.takeIf { it.isNotBlank() })
+            return
+        }
+        if (event.isCancel) {
+            lineTracker.onCancel(event.userId, event.packageName, event.notificationId)
+            return
+        }
         if (!isPackageAllowed(event.packageName)) return
 
         val isWechat = event.packageName == PaymentApps.WECHAT
@@ -273,6 +257,7 @@ internal class RootBankNotificationWatcher private constructor(
             wechatPaymentKeywordFilter = isWechat,
             ecommerceRefundKeywordFilter = isEcommerce,
         )
+        val scanGen = lineTracker.beginScan()
         val dumpRes = shell.run(command = cmd, timeoutMs = DUMP_TIMEOUT_MS)
         currentCoroutineContext().ensureActive()
         val elapsedMs = (nowWallMs() - startMs).coerceAtLeast(0L)
@@ -298,29 +283,53 @@ internal class RootBankNotificationWatcher private constructor(
         }
 
         val dumpText = dumpRes.stdout
-        if (dumpText.isBlank()) return
+        if (dumpText.isBlank()) {
+            // Blank stdout with stderr indicates a degraded command; never clear tracked state.
+            if (dumpRes.stderr.isBlank()) {
+                lineTracker.reconcilePackage(packageName, emptySet())
+            }
+            return
+        }
         val records = RootNotificationDumpParser.parseActiveNotifications(dumpText, packageName)
+        if (records.isEmpty()) {
+            if (RootNotificationDumpParser.hasValidDumpHeader(dumpText)) {
+                lineTracker.reconcilePackage(packageName, emptySet())
+            }
+            return
+        }
+
+        val activeKeys = HashSet<ActiveNotificationKey>(records.size)
+        for (record in records) {
+            activeKeys.add(ActiveNotificationKey.from(record))
+        }
+        lineTracker.reconcilePackage(packageName, activeKeys)
         val now = nowWallMs()
 
         for (record in records) {
+            val bodies = record.expandedBodies()
+            if (bodies.isEmpty()) continue
             if (record.postTimeMs > 0L && (now - record.postTimeMs) > FRESH_NOTIFICATION_WINDOW_MS) {
+                lineTracker.seedStaleRecord(record, bodies, scanGen)
                 continue
             }
-            for (body in record.expandedBodies()) {
+            val plan = lineTracker.planDelta(record, bodies, scanGen)
+            if (plan.deltaLines.isEmpty()) {
+                plan.commitNoDeltaIfNeeded()
+                continue
+            }
+            for (delta in plan.deltaLines) {
                 currentCoroutineContext().ensureActive()
                 if (!isPackageAllowed(packageName)) return
 
-                val seenFingerprint = "${record.packageName}|${record.postTimeMs}|${record.title}|$body"
-                if (isSeen(seenFingerprint)) continue
-
+                val body = delta.body
                 val result = BankNotificationParser.parse(
                     packageName = record.packageName,
                     title = record.title,
                     body = body,
                     postedAtMs = record.postTimeMs.takeIf { it > 0L } ?: now,
                 )
-                val parsed = result.parsed
-                if (parsed == null) {
+                val baseParsed = result.parsed
+                if (baseParsed == null) {
                     if (!isWechat && !isEcommerce) {
                         recordDebugNotificationParse(
                             recorder = manualDebugRecorderProvider(),
@@ -331,8 +340,12 @@ internal class RootBankNotificationWatcher private constructor(
                             durationMs = elapsedMs,
                         )
                     }
-                    markSeen(seenFingerprint, now)
+                    plan.commitLine(delta)
                     continue
+                }
+
+                val parsed = baseParsed.disambiguateFoldedOccurrence(delta.occurrenceInNotification).let { c ->
+                    if (delta.uncertainColdHistory && !c.timeExplicit) c.copy(requireReview = true) else c
                 }
 
                 diagnostics.recordEvent(
@@ -371,7 +384,7 @@ internal class RootBankNotificationWatcher private constructor(
                     false
                 }
                 if (ingested && isDatabaseAvailable()) {
-                    markSeen(seenFingerprint, now)
+                    plan.commitLine(delta)
                 }
             }
         }
@@ -396,16 +409,6 @@ internal class RootBankNotificationWatcher private constructor(
         return debounceMs.coerceAtLeast(0L)
     }
 
-    private fun isSeen(key: String): Boolean = synchronized(seenLock) {
-        seenKeys[key] != null
-    }
-
-    private fun markSeen(key: String, now: Long) {
-        synchronized(seenLock) {
-            seenKeys[key] = now
-        }
-    }
-
     companion object {
         private const val DEBOUNCE_MS = 280L
         private const val WECHAT_DEBOUNCE_MS = 1_500L
@@ -414,7 +417,6 @@ internal class RootBankNotificationWatcher private constructor(
         private const val ECOMMERCE_COOLDOWN_MS = 2_000L
         private const val DUMP_TIMEOUT_MS = 3_500L
         private const val FRESH_NOTIFICATION_WINDOW_MS = 5 * 60_000L
-        private const val MAX_SEEN_KEYS = 256
 
         private fun defaultIngestWithAck(
             host: CaptureRuntimeHost,
