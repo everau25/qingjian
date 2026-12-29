@@ -63,20 +63,23 @@ class BackupRestoreUseCase(
     private val clearRecognitionTasks: (suspend () -> Unit)? = null,
     private val clearTrashedTransactions: (suspend () -> Unit)? = null,
 ) {
+    /** Reads all 9 backup tables inside a single transaction; validates and encodes strictly outside. */
     suspend fun exportSnapshot(appVersion: String = ""): QingJianBackupSnapshot {
-        val snapshot = BackupSnapshotMapper.toSnapshot(
-            nowMs = clock.nowMillis(),
-            appVersion = appVersion,
-            ledgers = ledgerRepo.getAll(),
-            accounts = accountRepo.getAll(includeArchived = true),
-            categories = categoryRepo.getAll(includeArchived = true),
-            channelDefaults = channelDefaultRepo.getAll(),
-            budgets = budgetRepo.getAll(),
-            recurringRules = recurringRepo.getAll(),
-            merchantRules = merchantRuleRepo?.getAll().orEmpty(),
-            transactions = txRepo.getAll(),
-            identitiesByTxId = identityRepo.getAllGroupedByTransactionId(),
-        )
+        val snapshot = txRunner.inTransaction {
+            BackupSnapshotMapper.toSnapshot(
+                nowMs = clock.nowMillis(),
+                appVersion = appVersion,
+                ledgers = ledgerRepo.getAll(),
+                accounts = accountRepo.getAll(includeArchived = true),
+                categories = categoryRepo.getAll(includeArchived = true),
+                channelDefaults = channelDefaultRepo.getAll(),
+                budgets = budgetRepo.getAll(),
+                recurringRules = recurringRepo.getAll(),
+                merchantRules = merchantRuleRepo?.getAll().orEmpty(),
+                transactions = txRepo.getAll(),
+                identitiesByTxId = identityRepo.getAllGroupedByTransactionId(),
+            )
+        }
         PlainBackupCodec.validateSnapshot(snapshot)
         return snapshot
     }
