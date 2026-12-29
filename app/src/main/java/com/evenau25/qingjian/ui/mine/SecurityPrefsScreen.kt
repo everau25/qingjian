@@ -48,6 +48,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.evenau25.qingjian.QingJianApp
 import com.evenau25.qingjian.data.prefs.WeekStartDay
 import com.evenau25.qingjian.domain.usecase.PinVerifyResult
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import com.evenau25.qingjian.ui.components.CleanTopBar
 import com.evenau25.qingjian.ui.components.GlyphBadge
 import com.evenau25.qingjian.ui.components.PaperCard
@@ -66,11 +67,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
-
-private data class PendingSecurityReauth(
-    val action: SecuritySensitiveAction,
-    val allowBiometric: Boolean,
-)
 
 /** Appearance, cold-start/background Biometric/PIN lock, calendar week start, and privacy mask settings. */
 @Composable
@@ -103,7 +99,9 @@ fun SecurityPrefsScreen(
     fun refreshBioReady(): Boolean = canUseBiometric().also { bioReady = it }
 
     LaunchedEffect(lockRepo) {
-        hasPin = lockRepo?.let { withContext(Dispatchers.IO) { it.hasPin() } } ?: false
+        hasPin = lockRepo?.let { repo ->
+            runSuspendCatching { withContext(Dispatchers.IO) { repo.hasPin() } }.getOrDefault(hasPin)
+        } ?: false
         refreshBioReady()
     }
 
@@ -128,13 +126,13 @@ fun SecurityPrefsScreen(
     fun executeVerifiedAction(action: SecuritySensitiveAction) {
         when (action) {
             SecuritySensitiveAction.DISABLE_LOCK -> {
-                val job = persistSecurityChangeInScope(app.applicationScope) {
+                val op = persistSecurityChangeCheckedInScope(app.applicationScope) {
                     lockRepo?.setLockEnabled(false)
                     lockUseCase?.unlockWithBiometric()
                 }
                 scope.launch {
-                    job.join()
-                    snackbar.showSnackbar("已关闭应用锁")
+                    val msg = if (op.await().isSuccess) "已关闭应用锁" else MSG_LOCK_STORAGE_ERROR
+                    snackbar.showSnackbar(msg)
                 }
             }
             SecuritySensitiveAction.SET_PIN,
@@ -146,7 +144,7 @@ fun SecurityPrefsScreen(
             SecuritySensitiveAction.CLEAR_PIN -> {
                 val liveBio = refreshBioReady()
                 val disabledLock = AtomicBoolean(false)
-                val job = persistSecurityChangeInScope(app.applicationScope) {
+                val op = persistSecurityChangeCheckedInScope(app.applicationScope) {
                     val liveLockEnabled = lockRepo?.isLockEnabled() ?: prefs.biometricLockEnabled
                     val disableLock = shouldDisableLockOnClearPin(liveLockEnabled, liveBio)
                     lockRepo?.clearPin()
@@ -157,11 +155,12 @@ fun SecurityPrefsScreen(
                     }
                 }
                 scope.launch {
-                    job.join()
-                    hasPin = false
-                    snackbar.showSnackbar(
-                        if (disabledLock.get()) "已清除 PIN 码，应用锁已同步关闭" else "已清除 PIN 码",
-                    )
+                    if (op.await().isSuccess) {
+                        hasPin = false
+                        snackbar.showSnackbar(if (disabledLock.get()) "已清除 PIN 码，应用锁已同步关闭" else "已清除 PIN 码")
+                    } else {
+                        snackbar.showSnackbar(MSG_LOCK_STORAGE_ERROR)
+                    }
                 }
             }
         }
@@ -174,27 +173,35 @@ fun SecurityPrefsScreen(
             SecuritySensitiveAction.CHANGE_PIN -> "验证身份以修改备用 PIN 码"
             SecuritySensitiveAction.CLEAR_PIN -> "验证身份以清除备用 PIN 码"
         }
+        val attemptGen = lockUseCase?.currentLockGeneration()
         onLaunchBiometric("验证当前凭证", subtitle, {
             scope.launch {
-                if (currentAppLocked) return@launch
-                val res = if (lockUseCase != null) {
-                    val liveLockEnabled = lockRepo?.let { withContext(Dispatchers.IO) { it.isLockEnabled() } }
-                        ?: prefs.biometricLockEnabled
+                if (currentAppLocked || (attemptGen != null && lockUseCase?.currentLockGeneration() != attemptGen)) return@launch
+                val res = if (lockUseCase != null && attemptGen != null) {
+                    val liveLockEnabled = lockRepo?.let { repo ->
+                        runSuspendCatching { withContext(Dispatchers.IO) { repo.isLockEnabled() } }
+                            .getOrElse { onError(MSG_LOCK_STORAGE_ERROR); return@launch }
+                    } ?: prefs.biometricLockEnabled
                     if (liveLockEnabled) {
-                        withContext(Dispatchers.IO) { lockUseCase.unlockWithBiometric() }
+                        withContext(Dispatchers.IO) { lockUseCase.unlockWithBiometric(attemptGen) }
                     } else {
                         null
                     }
                 } else {
                     null
                 }
-                if (currentAppLocked) return@launch
-                if (res is PinVerifyResult.LockedOut) {
-                    val sec = ((res.state.remainingLockoutMs + 999L) / 1_000L).coerceAtLeast(1L)
-                    onError("输错次数过多，请 ${sec}s 后重试")
-                } else {
-                    pendingReauth = null
-                    executeVerifiedAction(action)
+                if (currentAppLocked || (attemptGen != null && lockUseCase?.currentLockGeneration() != attemptGen)) return@launch
+                when (res) {
+                    is PinVerifyResult.LockedOut -> {
+                        val sec = ((res.state.remainingLockoutMs + 999L) / 1_000L).coerceAtLeast(1L)
+                        onError("输错次数过多，请 ${sec}s 后重试")
+                    }
+                    is PinVerifyResult.StorageError -> onError(MSG_LOCK_STORAGE_ERROR)
+                    is PinVerifyResult.Stale -> return@launch
+                    else -> {
+                        pendingReauth = null
+                        executeVerifiedAction(action)
+                    }
                 }
             }
         }, { err -> if (!err.isNullOrBlank()) onError(err) })
@@ -205,11 +212,8 @@ fun SecurityPrefsScreen(
         reauthRequestInFlight = true
         scope.launch {
             try {
-                val (liveLockEnabled, liveHasPin) = if (lockRepo != null) {
-                    withContext(Dispatchers.IO) { lockRepo.isLockEnabled() to lockRepo.hasPin() }
-                } else {
-                    prefs.biometricLockEnabled to hasPin
-                }
+                val (liveLockEnabled, liveHasPin) = readLiveLockFlagsSafely(lockRepo, prefs.biometricLockEnabled, hasPin)
+                    .getOrElse { snackbar.showSnackbar(MSG_LOCK_STORAGE_ERROR); return@launch }
                 hasPin = liveHasPin
                 if (currentAppLocked) return@launch
                 val effectiveAction = resolveEffectiveSecurityAction(action, liveHasPin)
@@ -217,12 +221,13 @@ fun SecurityPrefsScreen(
                 when (planSecuritySensitiveAction(effectiveAction, liveLockEnabled, liveHasPin, liveBio)) {
                     SecurityReauthActionPlan.EXECUTE_DIRECTLY -> executeVerifiedAction(effectiveAction)
                     SecurityReauthActionPlan.DISABLE_LOCK_NO_CREDENTIAL -> {
-                        val job = persistSecurityChangeInScope(app.applicationScope) {
+                        val op = persistSecurityChangeCheckedInScope(app.applicationScope) {
                             lockRepo?.setLockEnabled(false)
                             lockUseCase?.unlockWithBiometric()
                         }
-                        job.join()
-                        snackbar.showSnackbar("未检测到可用凭证，已安全关闭应用锁")
+                        snackbar.showSnackbar(
+                            if (op.await().isSuccess) "未检测到可用凭证，已安全关闭应用锁" else MSG_LOCK_STORAGE_ERROR,
+                        )
                     }
                     SecurityReauthActionPlan.BLOCK_NO_CREDENTIAL -> {
                         snackbar.showSnackbar("未检测到可用生物识别凭证，请先恢复系统锁屏或关闭应用锁后再操作")
@@ -315,11 +320,8 @@ fun SecurityPrefsScreen(
                                     onCheckedChange = { enable ->
                                         if (enable) {
                                             scope.launch {
-                                                val (liveLockEnabled, liveHasPin) = if (lockRepo != null) {
-                                                    withContext(Dispatchers.IO) { lockRepo.isLockEnabled() to lockRepo.hasPin() }
-                                                } else {
-                                                    prefs.biometricLockEnabled to hasPin
-                                                }
+                                                val (liveLockEnabled, liveHasPin) = readLiveLockFlagsSafely(lockRepo, prefs.biometricLockEnabled, hasPin)
+                                                    .getOrElse { snackbar.showSnackbar(MSG_LOCK_STORAGE_ERROR); return@launch }
                                                 hasPin = liveHasPin
                                                 if (liveLockEnabled || currentAppLocked) return@launch
                                                 val liveBio = refreshBioReady()
@@ -328,14 +330,11 @@ fun SecurityPrefsScreen(
                                                     showPinDialog = true
                                                 } else {
                                                     val lockGen = lockUseCase?.currentLockGeneration()
-                                                    val job = persistSecurityChangeInScope(app.applicationScope) {
+                                                    val op = persistSecurityChangeCheckedInScope(app.applicationScope) {
                                                         lockRepo?.setLockEnabled(true)
-                                                        if (lockGen != null) {
-                                                            lockUseCase.markSessionUnlockedOnEnable(lockGen)
-                                                        }
+                                                        if (lockGen != null) lockUseCase.markSessionUnlockedOnEnable(lockGen)
                                                     }
-                                                    job.join()
-                                                    snackbar.showSnackbar("已开启应用锁")
+                                                    snackbar.showSnackbar(if (op.await().isSuccess) "已开启应用锁" else MSG_LOCK_STORAGE_ERROR)
                                                 }
                                             }
                                         } else {
@@ -413,22 +412,31 @@ fun SecurityPrefsScreen(
                 action = req.action,
                 allowBiometric = req.allowBiometric,
                 onVerifyPin = { entered, onResult ->
+                    val attemptGen = lockUseCase?.currentLockGeneration()
                     scope.launch {
+                        var staleAttempt = false
                         val err = withContext(Dispatchers.IO) {
-                            if (prefs.biometricLockEnabled && lockUseCase != null) {
-                                when (val res = lockUseCase.verifyPin(entered, relockOnFailure = false)) {
+                            if (prefs.biometricLockEnabled && lockUseCase != null && attemptGen != null) {
+                                when (val res = lockUseCase.verifyPin(entered, relockOnFailure = false, expectedLockGeneration = attemptGen)) {
                                     is PinVerifyResult.Unlocked -> null
                                     is PinVerifyResult.WrongPin -> "PIN 码错误，还可重试 ${res.remainingAttempts} 次"
                                     is PinVerifyResult.LockedOut -> {
                                         val sec = ((res.state.remainingLockoutMs + 999L) / 1_000L).coerceAtLeast(1L)
                                         "输错次数过多，请 ${sec}s 后重试"
                                     }
+                                    is PinVerifyResult.StorageError -> MSG_LOCK_STORAGE_ERROR
+                                    is PinVerifyResult.Stale -> { staleAttempt = true; null }
                                 }
                             } else {
-                                if (lockRepo?.verifyPin(entered) == true) null else "当前 PIN 码错误，请重试"
+                                runSuspendCatching { lockRepo?.verifyPin(entered) == true }.fold(
+                                    onSuccess = { ok -> if (ok) null else "当前 PIN 码错误，请重试" },
+                                    onFailure = { MSG_LOCK_STORAGE_ERROR },
+                                )
                             }
                         }
-                        if (currentAppLocked) return@launch
+                        if (staleAttempt || currentAppLocked || (attemptGen != null && lockUseCase?.currentLockGeneration() != attemptGen)) {
+                            return@launch
+                        }
                         if (err == null) {
                             pendingReauth = null
                             executeVerifiedAction(req.action)
@@ -451,7 +459,7 @@ fun SecurityPrefsScreen(
                 enableLockAfterPin = false
                 showPinDialog = false
                 val lockGen = lockUseCase?.currentLockGeneration()
-                val writeJob = persistSecurityChangeInScope(app.applicationScope) {
+                val op = persistSecurityChangeCheckedInScope(app.applicationScope) {
                     val liveLockEnabled = lockRepo?.isLockEnabled() ?: prefs.biometricLockEnabled
                     val enableLock = shouldEnableAfterPin || liveLockEnabled
                     lockRepo?.setPin(newPin, enableLock = enableLock)
@@ -460,11 +468,12 @@ fun SecurityPrefsScreen(
                     }
                 }
                 scope.launch {
-                    writeJob.join()
-                    hasPin = true
-                    snackbar.showSnackbar(
-                        if (shouldEnableAfterPin) "PIN 码已保存并开启应用锁" else "PIN 码已安全保存",
-                    )
+                    if (op.await().isSuccess) {
+                        hasPin = true
+                        snackbar.showSnackbar(if (shouldEnableAfterPin) "PIN 码已保存并开启应用锁" else "PIN 码已安全保存")
+                    } else {
+                        snackbar.showSnackbar(MSG_LOCK_STORAGE_ERROR)
+                    }
                 }
             },
             onDismiss = {

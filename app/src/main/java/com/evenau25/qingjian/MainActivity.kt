@@ -12,6 +12,7 @@ import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.Looper
 import android.os.PowerManager
 import android.view.Window
 import android.view.WindowManager
@@ -23,6 +24,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.evenau25.qingjian.capture.CaptureRuntimeHost
@@ -111,6 +113,20 @@ internal fun resolveDeepLinkFromExtras(
     else -> null
 }
 
+/** Returns `true` only when a BiometricPrompt success callback belongs to the active, uncanceled, non-stale prompt. */
+internal fun shouldDeliverBiometricSuccess(
+    isCurrentSignal: Boolean,
+    isSignalCanceled: Boolean,
+    promptAuthGeneration: Long,
+    currentAuthGeneration: Long,
+    isFinishing: Boolean,
+    isDestroyed: Boolean,
+): Boolean = isCurrentSignal &&
+    !isSignalCanceled &&
+    promptAuthGeneration == currentAuthGeneration &&
+    !isFinishing &&
+    !isDestroyed
+
 /**
  * Single [ComponentActivity] host (no `FragmentActivity` or `androidx.biometric`).
  * Drives edge-to-edge system bar luminance strictly from [resolveIsAppDark], routes deep-link
@@ -122,6 +138,8 @@ class MainActivity : ComponentActivity() {
     private val deepLinkSeq = AtomicLong(0L)
     private val pendingDeepLink = MutableStateFlow<AppDeepLink?>(null)
     private var activePromptSignal: CancellationSignal? = null
+    private var activePromptAuthGen: Long = -1L
+    private val authInvalidationListener: (Long) -> Unit = ::cancelStaleBiometricPrompt
 
     private val qingJianApp: QingJianApp
         get() = application as QingJianApp
@@ -129,6 +147,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        qingJianApp.relockTracker.addAuthInvalidationListener(authInvalidationListener)
         syncSecureWindowFlag(qingJianApp.preferencesRepository.current.biometricLockEnabled)
         if (savedInstanceState == null) {
             if (shouldDispatchLaunchIntent(hasSavedInstanceState = false, intentFlags = intent?.flags ?: 0)) {
@@ -285,9 +304,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        val app = qingJianApp
+        app.relockTracker.removeAuthInvalidationListener(authInvalidationListener)
         activePromptSignal?.cancel()
         activePromptSignal = null
-        val app = qingJianApp
+        activePromptAuthGen = -1L
         app.onMainActivityPaused(activityInstanceId)
         app.relockTracker.onActivityDestroy(
             isFinishing = isFinishing,
@@ -298,10 +319,27 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun cancelStaleBiometricPrompt(invalidatedGen: Long) {
+        val cancelAction = {
+            val signal = activePromptSignal
+            if (signal != null && activePromptAuthGen < invalidatedGen) {
+                activePromptSignal = null
+                activePromptAuthGen = -1L
+                signal.cancel()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cancelAction()
+        } else {
+            mainExecutor.execute(cancelAction)
+        }
+    }
+
     private fun relockOnNonConfigFinish() {
         if (!isChangingConfigurations) {
             activePromptSignal?.cancel()
             activePromptSignal = null
+            activePromptAuthGen = -1L
         }
         val app = qingJianApp
         app.relockTracker.onActivityFinish(
@@ -377,7 +415,7 @@ class MainActivity : ComponentActivity() {
         onSuccess: () -> Unit,
         onFailure: (String?) -> Unit,
     ) {
-        if (isFinishing || isDestroyed) {
+        if (isFinishing || isDestroyed || !isScreenInteractive() || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             onFailure(null)
             return
         }
@@ -387,7 +425,11 @@ class MainActivity : ComponentActivity() {
             return
         }
         activePromptSignal?.cancel()
-        val signal = CancellationSignal().also { activePromptSignal = it }
+        val promptGen = qingJianApp.relockTracker.currentAuthGeneration()
+        val signal = CancellationSignal().also {
+            activePromptSignal = it
+            activePromptAuthGen = promptGen
+        }
         val prompt = BiometricPrompt.Builder(this)
             .setTitle(title)
             .setSubtitle(subtitle)
@@ -398,14 +440,32 @@ class MainActivity : ComponentActivity() {
             mainExecutor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    activePromptSignal = null
-                    if (!isFinishing && !isDestroyed) {
+                    val isCurrent = activePromptSignal === signal
+                    val canceled = signal.isCanceled
+                    if (isCurrent) {
+                        activePromptSignal = null
+                        activePromptAuthGen = -1L
+                    }
+                    if (shouldDeliverBiometricSuccess(
+                            isCurrentSignal = isCurrent,
+                            isSignalCanceled = canceled,
+                            promptAuthGeneration = promptGen,
+                            currentAuthGeneration = qingJianApp.relockTracker.currentAuthGeneration(),
+                            isFinishing = isFinishing,
+                            isDestroyed = isDestroyed,
+                        )
+                    ) {
                         onSuccess()
                     }
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    activePromptSignal = null
+                    val isCurrent = activePromptSignal === signal
+                    if (isCurrent) {
+                        activePromptSignal = null
+                        activePromptAuthGen = -1L
+                    }
+                    if (!isCurrent) return
                     val userCancelled = errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
                         errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED
                     onFailure(if (userCancelled) null else errString.toString())

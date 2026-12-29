@@ -40,15 +40,25 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.data.prefs.ThemeMode
+import com.evenau25.qingjian.data.repo.DataStoreAppLockRepository
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 import com.evenau25.qingjian.ui.lock.LocalAppLocked
 import com.evenau25.qingjian.ui.theme.JadePalette
 import com.evenau25.qingjian.ui.theme.JadeRadii
 import com.evenau25.qingjian.ui.theme.LocalJadeColors
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal data class PendingSecurityReauth(
+    val action: SecuritySensitiveAction,
+    val allowBiometric: Boolean,
+)
 
 internal enum class SecuritySensitiveAction { DISABLE_LOCK, SET_PIN, CHANGE_PIN, CLEAR_PIN }
 
@@ -128,11 +138,33 @@ internal fun shouldDisableLockOnClearPin(lockEnabled: Boolean, liveCanUseBiometr
 internal fun canEnableLockDirectly(hasPin: Boolean, liveCanUseBiometric: Boolean): Boolean =
     hasPin
 
+internal const val MSG_LOCK_STORAGE_ERROR: String = "应用锁配置读写失败，请稍后重试"
+
 internal fun persistSecurityChangeInScope(
     scope: CoroutineScope,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     block: suspend () -> Unit,
 ): Job = scope.launch(dispatcher) { block() }
+
+internal suspend fun readLiveLockFlagsSafely(
+    lockRepo: DataStoreAppLockRepository?,
+    fallbackEnabled: Boolean,
+    fallbackHasPin: Boolean,
+): Result<Pair<Boolean, Boolean>> = if (lockRepo == null) {
+    Result.success(fallbackEnabled to fallbackHasPin)
+} else {
+    runSuspendCatching {
+        withContext(Dispatchers.IO) { lockRepo.readSnapshot() }.let { it.isEnabled to it.hasPin }
+    }
+}
+
+internal fun persistSecurityChangeCheckedInScope(
+    scope: CoroutineScope,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    block: suspend () -> Unit,
+): Deferred<Result<Unit>> = scope.async(dispatcher) {
+    runSuspendCatching { block() }
+}
 
 @Composable
 internal fun VerifyCredentialDialog(

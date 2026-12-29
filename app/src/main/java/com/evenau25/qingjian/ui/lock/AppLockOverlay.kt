@@ -99,6 +99,7 @@ fun AppLockOverlay(
     onRecoverNoCredential: () -> Unit = {},
     errorSeq: Long = 0L,
     isVerifying: Boolean = false,
+    autoBiometricKey: Long = 0L,
 ) {
     val jade = LocalJadeColors.current
     val haptic = LocalHapticFeedback.current
@@ -128,7 +129,7 @@ fun AppLockOverlay(
         }
     }
 
-    LaunchedEffect(canUseBiometric, lockState.isLockedOut) {
+    LaunchedEffect(canUseBiometric, lockState.isLockedOut, autoBiometricKey) {
         if (canUseBiometric && !lockState.isLockedOut) {
             onRequestBiometric()
         }

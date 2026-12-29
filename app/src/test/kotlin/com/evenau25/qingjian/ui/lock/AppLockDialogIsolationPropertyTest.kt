@@ -60,7 +60,10 @@ class AppLockDialogIsolationPropertyTest {
             val clearSensitive = shouldClearSensitiveSecurityDialogs(locked)
 
             when (gate) {
-                AppLockUiGate.LOADING_MASK, AppLockUiGate.LOCKED -> {
+                AppLockUiGate.LOADING_MASK,
+                AppLockUiGate.LOCKED,
+                AppLockUiGate.CONFIG_ERROR,
+                -> {
                     locked.shouldBeTrue()
                     showLockDialog.shouldBeTrue()
                     showInAppModal.shouldBeFalse()
@@ -193,8 +196,17 @@ class AppLockDialogIsolationPropertyTest {
         val dialogHostText = File(uiDir, "lock/AppLockDialogHost.kt").readText(Charsets.UTF_8)
         dialogHostText shouldContain "AppLockUiGate.LOADING_MASK"
         dialogHostText shouldContain "AppLockUiGate.LOCKED"
+        dialogHostText shouldContain "AppLockUiGate.CONFIG_ERROR"
         dialogHostText shouldContain "Dialog("
         dialogHostText shouldContain "AppLockDialogProperties"
+
+        val configErrorOverlayText = File(uiDir, "lock/AppLockConfigErrorOverlay.kt").readText(Charsets.UTF_8)
+        configErrorOverlayText shouldContain "resolveAppLockConfigErrorMode"
+        configErrorOverlayText.contains("LocalContext").shouldBeFalse()
+        MODAL_CALL_REGEX.containsMatchIn(configErrorOverlayText).shouldBeFalse()
+        Regex("""\b(TextField|OutlinedTextField|BasicTextField|EditText)\b""")
+            .containsMatchIn(configErrorOverlayText)
+            .shouldBeFalse()
 
         // BiometricPrompt must remain bound directly to MainActivity (`this`), never Dialog's LocalContext.
         val mainActivityText = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/MainActivity.kt")

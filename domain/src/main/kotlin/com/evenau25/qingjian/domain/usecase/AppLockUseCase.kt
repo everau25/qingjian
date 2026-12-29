@@ -7,138 +7,45 @@
 package com.evenau25.qingjian.domain.usecase
 
 import com.evenau25.qingjian.domain.model.AppLockState
+import com.evenau25.qingjian.domain.model.AppLockStorageException
+import com.evenau25.qingjian.domain.model.AppLockStorageFailureKind
 import com.evenau25.qingjian.domain.port.AppLockRepositoryPort
 import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.SystemClockPort
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.atomic.AtomicLong
+import java.io.IOException
 
 /** Outcome of a single PIN or biometric verification attempt. */
 sealed class PinVerifyResult {
     data class Unlocked(val state: AppLockState) : PinVerifyResult()
     data class WrongPin(val state: AppLockState, val remainingAttempts: Int) : PinVerifyResult()
     data class LockedOut(val state: AppLockState) : PinVerifyResult()
+    data class StorageError(
+        val state: AppLockState,
+        val failure: AppLockStorageFailureKind,
+    ) : PinVerifyResult()
+    data class Stale(val state: AppLockState) : PinVerifyResult()
 }
 
-/**
- * Pure, side-effect-free PIN/lockout transition rules:
- * - Failures `1..4` allow immediate retry (`lockoutUntilMs == 0L`).
- * - The 5th consecutive failure locks for exact `30_000L` ms (`nowMs + 30_000L`).
- * - Attempts while `nowMs < lockoutUntilMs` are rejected without extending the lockout window.
- * - Any valid attempt once unlocked/expired resets `failedAttempts` to `0`.
- */
-object AppLockPolicy {
-    const val MAX_FAILED_ATTEMPTS: Int = 5
-    const val LOCKOUT_DURATION_MS: Long = 30_000L
-
-    data class Transition(
-        val nextFailedAttempts: Int,
-        val nextLockoutUntilMs: Long,
-        val unlocked: Boolean,
-        val lockedOut: Boolean,
-        val remainingAttempts: Int,
-        val remainingLockoutMs: Long,
-    )
-
-    fun evaluateAttempt(
-        currentFailedAttempts: Int,
-        currentLockoutUntilMs: Long,
-        pinMatches: Boolean,
-        nowMs: Long,
-        maxAttempts: Int = MAX_FAILED_ATTEMPTS,
-        lockoutDurationMs: Long = LOCKOUT_DURATION_MS,
-    ): Transition {
-        require(maxAttempts >= 1) { "maxAttempts 必须大于等于 1" }
-        require(lockoutDurationMs >= 0L) { "lockoutDurationMs 不可为负" }
-
-        if (currentLockoutUntilMs > nowMs) {
-            return Transition(
-                nextFailedAttempts = currentFailedAttempts.coerceAtLeast(maxAttempts),
-                nextLockoutUntilMs = currentLockoutUntilMs,
-                unlocked = false,
-                lockedOut = true,
-                remainingAttempts = 0,
-                remainingLockoutMs = currentLockoutUntilMs - nowMs,
-            )
-        }
-
-        val effectivePrior = if (currentLockoutUntilMs > 0L && currentFailedAttempts >= maxAttempts) {
-            0
-        } else {
-            currentFailedAttempts.coerceIn(0, maxAttempts)
-        }
-
-        if (pinMatches) {
-            return Transition(
-                nextFailedAttempts = 0,
-                nextLockoutUntilMs = 0L,
-                unlocked = true,
-                lockedOut = false,
-                remainingAttempts = maxAttempts,
-                remainingLockoutMs = 0L,
-            )
-        }
-
-        val nextFailed = effectivePrior + 1
-        return if (nextFailed >= maxAttempts) {
-            val until = nowMs + lockoutDurationMs
-            Transition(
-                nextFailedAttempts = maxAttempts,
-                nextLockoutUntilMs = until,
-                unlocked = false,
-                lockedOut = true,
-                remainingAttempts = 0,
-                remainingLockoutMs = lockoutDurationMs,
-            )
-        } else {
-            Transition(
-                nextFailedAttempts = nextFailed,
-                nextLockoutUntilMs = 0L,
-                unlocked = false,
-                lockedOut = false,
-                remainingAttempts = maxAttempts - nextFailed,
-                remainingLockoutMs = 0L,
-            )
-        }
-    }
-
-    /**
-     * Resolves tamper-resistant remaining lockout duration:
-     * - Prefers the in-process monotonic deadline (`elapsedRealtimeMs`) so wall-clock forward jumps
-     *   cannot bypass lockout and backward rollbacks cannot extend lockout beyond [lockoutDurationMs].
-     * - Across cold restarts within the same boot, prefers persisted monotonic `storedElapsedUntilMs`.
-     * - Falls back to wall-clock bounded to `[0, lockoutDurationMs]` after a reboot or for legacy storage.
-     */
-    fun resolveRemainingLockoutMs(
-        storedWallUntilMs: Long,
-        storedElapsedUntilMs: Long,
-        inMemoryElapsedUntilMs: Long,
-        nowWallMs: Long,
-        nowElapsedMs: Long,
-        lockoutDurationMs: Long = LOCKOUT_DURATION_MS,
-    ): Long {
-        require(lockoutDurationMs >= 0L) { "lockoutDurationMs 不可为负" }
-        if (inMemoryElapsedUntilMs > 0L) {
-            return (inMemoryElapsedUntilMs - nowElapsedMs).coerceIn(0L, lockoutDurationMs)
-        }
-        if (storedElapsedUntilMs > 0L) {
-            val elapsedRem = storedElapsedUntilMs - nowElapsedMs
-            if (elapsedRem <= lockoutDurationMs) {
-                return elapsedRem.coerceAtLeast(0L)
-            }
-        }
-        if (storedWallUntilMs > 0L) {
-            return (storedWallUntilMs - nowWallMs).coerceIn(0L, lockoutDurationMs)
-        }
-        return 0L
-    }
+/** Outcome of an explicit, protected recovery attempt for corrupted AppLock storage. */
+sealed class CorruptionRecoveryResult {
+    data class Recovered(val state: AppLockState) : CorruptionRecoveryResult()
+    data object RequiresSystemAuth : CorruptionRecoveryResult()
+    data class LockedOut(val state: AppLockState) : CorruptionRecoveryResult()
+    data class NotCorrupted(val state: AppLockState) : CorruptionRecoveryResult()
+    data object StaleGeneration : CorruptionRecoveryResult()
+    data class Failed(
+        val state: AppLockState,
+        val failure: AppLockStorageFailureKind,
+    ) : CorruptionRecoveryResult()
 }
 
 /**
  * Cold-start & background PIN/biometric application lock state machine backed by
  * [AppLockRepositoryPort], serialized via [Mutex], and anchored to [ClockPort.elapsedRealtimeMs]
- * to resist system wall-clock tampering.
+ * to resist system wall-clock tampering. Fails closed whenever persisted lock storage cannot
+ * be read (`IOException` / `CorruptionException`).
  */
 class AppLockUseCase(
     private val repo: AppLockRepositoryPort,
@@ -147,21 +54,39 @@ class AppLockUseCase(
     private val lockoutDurationMs: Long = AppLockPolicy.LOCKOUT_DURATION_MS,
 ) {
     private val verifyMutex = Mutex()
-
-    @Volatile
+    private val sessionLock = Any()
     private var sessionUnlocked: Boolean = false
-
-    private val lockGeneration = AtomicLong(0L)
+    private var lockGeneration: Long = 0L
 
     private var monotonicLockoutUntilMs: Long = 0L
 
-    fun currentLockGeneration(): Long = lockGeneration.get()
+    fun currentLockGeneration(): Long = synchronized(sessionLock) { lockGeneration }
+
+    private fun isSessionUnlocked(): Boolean = synchronized(sessionLock) { sessionUnlocked }
+
+    private fun clearSessionUnlocked() {
+        synchronized(sessionLock) { sessionUnlocked = false }
+    }
+
+    private fun tryUnlockIfGenerationMatches(expectedLockGeneration: Long): Boolean =
+        synchronized(sessionLock) {
+            if (lockGeneration == expectedLockGeneration) {
+                sessionUnlocked = true
+                true
+            } else {
+                false
+            }
+        }
 
     suspend fun currentState(): AppLockState = verifyMutex.withLock { readCurrentStateLocked() }
 
     private suspend fun readCurrentStateLocked(): AppLockState {
-        val enabled = repo.isLockEnabled()
-        if (!enabled) {
+        val snapshot = try {
+            repo.readSnapshot()
+        } catch (error: IOException) {
+            return failClosedStorageState(classifyStorageFailure(error))
+        }
+        if (!snapshot.isEnabled) {
             monotonicLockoutUntilMs = 0L
             return AppLockState(
                 isEnabled = false,
@@ -170,161 +95,208 @@ class AppLockUseCase(
                 lockoutUntilMs = 0L,
                 remainingLockoutMs = 0L,
                 maxAttemptsBeforeLockout = maxAttempts,
+                hasPin = snapshot.hasPin,
             )
         }
         val nowWall = clock.nowMillis()
         val nowElapsed = clock.elapsedRealtimeMs()
-        val storedFailed = repo.getFailedAttempts()
-        val storedWallUntil = repo.getLockoutUntilMs()
-        val storedElapsedUntil = repo.getLockoutUntilElapsedMs()
-        val remainingLockout = resolveAndSyncRemainingLockout(storedWallUntil, storedElapsedUntil, nowWall, nowElapsed)
-        val hadPriorLockout = storedWallUntil > 0L || storedElapsedUntil > 0L
-        val effectiveFailed = if (hadPriorLockout && remainingLockout == 0L && storedFailed >= maxAttempts) {
+        val remainingLockout = resolveAndSyncRemainingLockout(
+            storedWallUntil = snapshot.lockoutUntilMs,
+            storedElapsedUntil = snapshot.lockoutUntilElapsedMs,
+            nowWall = nowWall,
+            nowElapsed = nowElapsed,
+        )
+        val hadPriorLockout = snapshot.lockoutUntilMs > 0L || snapshot.lockoutUntilElapsedMs > 0L
+        val effectiveFailed = if (hadPriorLockout && remainingLockout == 0L && snapshot.failedAttempts >= maxAttempts) {
             0
         } else {
-            storedFailed.coerceIn(0, maxAttempts)
+            snapshot.failedAttempts.coerceIn(0, maxAttempts)
         }
         val effectiveUntilWall = if (remainingLockout > 0L) nowWall + remainingLockout else 0L
         return AppLockState(
             isEnabled = true,
-            isLocked = !sessionUnlocked,
+            isLocked = !isSessionUnlocked(),
             failedAttempts = effectiveFailed,
             lockoutUntilMs = effectiveUntilWall,
             remainingLockoutMs = remainingLockout,
             maxAttemptsBeforeLockout = maxAttempts,
+            hasPin = snapshot.hasPin,
         )
     }
 
     suspend fun verifyPin(
         pin: String,
         relockOnFailure: Boolean = true,
+        expectedLockGeneration: Long = currentLockGeneration(),
     ): PinVerifyResult = verifyMutex.withLock {
-        val enabled = repo.isLockEnabled()
-        if (!enabled) {
-            monotonicLockoutUntilMs = 0L
-            sessionUnlocked = true
-            return@withLock PinVerifyResult.Unlocked(readCurrentStateLocked())
+        if (currentLockGeneration() != expectedLockGeneration) {
+            return@withLock PinVerifyResult.Stale(readCurrentStateLocked())
         }
-        val nowWall = clock.nowMillis()
-        val nowElapsed = clock.elapsedRealtimeMs()
-        val storedFailed = repo.getFailedAttempts()
-        val storedWallUntil = repo.getLockoutUntilMs()
-        val storedElapsedUntil = repo.getLockoutUntilElapsedMs()
-        val remainingLockout = resolveAndSyncRemainingLockout(storedWallUntil, storedElapsedUntil, nowWall, nowElapsed)
-        val hadPriorLockout = storedWallUntil > 0L || storedElapsedUntil > 0L
-        val effectiveFailed = if (hadPriorLockout && remainingLockout == 0L && storedFailed >= maxAttempts) {
-            0
-        } else {
-            storedFailed.coerceIn(0, maxAttempts)
-        }
-        val effectiveUntilWall = if (remainingLockout > 0L) nowWall + remainingLockout else 0L
-
-        // Short-circuit while locked out without invoking PIN verification or extending the timer.
-        val pinMatches = if (remainingLockout > 0L) false else repo.verifyPin(pin)
-        val transition = AppLockPolicy.evaluateAttempt(
-            currentFailedAttempts = effectiveFailed,
-            currentLockoutUntilMs = effectiveUntilWall,
-            pinMatches = pinMatches,
-            nowMs = nowWall,
-            maxAttempts = maxAttempts,
-            lockoutDurationMs = lockoutDurationMs,
-        )
-
-        when {
-            transition.unlocked -> {
+        try {
+            val snapshot = repo.readSnapshot()
+            if (!snapshot.isEnabled) {
                 monotonicLockoutUntilMs = 0L
-                repo.resetFailures()
-                sessionUnlocked = true
-                PinVerifyResult.Unlocked(
-                    AppLockState(
-                        isEnabled = true,
-                        isLocked = false,
-                        failedAttempts = 0,
-                        lockoutUntilMs = 0L,
-                        remainingLockoutMs = 0L,
-                        maxAttemptsBeforeLockout = maxAttempts,
-                    ),
-                )
+                tryUnlockIfGenerationMatches(expectedLockGeneration)
+                return@withLock PinVerifyResult.Unlocked(readCurrentStateLocked())
             }
+            val nowWall = clock.nowMillis()
+            val nowElapsed = clock.elapsedRealtimeMs()
+            val remainingLockout = resolveAndSyncRemainingLockout(
+                storedWallUntil = snapshot.lockoutUntilMs,
+                storedElapsedUntil = snapshot.lockoutUntilElapsedMs,
+                nowWall = nowWall,
+                nowElapsed = nowElapsed,
+            )
+            val hadPriorLockout = snapshot.lockoutUntilMs > 0L || snapshot.lockoutUntilElapsedMs > 0L
+            val effectiveFailed = if (hadPriorLockout && remainingLockout == 0L && snapshot.failedAttempts >= maxAttempts) {
+                0
+            } else {
+                snapshot.failedAttempts.coerceIn(0, maxAttempts)
+            }
+            val effectiveUntilWall = if (remainingLockout > 0L) nowWall + remainingLockout else 0L
 
-            transition.lockedOut -> {
-                if (remainingLockout <= 0L) {
-                    val monoUntil = nowElapsed + lockoutDurationMs
-                    monotonicLockoutUntilMs = monoUntil
-                    repo.saveFailureState(transition.nextFailedAttempts, transition.nextLockoutUntilMs, monoUntil)
-                }
-                sessionUnlocked = false
-                PinVerifyResult.LockedOut(
-                    AppLockState(
-                        isEnabled = true,
-                        isLocked = true,
-                        failedAttempts = transition.nextFailedAttempts,
-                        lockoutUntilMs = transition.nextLockoutUntilMs,
-                        remainingLockoutMs = transition.remainingLockoutMs,
-                        maxAttemptsBeforeLockout = maxAttempts,
-                    ),
-                )
-            }
+            // Short-circuit while locked out without invoking PIN verification or extending the timer.
+            val pinMatches = if (remainingLockout > 0L) false else repo.verifyPin(pin)
+            val transition = AppLockPolicy.evaluateAttempt(
+                currentFailedAttempts = effectiveFailed,
+                currentLockoutUntilMs = effectiveUntilWall,
+                pinMatches = pinMatches,
+                nowMs = nowWall,
+                maxAttempts = maxAttempts,
+                lockoutDurationMs = lockoutDurationMs,
+            )
 
-            else -> {
-                monotonicLockoutUntilMs = 0L
-                repo.saveFailureState(transition.nextFailedAttempts, 0L, 0L)
-                if (relockOnFailure) {
-                    sessionUnlocked = false
+            when {
+                transition.unlocked -> {
+                    if (currentLockGeneration() != expectedLockGeneration) {
+                        return@withLock PinVerifyResult.Stale(readCurrentStateLocked())
+                    }
+                    monotonicLockoutUntilMs = 0L
+                    repo.resetFailures()
+                    if (!tryUnlockIfGenerationMatches(expectedLockGeneration)) {
+                        return@withLock PinVerifyResult.Stale(readCurrentStateLocked())
+                    }
+                    PinVerifyResult.Unlocked(
+                        AppLockState(
+                            isEnabled = true,
+                            isLocked = false,
+                            failedAttempts = 0,
+                            lockoutUntilMs = 0L,
+                            remainingLockoutMs = 0L,
+                            maxAttemptsBeforeLockout = maxAttempts,
+                            hasPin = snapshot.hasPin,
+                        ),
+                    )
                 }
-                PinVerifyResult.WrongPin(
-                    state = AppLockState(
-                        isEnabled = true,
-                        isLocked = !sessionUnlocked,
-                        failedAttempts = transition.nextFailedAttempts,
-                        lockoutUntilMs = 0L,
-                        remainingLockoutMs = 0L,
-                        maxAttemptsBeforeLockout = maxAttempts,
-                    ),
-                    remainingAttempts = transition.remainingAttempts,
-                )
+
+                transition.lockedOut -> {
+                    if (remainingLockout <= 0L) {
+                        val monoUntil = nowElapsed + lockoutDurationMs
+                        monotonicLockoutUntilMs = monoUntil
+                        repo.saveFailureState(transition.nextFailedAttempts, transition.nextLockoutUntilMs, monoUntil)
+                    }
+                    clearSessionUnlocked()
+                    PinVerifyResult.LockedOut(
+                        AppLockState(
+                            isEnabled = true,
+                            isLocked = true,
+                            failedAttempts = transition.nextFailedAttempts,
+                            lockoutUntilMs = transition.nextLockoutUntilMs,
+                            remainingLockoutMs = transition.remainingLockoutMs,
+                            maxAttemptsBeforeLockout = maxAttempts,
+                            hasPin = snapshot.hasPin,
+                        ),
+                    )
+                }
+
+                else -> {
+                    monotonicLockoutUntilMs = 0L
+                    repo.saveFailureState(transition.nextFailedAttempts, 0L, 0L)
+                    if (relockOnFailure) {
+                        clearSessionUnlocked()
+                    }
+                    PinVerifyResult.WrongPin(
+                        state = AppLockState(
+                            isEnabled = true,
+                            isLocked = !isSessionUnlocked(),
+                            failedAttempts = transition.nextFailedAttempts,
+                            lockoutUntilMs = 0L,
+                            remainingLockoutMs = 0L,
+                            maxAttemptsBeforeLockout = maxAttempts,
+                            hasPin = snapshot.hasPin,
+                        ),
+                        remainingAttempts = transition.remainingAttempts,
+                    )
+                }
             }
+        } catch (error: IOException) {
+            if (relockOnFailure) {
+                clearSessionUnlocked()
+            }
+            val failure = classifyStorageFailure(error)
+            PinVerifyResult.StorageError(failClosedStorageState(failure), failure)
         }
     }
 
-    suspend fun unlockWithBiometric(): PinVerifyResult = verifyMutex.withLock {
-        val enabled = repo.isLockEnabled()
-        if (!enabled) {
-            monotonicLockoutUntilMs = 0L
-            sessionUnlocked = true
-            return@withLock PinVerifyResult.Unlocked(readCurrentStateLocked())
+    suspend fun unlockWithBiometric(
+        expectedLockGeneration: Long = currentLockGeneration(),
+    ): PinVerifyResult = verifyMutex.withLock {
+        if (currentLockGeneration() != expectedLockGeneration) {
+            return@withLock PinVerifyResult.Stale(readCurrentStateLocked())
         }
-        val nowWall = clock.nowMillis()
-        val nowElapsed = clock.elapsedRealtimeMs()
-        val storedWallUntil = repo.getLockoutUntilMs()
-        val storedElapsedUntil = repo.getLockoutUntilElapsedMs()
-        val remainingLockout = resolveAndSyncRemainingLockout(storedWallUntil, storedElapsedUntil, nowWall, nowElapsed)
-        if (remainingLockout > 0L) {
-            sessionUnlocked = false
-            return@withLock PinVerifyResult.LockedOut(
+        try {
+            val snapshot = repo.readSnapshot()
+            if (!snapshot.isEnabled) {
+                monotonicLockoutUntilMs = 0L
+                tryUnlockIfGenerationMatches(expectedLockGeneration)
+                return@withLock PinVerifyResult.Unlocked(readCurrentStateLocked())
+            }
+            val nowWall = clock.nowMillis()
+            val nowElapsed = clock.elapsedRealtimeMs()
+            val remainingLockout = resolveAndSyncRemainingLockout(
+                storedWallUntil = snapshot.lockoutUntilMs,
+                storedElapsedUntil = snapshot.lockoutUntilElapsedMs,
+                nowWall = nowWall,
+                nowElapsed = nowElapsed,
+            )
+            if (remainingLockout > 0L) {
+                clearSessionUnlocked()
+                return@withLock PinVerifyResult.LockedOut(
+                    AppLockState(
+                        isEnabled = true,
+                        isLocked = true,
+                        failedAttempts = snapshot.failedAttempts.coerceAtLeast(maxAttempts),
+                        lockoutUntilMs = nowWall + remainingLockout,
+                        remainingLockoutMs = remainingLockout,
+                        maxAttemptsBeforeLockout = maxAttempts,
+                        hasPin = snapshot.hasPin,
+                    ),
+                )
+            }
+            if (currentLockGeneration() != expectedLockGeneration) {
+                return@withLock PinVerifyResult.Stale(readCurrentStateLocked())
+            }
+            monotonicLockoutUntilMs = 0L
+            repo.resetFailures()
+            if (!tryUnlockIfGenerationMatches(expectedLockGeneration)) {
+                return@withLock PinVerifyResult.Stale(readCurrentStateLocked())
+            }
+            PinVerifyResult.Unlocked(
                 AppLockState(
                     isEnabled = true,
-                    isLocked = true,
-                    failedAttempts = repo.getFailedAttempts().coerceAtLeast(maxAttempts),
-                    lockoutUntilMs = nowWall + remainingLockout,
-                    remainingLockoutMs = remainingLockout,
+                    isLocked = false,
+                    failedAttempts = 0,
+                    lockoutUntilMs = 0L,
+                    remainingLockoutMs = 0L,
                     maxAttemptsBeforeLockout = maxAttempts,
+                    hasPin = snapshot.hasPin,
                 ),
             )
+        } catch (error: IOException) {
+            clearSessionUnlocked()
+            val failure = classifyStorageFailure(error)
+            PinVerifyResult.StorageError(failClosedStorageState(failure), failure)
         }
-        monotonicLockoutUntilMs = 0L
-        repo.resetFailures()
-        sessionUnlocked = true
-        PinVerifyResult.Unlocked(
-            AppLockState(
-                isEnabled = true,
-                isLocked = false,
-                failedAttempts = 0,
-                lockoutUntilMs = 0L,
-                remainingLockoutMs = 0L,
-                maxAttemptsBeforeLockout = maxAttempts,
-            ),
-        )
     }
 
     /**
@@ -333,23 +305,24 @@ class AppLockUseCase(
      * configuration changes (rotation / dark mode).
      *
      * Guarded by [expectedLockGeneration] and active lockout checks so a concurrent [lockSession]
-     * (e.g. non-config exit during async PBKDF2 persistence) can never be overwritten.
+     * (e.g. non-config exit or screen-off during async PBKDF2 persistence) can never be overwritten.
      */
     suspend fun markSessionUnlockedOnEnable(
-        expectedLockGeneration: Long = lockGeneration.get(),
+        expectedLockGeneration: Long = currentLockGeneration(),
     ): AppLockState = verifyMutex.withLock {
+        val snapshot = try {
+            repo.readSnapshot()
+        } catch (error: IOException) {
+            return@withLock failClosedStorageState(classifyStorageFailure(error))
+        }
         val remainingLockout = resolveAndSyncRemainingLockout(
-            storedWallUntil = repo.getLockoutUntilMs(),
-            storedElapsedUntil = repo.getLockoutUntilElapsedMs(),
+            storedWallUntil = snapshot.lockoutUntilMs,
+            storedElapsedUntil = snapshot.lockoutUntilElapsedMs,
             nowWall = clock.nowMillis(),
             nowElapsed = clock.elapsedRealtimeMs(),
         )
-        if (remainingLockout == 0L && lockGeneration.get() == expectedLockGeneration) {
+        if (remainingLockout == 0L && tryUnlockIfGenerationMatches(expectedLockGeneration)) {
             monotonicLockoutUntilMs = 0L
-            sessionUnlocked = true
-            if (lockGeneration.get() != expectedLockGeneration) {
-                sessionUnlocked = false
-            }
         }
         readCurrentStateLocked()
     }
@@ -357,27 +330,123 @@ class AppLockUseCase(
     /**
      * Safe legacy-deadlock recovery: disables app lock ONLY when lock is enabled, NO backup PIN
      * exists (`!repo.hasPin()`), AND the host confirms NO biometric or device-credential lock is
-     * available (`!canUseBiometric`). Always fails closed when a PIN or biometric/screen lock exists.
+     * available (`!canUseBiometric`). Always fails closed when a PIN, biometric/screen lock,
+     * stale generation, or unreadable storage failure exists.
      */
-    suspend fun recoverFromNoCredentialDeadlock(canUseBiometric: Boolean): Boolean = verifyMutex.withLock {
-        if (canUseBiometric) return@withLock false
-        if (!repo.isLockEnabled()) {
+    suspend fun recoverFromNoCredentialDeadlock(
+        canUseBiometric: Boolean,
+        expectedLockGeneration: Long = currentLockGeneration(),
+    ): Boolean = verifyMutex.withLock {
+        if (canUseBiometric || currentLockGeneration() != expectedLockGeneration) return@withLock false
+        try {
+            val snapshot = repo.readSnapshot()
+            if (!snapshot.isEnabled) {
+                monotonicLockoutUntilMs = 0L
+                tryUnlockIfGenerationMatches(expectedLockGeneration)
+                return@withLock false
+            }
+            if (snapshot.hasPin || currentLockGeneration() != expectedLockGeneration) return@withLock false
+            repo.setLockEnabled(false)
+            repo.resetFailures()
             monotonicLockoutUntilMs = 0L
-            sessionUnlocked = true
-            return@withLock false
+            tryUnlockIfGenerationMatches(expectedLockGeneration)
+            true
+        } catch (_: IOException) {
+            clearSessionUnlocked()
+            false
         }
-        if (repo.hasPin()) return@withLock false
-        repo.setLockEnabled(false)
-        repo.resetFailures()
+    }
+
+    /**
+     * Explicit, protected recovery from genuinely corrupted AppLock storage (`CorruptionException`):
+     * - Rejects stale generation (e.g. concurrent screen-off / exit) without touching storage.
+     * - Rejects while an in-memory monotonic lockout window is still active.
+     * - Enforces Android system biometric/device-credential verification whenever available
+     *   (`canUseBiometric && !systemAuthVerified -> RequiresSystemAuth`).
+     * - Delegates to [AppLockRepositoryPort.resetCorruptedStorage], which resets storage ONLY if
+     *   genuine corruption is encountered during the locked DataStore reset (healthy storage is
+     *   never modified and returns [CorruptionRecoveryResult.NotCorrupted]).
+     */
+    suspend fun recoverFromCorruptedStorage(
+        systemAuthVerified: Boolean,
+        canUseBiometric: Boolean,
+        expectedLockGeneration: Long = currentLockGeneration(),
+    ): CorruptionRecoveryResult = verifyMutex.withLock {
+        if (currentLockGeneration() != expectedLockGeneration) {
+            return@withLock CorruptionRecoveryResult.StaleGeneration
+        }
+        val nowWall = clock.nowMillis()
+        val nowElapsed = clock.elapsedRealtimeMs()
+        val inMemoryRemaining = resolveAndSyncRemainingLockout(
+            storedWallUntil = 0L,
+            storedElapsedUntil = 0L,
+            nowWall = nowWall,
+            nowElapsed = nowElapsed,
+        )
+        if (inMemoryRemaining > 0L) {
+            clearSessionUnlocked()
+            return@withLock CorruptionRecoveryResult.LockedOut(
+                AppLockState(
+                    isEnabled = true,
+                    isLocked = true,
+                    failedAttempts = maxAttempts,
+                    lockoutUntilMs = nowWall + inMemoryRemaining,
+                    remainingLockoutMs = inMemoryRemaining,
+                    maxAttemptsBeforeLockout = maxAttempts,
+                    hasPin = false,
+                    storageFailure = AppLockStorageFailureKind.CORRUPTED,
+                ),
+            )
+        }
+        if (canUseBiometric && !systemAuthVerified) {
+            return@withLock CorruptionRecoveryResult.RequiresSystemAuth
+        }
+        if (currentLockGeneration() != expectedLockGeneration) {
+            return@withLock CorruptionRecoveryResult.StaleGeneration
+        }
+        val didReset = try {
+            repo.resetCorruptedStorage()
+        } catch (error: IOException) {
+            clearSessionUnlocked()
+            val failure = classifyStorageFailure(error)
+            return@withLock CorruptionRecoveryResult.Failed(failClosedStorageState(failure), failure)
+        }
+        if (!didReset) {
+            val refreshed = readCurrentStateLocked()
+            val refreshedFailure = refreshed.storageFailure
+            return@withLock if (refreshedFailure != null) {
+                CorruptionRecoveryResult.Failed(refreshed, refreshedFailure)
+            } else {
+                CorruptionRecoveryResult.NotCorrupted(refreshed)
+            }
+        }
+        if (!tryUnlockIfGenerationMatches(expectedLockGeneration)) {
+            return@withLock CorruptionRecoveryResult.StaleGeneration
+        }
         monotonicLockoutUntilMs = 0L
-        sessionUnlocked = true
-        true
+        CorruptionRecoveryResult.Recovered(readCurrentStateLocked())
     }
 
     fun lockSession() {
-        sessionUnlocked = false
-        lockGeneration.incrementAndGet()
+        synchronized(sessionLock) {
+            sessionUnlocked = false
+            lockGeneration += 1L
+        }
     }
+
+    private fun failClosedStorageState(failure: AppLockStorageFailureKind): AppLockState = AppLockState(
+        isEnabled = true,
+        isLocked = true,
+        failedAttempts = 0,
+        lockoutUntilMs = 0L,
+        remainingLockoutMs = 0L,
+        maxAttemptsBeforeLockout = maxAttempts,
+        hasPin = false,
+        storageFailure = failure,
+    )
+
+    private fun classifyStorageFailure(error: IOException): AppLockStorageFailureKind =
+        if (error is AppLockStorageException) error.kind else AppLockStorageFailureKind.IO_ERROR
 
     private fun resolveAndSyncRemainingLockout(
         storedWallUntil: Long,

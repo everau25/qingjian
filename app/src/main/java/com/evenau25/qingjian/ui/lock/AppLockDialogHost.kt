@@ -36,6 +36,7 @@ import androidx.core.graphics.drawable.toDrawable
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.evenau25.qingjian.domain.model.AppLockState
+import com.evenau25.qingjian.domain.usecase.PinVerifyResult
 import com.evenau25.qingjian.ui.nav.AppLockUiGate
 
 /**
@@ -73,6 +74,42 @@ internal fun shouldClearSensitiveSecurityDialogs(appLocked: Boolean): Boolean =
 internal fun isSystemBarAppearanceLight(isDarkTheme: Boolean): Boolean =
     !isDarkTheme
 
+internal data class LockVerifyUiUpdate(
+    val nextLockState: AppLockState,
+    val nextErrorText: String?,
+    val bumpErrorSeq: Boolean,
+)
+
+/**
+ * Resolves the UI state transition for an asynchronous PIN or biometric unlock attempt.
+ * Drops stale `Unlocked` snapshots whenever [currentGeneration] advanced after [attemptGeneration]
+ * (e.g. concurrent `ACTION_SCREEN_OFF` relock) so UI state can never revert to unlocked.
+ */
+internal fun resolvePinVerifyUiUpdate(
+    result: PinVerifyResult,
+    attemptGeneration: Long,
+    currentGeneration: Long,
+    includeWrongPinMessage: Boolean = true,
+): LockVerifyUiUpdate? = when (result) {
+    is PinVerifyResult.Unlocked -> if (currentGeneration == attemptGeneration) {
+        LockVerifyUiUpdate(result.state, nextErrorText = null, bumpErrorSeq = false)
+    } else {
+        null
+    }
+    is PinVerifyResult.Stale -> LockVerifyUiUpdate(result.state, nextErrorText = null, bumpErrorSeq = false)
+    is PinVerifyResult.StorageError -> LockVerifyUiUpdate(result.state, nextErrorText = null, bumpErrorSeq = false)
+    is PinVerifyResult.LockedOut -> LockVerifyUiUpdate(
+        result.state,
+        nextErrorText = "已临时锁定，请稍后再试",
+        bumpErrorSeq = true,
+    )
+    is PinVerifyResult.WrongPin -> LockVerifyUiUpdate(
+        result.state,
+        nextErrorText = if (includeWrongPinMessage) "PIN 码错误，还可重试 ${result.remainingAttempts} 次" else null,
+        bumpErrorSeq = true,
+    )
+}
+
 /**
  * Fullscreen non-cancelable standalone Compose [Dialog] host covering the entire display with an
  * opaque background (zero dim-gap bleed-through, cutout coverage, matching status/nav icon
@@ -86,6 +123,7 @@ internal fun isSystemBarAppearanceLight(isDarkTheme: Boolean): Boolean =
 internal fun AppLockDialogHost(
     isDarkTheme: Boolean,
     imeDismissKey: Any = Unit,
+    secureWindow: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val backgroundArgb = MaterialTheme.colorScheme.background.toArgb()
@@ -104,13 +142,14 @@ internal fun AppLockDialogHost(
         properties = AppLockDialogProperties,
     ) {
         val dialogView = LocalView.current
-        DisposableEffect(dialogView, backgroundArgb, isDarkTheme) {
+        DisposableEffect(dialogView, backgroundArgb, isDarkTheme, secureWindow) {
             val window = (dialogView.parent as? DialogWindowProvider)?.window
             if (window != null) {
                 configureAppLockDialogWindow(
                     window = window,
                     backgroundArgb = backgroundArgb,
                     isDarkTheme = isDarkTheme,
+                    secureWindow = secureWindow,
                 )
             }
             onDispose {}
@@ -126,9 +165,9 @@ internal fun AppLockDialogHost(
 }
 
 /**
- * Hosts both [AppLockUiGate.LOADING_MASK] and [AppLockUiGate.LOCKED] inside a single continuous
- * [AppLockDialogHost] window so transitioning from loading mask to lock screen never flashes
- * underlying UI between window swaps.
+ * Hosts [AppLockUiGate.LOADING_MASK], [AppLockUiGate.LOCKED], and [AppLockUiGate.CONFIG_ERROR]
+ * inside a single continuous [AppLockDialogHost] window so transitions never flash underlying UI
+ * between window swaps.
  */
 @Composable
 internal fun AppLockGateDialog(
@@ -146,11 +185,18 @@ internal fun AppLockGateDialog(
     onRefreshLockState: () -> Unit,
     onExitApp: () -> Unit,
     onRecoverNoCredential: () -> Unit = {},
+    isRetryingConfig: Boolean = false,
+    resetConfirmKey: Long = 0L,
+    autoBiometricKey: Long = 0L,
+    onRetryConfigRead: () -> Unit = {},
+    onRecoverCorruptedWithBiometric: () -> Unit = {},
+    onRecoverCorruptedNoCredential: () -> Unit = {},
 ) {
     if (!shouldShowLockDialog(lockGate)) return
     AppLockDialogHost(
         isDarkTheme = isDarkTheme,
         imeDismissKey = lockGate.takeIf(::shouldDismissHostImeForGate) ?: Unit,
+        secureWindow = lockGate == AppLockUiGate.LOCKED || lockGate == AppLockUiGate.CONFIG_ERROR,
     ) {
         when (lockGate) {
             AppLockUiGate.LOADING_MASK -> {
@@ -174,6 +220,29 @@ internal fun AppLockGateDialog(
                         onRefreshLockState = onRefreshLockState,
                         onExitApp = onExitApp,
                         onRecoverNoCredential = onRecoverNoCredential,
+                        autoBiometricKey = autoBiometricKey,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MaterialTheme.colorScheme.background),
+                    )
+                }
+            }
+            AppLockUiGate.CONFIG_ERROR -> {
+                val failure = lockState?.storageFailure
+                if (failure != null && hasLockUseCase) {
+                    AppLockConfigErrorOverlay(
+                        failure = failure,
+                        canUseBiometric = canUseBiometric,
+                        errorText = errorText,
+                        isBusy = isRetryingConfig,
+                        resetConfirmKey = resetConfirmKey,
+                        onRetry = onRetryConfigRead,
+                        onRecoverWithBiometric = onRecoverCorruptedWithBiometric,
+                        onRecoverNoCredential = onRecoverCorruptedNoCredential,
+                        onExitApp = onExitApp,
                     )
                 } else {
                     Box(
@@ -229,6 +298,7 @@ private fun configureAppLockDialogWindow(
     window: Window,
     backgroundArgb: Int,
     isDarkTheme: Boolean,
+    secureWindow: Boolean,
 ) {
     window.setLayout(
         WindowManager.LayoutParams.MATCH_PARENT,
@@ -236,6 +306,11 @@ private fun configureAppLockDialogWindow(
     )
     window.setDimAmount(0f)
     window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+    if (secureWindow) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    } else {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
     window.setBackgroundDrawable(backgroundArgb.toDrawable())
     window.setWindowAnimations(0)
     window.setSoftInputMode(APP_LOCK_DIALOG_SOFT_INPUT_MODE)

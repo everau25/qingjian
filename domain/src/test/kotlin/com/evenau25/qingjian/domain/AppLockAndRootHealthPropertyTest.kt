@@ -6,9 +6,12 @@
  */
 package com.evenau25.qingjian.domain
 
+import com.evenau25.qingjian.domain.model.AppLockStorageException
+import com.evenau25.qingjian.domain.model.AppLockStorageFailureKind
 import com.evenau25.qingjian.domain.port.AppLockRepositoryPort
 import com.evenau25.qingjian.domain.usecase.AppLockPolicy
 import com.evenau25.qingjian.domain.usecase.AppLockUseCase
+import com.evenau25.qingjian.domain.usecase.CorruptionRecoveryResult
 import com.evenau25.qingjian.domain.usecase.PinVerifyResult
 import com.evenau25.qingjian.domain.usecase.RootHealthConfig
 import com.evenau25.qingjian.domain.usecase.RootHealthEvent
@@ -37,12 +40,16 @@ import io.kotest.property.arbitrary.map
 import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import io.kotest.property.exhaustive.boolean
+import io.kotest.property.exhaustive.enum
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import org.junit.Test
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -463,6 +470,259 @@ class AppLockAndRootHealthPropertyTest {
                 ok.state.failedAttempts shouldBe 0
             }
         }
+
+    private enum class StorageScenario { HEALTHY_LOCKED, HEALTHY_UNLOCKED, IO_ERROR, CORRUPTED }
+
+    @OptIn(ExperimentalKotest::class)
+    @Test
+    fun `B02 AppLockUseCase fails closed on storage errors and enforces anti-bypass corruption recovery across all states`() =
+        runBugProperty(
+            bugId = "B02",
+            testName = "app_lock_storage_failure_fail_closed_and_corruption_recovery_invariants",
+        ) { config ->
+            // 1. All operations fail closed under both IO_ERROR and CORRUPTED.
+            for ((failure, expectedKind) in listOf(
+                IOException("raw disk io") to AppLockStorageFailureKind.IO_ERROR,
+                AppLockStorageException(AppLockStorageFailureKind.IO_ERROR, "io") to AppLockStorageFailureKind.IO_ERROR,
+                AppLockStorageException(AppLockStorageFailureKind.CORRUPTED, "corrupt") to AppLockStorageFailureKind.CORRUPTED,
+            )) {
+                val clock = TestClockPort(initialEpochMs = 1_760_000_000_000L, initialElapsedMs = 50_000L)
+                val failingRepo = object : AppLockRepositoryPort {
+                    override suspend fun isLockEnabled(): Boolean = throw failure
+                    override suspend fun hasPin(): Boolean = throw failure
+                    override suspend fun getFailedAttempts(): Int = throw failure
+                    override suspend fun getLockoutUntilMs(): Long = throw failure
+                    override suspend fun getLockoutUntilElapsedMs(): Long = throw failure
+                    override suspend fun saveFailureState(failedAttempts: Int, lockoutUntilMs: Long) = throw failure
+                    override suspend fun resetFailures() = throw failure
+                    override suspend fun verifyPin(pin: String): Boolean = throw failure
+                }
+                val uc = AppLockUseCase(repo = failingRepo, clock = clock)
+
+                val st = uc.currentState()
+                st.isEnabled.shouldBeTrue()
+                st.isLocked.shouldBeTrue()
+                st.storageFailure shouldBe expectedKind
+                st.hasStorageFailure.shouldBeTrue()
+
+                uc.verifyPin("1234").shouldBeInstanceOf<PinVerifyResult.StorageError>().failure shouldBe expectedKind
+                uc.verifyPin("1234", relockOnFailure = false).shouldBeInstanceOf<PinVerifyResult.StorageError>().failure shouldBe expectedKind
+                uc.unlockWithBiometric().shouldBeInstanceOf<PinVerifyResult.StorageError>().failure shouldBe expectedKind
+                uc.markSessionUnlockedOnEnable().storageFailure shouldBe expectedKind
+                uc.recoverFromNoCredentialDeadlock(canUseBiometric = false).shouldBeFalse()
+            }
+
+            // 2. Exhaustive 64-state matrix for recoverFromCorruptedStorage anti-bypass & anti-lockout invariants.
+            checkAll(
+                config.copy(iterations = 64),
+                Exhaustive.enum<StorageScenario>(),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+            ) { scenario, canUseBio, systemAuthVerified, staleGen, activeInMemLockout ->
+                val clock = TestClockPort(initialEpochMs = 1_760_000_000_000L, initialElapsedMs = 50_000L)
+                var currentScenario = scenario
+                var resetCallCount = 0
+                val dynamicRepo = object : AppLockRepositoryPort {
+                    var failed = 0
+                    var wallUntil = 0L
+                    var elapsedUntil = 0L
+                    override suspend fun isLockEnabled(): Boolean = when (currentScenario) {
+                        StorageScenario.HEALTHY_LOCKED -> true
+                        StorageScenario.HEALTHY_UNLOCKED -> false
+                        StorageScenario.IO_ERROR -> throw AppLockStorageException(AppLockStorageFailureKind.IO_ERROR, "io")
+                        StorageScenario.CORRUPTED -> throw AppLockStorageException(AppLockStorageFailureKind.CORRUPTED, "corrupt")
+                    }
+                    override suspend fun hasPin(): Boolean = currentScenario == StorageScenario.HEALTHY_LOCKED
+                    override suspend fun getFailedAttempts(): Int = failed
+                    override suspend fun getLockoutUntilMs(): Long = wallUntil
+                    override suspend fun getLockoutUntilElapsedMs(): Long = elapsedUntil
+                    override suspend fun saveFailureState(failedAttempts: Int, lockoutUntilMs: Long) {
+                        failed = failedAttempts; wallUntil = lockoutUntilMs
+                    }
+                    override suspend fun saveFailureState(failedAttempts: Int, lockoutUntilMs: Long, lockoutUntilElapsedMs: Long) {
+                        failed = failedAttempts; wallUntil = lockoutUntilMs; elapsedUntil = lockoutUntilElapsedMs
+                    }
+                    override suspend fun resetFailures() { failed = 0; wallUntil = 0L; elapsedUntil = 0L }
+                    override suspend fun verifyPin(pin: String): Boolean = pin == "2468"
+                    override suspend fun resetCorruptedStorage(): Boolean {
+                        resetCallCount += 1
+                        return when (currentScenario) {
+                            StorageScenario.CORRUPTED -> {
+                                currentScenario = StorageScenario.HEALTHY_UNLOCKED
+                                true
+                            }
+                            StorageScenario.IO_ERROR ->
+                                throw AppLockStorageException(AppLockStorageFailureKind.IO_ERROR, "io")
+                            StorageScenario.HEALTHY_LOCKED,
+                            StorageScenario.HEALTHY_UNLOCKED,
+                            -> false
+                        }
+                    }
+                }
+                val uc = AppLockUseCase(repo = dynamicRepo, clock = clock)
+
+                if (activeInMemLockout) {
+                    val savedScenario = currentScenario
+                    currentScenario = StorageScenario.HEALTHY_LOCKED
+                    repeat(5) { uc.verifyPin("0000") }
+                    currentScenario = savedScenario
+                }
+
+                val gen = uc.currentLockGeneration()
+                if (staleGen) {
+                    uc.lockSession()
+                }
+
+                val result = uc.recoverFromCorruptedStorage(
+                    systemAuthVerified = systemAuthVerified,
+                    canUseBiometric = canUseBio,
+                    expectedLockGeneration = gen,
+                )
+
+                when {
+                    staleGen -> {
+                        result shouldBe CorruptionRecoveryResult.StaleGeneration
+                        resetCallCount shouldBe 0
+                    }
+                    activeInMemLockout -> {
+                        result.shouldBeInstanceOf<CorruptionRecoveryResult.LockedOut>()
+                        resetCallCount shouldBe 0
+                    }
+                    canUseBio && !systemAuthVerified -> {
+                        result shouldBe CorruptionRecoveryResult.RequiresSystemAuth
+                        resetCallCount shouldBe 0
+                    }
+                    scenario == StorageScenario.IO_ERROR -> {
+                        result.shouldBeInstanceOf<CorruptionRecoveryResult.Failed>()
+                            .failure shouldBe AppLockStorageFailureKind.IO_ERROR
+                        uc.currentState().isLocked.shouldBeTrue()
+                    }
+                    scenario == StorageScenario.HEALTHY_LOCKED -> {
+                        val notCorrupt = result.shouldBeInstanceOf<CorruptionRecoveryResult.NotCorrupted>()
+                        notCorrupt.state.isEnabled.shouldBeTrue()
+                        notCorrupt.state.isLocked.shouldBeTrue()
+                        currentScenario shouldBe StorageScenario.HEALTHY_LOCKED
+                    }
+                    scenario == StorageScenario.HEALTHY_UNLOCKED -> {
+                        val notCorrupt = result.shouldBeInstanceOf<CorruptionRecoveryResult.NotCorrupted>()
+                        notCorrupt.state.isEnabled.shouldBeFalse()
+                        notCorrupt.state.isLocked.shouldBeFalse()
+                    }
+                    scenario == StorageScenario.CORRUPTED -> {
+                        val ok = result.shouldBeInstanceOf<CorruptionRecoveryResult.Recovered>()
+                        ok.state.isEnabled.shouldBeFalse()
+                        ok.state.isLocked.shouldBeFalse()
+                        ok.state.storageFailure.shouldBeNull()
+                        currentScenario shouldBe StorageScenario.HEALTHY_UNLOCKED
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `B03 verifyPin racing with mid-flight lockSession must not unlock session`() = runBugProperty(
+        bugId = "B03",
+        testName = "verify_pin_mid_flight_lock_session_cannot_unlock",
+        iterations = 1,
+    ) { _ ->
+        val enteredVerify = CompletableDeferred<Unit>()
+        val releaseVerify = CompletableDeferred<Unit>()
+        val gatedRepo = object : AppLockRepositoryPort {
+            var failed = 0
+            var wallUntil = 0L
+            var elapsedUntil = 0L
+            override suspend fun isLockEnabled(): Boolean = true
+            override suspend fun getFailedAttempts(): Int = failed
+            override suspend fun getLockoutUntilMs(): Long = wallUntil
+            override suspend fun getLockoutUntilElapsedMs(): Long = elapsedUntil
+            override suspend fun saveFailureState(failedAttempts: Int, lockoutUntilMs: Long) {
+                failed = failedAttempts
+                wallUntil = lockoutUntilMs
+            }
+            override suspend fun saveFailureState(
+                failedAttempts: Int,
+                lockoutUntilMs: Long,
+                lockoutUntilElapsedMs: Long,
+            ) {
+                failed = failedAttempts
+                wallUntil = lockoutUntilMs
+                elapsedUntil = lockoutUntilElapsedMs
+            }
+            override suspend fun resetFailures() {
+                failed = 0
+                wallUntil = 0L
+                elapsedUntil = 0L
+            }
+            override suspend fun verifyPin(pin: String): Boolean {
+                enteredVerify.complete(Unit)
+                releaseVerify.await()
+                return pin == "1234"
+            }
+        }
+        val clock = TestClockPort(initialEpochMs = 1_760_000_000_000L, initialElapsedMs = 50_000L)
+        val useCase = AppLockUseCase(repo = gatedRepo, clock = clock)
+
+        coroutineScope {
+            val verifyJob = async(Dispatchers.Default) { useCase.verifyPin("1234") }
+            withTimeout(3_000L) { enteredVerify.await() }
+            // Screen turns off mid-PBKDF2 -> process-level screen-off listener calls lockSession().
+            useCase.lockSession()
+            releaseVerify.complete(Unit)
+            val res = withTimeout(3_000L) { verifyJob.await() }
+            val stale = res.shouldBeInstanceOf<PinVerifyResult.Stale>()
+            stale.state.isLocked.shouldBeTrue()
+            useCase.currentState().isLocked.shouldBeTrue()
+            gatedRepo.failed shouldBe 0
+        }
+
+        // Stale generation passed to unlockWithBiometric, verifyPin(relockOnFailure=false), and recoverFromNoCredentialDeadlock.
+        val staleGen = useCase.currentLockGeneration()
+        useCase.lockSession()
+
+        val staleBio = useCase.unlockWithBiometric(expectedLockGeneration = staleGen)
+            .shouldBeInstanceOf<PinVerifyResult.Stale>()
+        staleBio.state.isLocked.shouldBeTrue()
+        useCase.currentState().isLocked.shouldBeTrue()
+
+        val staleReauth = useCase.verifyPin("1234", relockOnFailure = false, expectedLockGeneration = staleGen)
+            .shouldBeInstanceOf<PinVerifyResult.Stale>()
+        staleReauth.state.isLocked.shouldBeTrue()
+        useCase.currentState().isLocked.shouldBeTrue()
+
+        // Fresh generation still unlocks cleanly.
+        val freshGen = useCase.currentLockGeneration()
+        val ok = useCase.verifyPin("1234", expectedLockGeneration = freshGen)
+            .shouldBeInstanceOf<PinVerifyResult.Unlocked>()
+        ok.state.isLocked.shouldBeFalse()
+        useCase.currentState().isLocked.shouldBeFalse()
+
+        // Concurrent Dispatchers.Default race: lockSession() must NEVER lose to an earlier-gen unlock.
+        val fastRepo = FakeAppLockRepository(enabled = true, correctPin = "1234", pinPresent = true)
+        val stressUseCase = AppLockUseCase(repo = fastRepo, clock = clock)
+        repeat(60) { iter ->
+            stressUseCase.lockSession()
+            val gen = stressUseCase.currentLockGeneration()
+            coroutineScope {
+                val unlockJob = async(Dispatchers.Default) {
+                    when (iter % 3) {
+                        0 -> stressUseCase.verifyPin("1234", expectedLockGeneration = gen)
+                        1 -> stressUseCase.unlockWithBiometric(expectedLockGeneration = gen)
+                        else -> stressUseCase.markSessionUnlockedOnEnable(expectedLockGeneration = gen)
+                    }
+                }
+                val lockJob = async(Dispatchers.Default) {
+                    stressUseCase.lockSession()
+                }
+                unlockJob.await()
+                lockJob.await()
+            }
+            // Regardless of thread scheduling, because lockSession() always ran with gen -> gen+1,
+            // an attempt bound to `gen` can NEVER leave the session unlocked after lockJob completes.
+            stressUseCase.currentState().isLocked.shouldBeTrue()
+        }
+    }
 
     private sealed class HealthStep {
         data class Fail(val kind: Int, val dtMs: Long) : HealthStep()

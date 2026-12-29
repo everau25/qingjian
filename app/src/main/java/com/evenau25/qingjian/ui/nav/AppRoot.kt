@@ -44,20 +44,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavDestination.Companion.hasRoute
-import androidx.navigation.NavGraph.Companion.findStartDestination
-import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
-import com.evenau25.qingjian.CaptureAddPrefill
 import com.evenau25.qingjian.QingJianApp
-import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.AppLockState
 import com.evenau25.qingjian.domain.model.StatsPeriodType
-import com.evenau25.qingjian.domain.model.TransactionSource
-import com.evenau25.qingjian.domain.usecase.PinVerifyResult
+import com.evenau25.qingjian.domain.usecase.CorruptionRecoveryResult
 import com.evenau25.qingjian.ui.add.AddTransactionSheet
 import com.evenau25.qingjian.ui.assets.AccountDeleteNavTarget
 import com.evenau25.qingjian.ui.assets.AccountDetailScreen
@@ -68,7 +63,11 @@ import com.evenau25.qingjian.ui.components.QingJianSnackbarHost
 import com.evenau25.qingjian.ui.home.HomeScreen
 import com.evenau25.qingjian.ui.lock.AppLockGateDialog
 import com.evenau25.qingjian.ui.lock.LocalAppLocked
+import com.evenau25.qingjian.ui.lock.executeLockConfigRetry
+import com.evenau25.qingjian.ui.lock.executeLockCorruptionRecovery
+import com.evenau25.qingjian.ui.lock.formatCorruptionRecoveryError
 import com.evenau25.qingjian.ui.lock.isAppLockedForGate
+import com.evenau25.qingjian.ui.lock.resolvePinVerifyUiUpdate
 import com.evenau25.qingjian.ui.lock.shouldShowInAppModal
 import com.evenau25.qingjian.ui.manage.BudgetManageScreen
 import com.evenau25.qingjian.ui.manage.CategoryManageScreen
@@ -89,40 +88,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Deep-link intents delivered from notifications or floating overlay. */
-sealed interface AppDeepLink {
-    val id: Long
-    data class OpenAdd(
-        override val id: Long,
-        val prefill: CaptureAddPrefill? = null,
-        val prefillToken: Long? = null,
-    ) : AppDeepLink
-    data class EditTransaction(override val id: Long, val transactionId: Long) : AppDeepLink
-    data class OpenRootCenter(override val id: Long) : AppDeepLink
-}
-
-internal fun resolveOpenAddPrefill(
-    link: AppDeepLink.OpenAdd,
-    consumeToken: (Long) -> CaptureAddPrefill?,
-): CaptureAddPrefill? = link.prefill ?: link.prefillToken?.let(consumeToken)
-
 private const val TAB_ANIM_MS = 220
 private const val SUBPAGE_ANIM_MS = 260
-
-internal enum class AppLockUiGate { LOADING_MASK, LOCKED, UNLOCKED }
-
-internal fun resolveAppLockUiGate(
-    lockState: AppLockState?,
-    hasLockUseCase: Boolean,
-    relockPending: Boolean = false,
-    lockSettingEnabled: Boolean = false,
-): AppLockUiGate = when {
-    !hasLockUseCase -> AppLockUiGate.UNLOCKED
-    lockState == null -> AppLockUiGate.LOADING_MASK
-    relockPending && (lockState.isEnabled || lockSettingEnabled) -> AppLockUiGate.LOADING_MASK
-    lockState.isEnabled && lockState.isLocked -> AppLockUiGate.LOCKED
-    else -> AppLockUiGate.UNLOCKED
-}
 
 /**
  * Top-level Compose navigation shell hosting the 4 main tabs + floating frosted capsule bar +
@@ -148,14 +115,13 @@ fun AppRoot(
     val snackbar = remember { SnackbarHostState() }
 
     val lockUseCase = app.dataLayer?.appLockUseCase
-    val lockRepo = app.dataLayer?.appLockRepository
     val lifecycleOwner = LocalLifecycleOwner.current
     var lockState by remember { mutableStateOf<AppLockState?>(null) }
-    var lockHasPin by remember { mutableStateOf(false) }
     var lockBioReady by remember { mutableStateOf(canUseBiometric()) }
     var lockError by remember { mutableStateOf<String?>(null) }
     var lockErrorSeq by remember { mutableLongStateOf(0L) }
     var verifyingPin by remember { mutableStateOf(false) }
+    var retryingLockConfig by remember { mutableStateOf(false) }
     var appliedLockRefreshSeq by remember { mutableLongStateOf(lockRefreshSeq) }
     var contentRevealed by remember { mutableStateOf(false) }
 
@@ -171,11 +137,13 @@ fun AppRoot(
 
     LaunchedEffect(lockUseCase, lockRefreshSeq) {
         lockBioReady = canUseBiometric()
-        if (lockUseCase != null && lockRepo != null) {
-            val (st, pin) = withContext(Dispatchers.IO) { lockUseCase.currentState() to lockRepo.hasPin() }
+        if (lockUseCase != null) {
+            val st = withContext(Dispatchers.IO) { lockUseCase.currentState() }
+            if (!st.hasStorageFailure && !app.preferencesRepository.isLoaded.value) {
+                withContext(Dispatchers.IO) { app.preferencesRepository.refreshFromStorage() }
+            }
             lockState = st
-            lockHasPin = pin
-            if (st.isLocked) lockError = null
+            if (st.isLocked || st.hasStorageFailure) lockError = null
         }
         appliedLockRefreshSeq = lockRefreshSeq
     }
@@ -256,17 +224,10 @@ fun AppRoot(
                     onOpenRootCenter = { navController.navigate(RootCenterRoute) },
                     onOpenTransfer = {
                         viewModel.openAddSheet(
-                            prefill = CaptureAddPrefill(
-                                type = TransactionKind.TRANSFER,
-                                amountCents = 0L,
-                                ledgerId = state.activeLedger?.id ?: 0L,
-                                categoryId = null,
-                                accountId = state.accounts.firstOrNull()?.id,
-                                refundOfId = null,
-                                merchant = "",
-                                note = "",
-                                occurredAtMs = app.clock.nowMillis(),
-                                source = TransactionSource.MANUAL,
+                            prefill = buildTransferPrefill(
+                                activeLedgerId = state.activeLedger?.id ?: 0L,
+                                firstAccountId = state.accounts.firstOrNull()?.id,
+                                nowMs = app.clock.nowMillis(),
                             ),
                         )
                     },
@@ -414,21 +375,22 @@ fun AppRoot(
                 lockGate = lockGate,
                 lockState = lockState,
                 hasLockUseCase = lockUseCase != null,
-                hasPin = lockHasPin,
+                hasPin = lockState?.hasPin ?: false,
                 canUseBiometric = lockBioReady,
                 errorText = lockError,
                 errorSeq = lockErrorSeq,
                 isVerifying = verifyingPin,
                 isDarkTheme = isAppDark,
                 onRequestBiometric = {
+                    val uc = lockUseCase ?: return@AppLockGateDialog
+                    val attemptGen = uc.currentLockGeneration()
                     onLaunchBiometric("解锁青笺记", "验证身份以查看本地账本", {
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) { lockUseCase?.unlockWithBiometric() }
-                            when (res) {
-                                is PinVerifyResult.Unlocked -> { lockState = res.state; lockError = null }
-                                is PinVerifyResult.LockedOut -> { lockState = res.state; lockError = "已临时锁定，请稍后再试"; lockErrorSeq += 1L }
-                                is PinVerifyResult.WrongPin -> { lockState = res.state; lockErrorSeq += 1L }
-                                null -> Unit
+                            val res = withContext(Dispatchers.IO) { uc.unlockWithBiometric(attemptGen) }
+                            resolvePinVerifyUiUpdate(res, attemptGen, uc.currentLockGeneration(), includeWrongPinMessage = false)?.let { upd ->
+                                lockState = upd.nextLockState
+                                lockError = upd.nextErrorText
+                                if (upd.bumpErrorSeq) lockErrorSeq += 1L
                             }
                         }
                     }, { err -> lockError = err; if (err != null) lockErrorSeq += 1L })
@@ -436,13 +398,15 @@ fun AppRoot(
                 onSubmitPin = { entered ->
                     val uc = lockUseCase ?: return@AppLockGateDialog
                     if (verifyingPin) return@AppLockGateDialog
+                    val attemptGen = uc.currentLockGeneration()
                     verifyingPin = true
                     scope.launch {
                         try {
-                            when (val res = withContext(Dispatchers.IO) { uc.verifyPin(entered) }) {
-                                is PinVerifyResult.Unlocked -> { lockState = res.state; lockError = null }
-                                is PinVerifyResult.WrongPin -> { lockState = res.state; lockError = "PIN 码错误，还可重试 ${res.remainingAttempts} 次"; lockErrorSeq += 1L }
-                                is PinVerifyResult.LockedOut -> { lockState = res.state; lockError = "已临时锁定，请稍后再试"; lockErrorSeq += 1L }
+                            val res = withContext(Dispatchers.IO) { uc.verifyPin(entered, expectedLockGeneration = attemptGen) }
+                            resolvePinVerifyUiUpdate(res, attemptGen, uc.currentLockGeneration())?.let { upd ->
+                                lockState = upd.nextLockState
+                                lockError = upd.nextErrorText
+                                if (upd.bumpErrorSeq) lockErrorSeq += 1L
                             }
                         } finally { verifyingPin = false }
                     }
@@ -454,38 +418,67 @@ fun AppRoot(
                 onExitApp = onExitApp,
                 onRecoverNoCredential = {
                     val uc = lockUseCase ?: return@AppLockGateDialog
+                    val attemptGen = uc.currentLockGeneration()
                     val liveBio = canUseBiometric()
                     lockBioReady = liveBio
                     scope.launch {
                         val recovered = withContext(Dispatchers.IO) {
-                            uc.recoverFromNoCredentialDeadlock(canUseBiometric = liveBio)
+                            uc.recoverFromNoCredentialDeadlock(canUseBiometric = liveBio, expectedLockGeneration = attemptGen)
                         }
-                        val (st, pin) = withContext(Dispatchers.IO) {
-                            uc.currentState() to (lockRepo?.hasPin() ?: false)
-                        }
+                        val st = withContext(Dispatchers.IO) { uc.currentState() }
                         lockState = st
-                        lockHasPin = pin
                         if (recovered) {
                             lockError = null
                             snackbar.showSnackbar(
                                 message = "未检测到可用生物识别或锁屏，已安全关闭应用锁，请前往「外观与安全」重设 4 位 PIN",
                                 duration = SnackbarDuration.Long,
                             )
-                        } else {
+                        } else if (!st.hasStorageFailure && uc.currentLockGeneration() == attemptGen) {
                             lockError = "检测到可用解锁凭证，请使用原凭证解锁"
                             lockErrorSeq += 1L
                         }
                     }
                 },
+                isRetryingConfig = retryingLockConfig,
+                resetConfirmKey = lockRefreshSeq,
+                autoBiometricKey = lockRefreshSeq,
+                onRetryConfigRead = {
+                    val uc = lockUseCase ?: return@AppLockGateDialog
+                    if (retryingLockConfig) return@AppLockGateDialog
+                    retryingLockConfig = true
+                    lockBioReady = canUseBiometric()
+                    scope.launch {
+                        try { executeLockConfigRetry(uc, app.preferencesRepository) { st, err -> lockState = st; lockError = err } }
+                        finally { retryingLockConfig = false }
+                    }
+                },
+                onRecoverCorruptedWithBiometric = {
+                    val uc = lockUseCase ?: return@AppLockGateDialog
+                    if (retryingLockConfig) return@AppLockGateDialog
+                    val attemptGen = uc.currentLockGeneration()
+                    val liveBio = canUseBiometric().also { lockBioReady = it }
+                    onLaunchBiometric("验证系统身份", "重置损坏的应用锁配置文件", {
+                        if (retryingLockConfig) return@onLaunchBiometric
+                        retryingLockConfig = true
+                        scope.launch {
+                            try { executeLockCorruptionRecovery(uc, app.preferencesRepository, snackbar, true, liveBio, attemptGen) { st, err -> lockState = st; lockError = err } }
+                            finally { retryingLockConfig = false }
+                        }
+                    }, { err -> lockError = err })
+                },
+                onRecoverCorruptedNoCredential = {
+                    val uc = lockUseCase ?: return@AppLockGateDialog
+                    if (retryingLockConfig) return@AppLockGateDialog
+                    val liveBio = canUseBiometric().also { lockBioReady = it }
+                    if (liveBio) { lockError = formatCorruptionRecoveryError(CorruptionRecoveryResult.RequiresSystemAuth); return@AppLockGateDialog }
+                    val attemptGen = uc.currentLockGeneration()
+                    retryingLockConfig = true
+                    scope.launch {
+                        try { executeLockCorruptionRecovery(uc, app.preferencesRepository, snackbar, false, false, attemptGen) { st, err -> lockState = st; lockError = err } }
+                        finally { retryingLockConfig = false }
+                    }
+                },
             )
         }
-    }
-}
-
-private fun switchTab(navController: NavHostController, target: AppRoute) {
-    navController.navigate(target) {
-        popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-        launchSingleTop = true
-        restoreState = true
     }
 }

@@ -10,15 +10,18 @@ import com.evenau25.qingjian.domain.usecase.AppLockUseCase
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Process-scoped monotonic background-relock tracker shared across [MainActivity] instances
  * (aligned with the process-singleton [AppLockUseCase] lifecycle):
+ * - Relocks immediately (`0ms` grace) on any process-level `ACTION_SCREEN_OFF` (whether the app
+ *   is in foreground or already in background after pressing Home, completely independent of
+ *   `RootCaptureService`) and invalidates all in-flight authentication callbacks.
  * - Ignores configuration changes (`isChangingConfigurations`) and in-flight `BiometricPrompt`
- *   / `DEVICE_CREDENTIAL` verification flows.
- * - Relocks immediately (`0ms` grace) when the screen turns off (`!isScreenInteractive`).
- * - Applies a 30-second monotonic grace period for normal foreground-to-background trips (e.g. SAF
- *   file picker / share chooser / system settings) before calling `AppLockUseCase.lockSession()`.
+ *   / `DEVICE_CREDENTIAL` verification flows during normal screen-on transitions.
+ * - Applies a 30-second monotonic grace period for normal screen-on foreground-to-background trips
+ *   (e.g. SAF file picker / share chooser / system settings) before calling `lockSession()`.
  * - Synchronously locks the session on genuine non-config `finish()` (or `onStop(isFinishing)` /
  *   `onDestroy(isFinishing)` fallback) when no other started [MainActivity] instance owns the
  *   session, while ignoring stale callbacks from retired or superseded instances so overlapping
@@ -29,13 +32,77 @@ internal class BackgroundRelockTracker(
 ) {
     private var backgroundedAtElapsedMs: Long? = null
     private var forceImmediateRelock: Boolean = false
+    private var pendingScreenOffRelock: Boolean = false
+    private var authGeneration: Long = 0L
     private val startedInstanceIds: LinkedHashSet<Long> = LinkedHashSet()
     private val retiredInstanceIds: MutableSet<Long> = HashSet()
     private var activeOwnerInstanceId: Long? = null
+    private val authInvalidationListeners = CopyOnWriteArraySet<(Long) -> Unit>()
     private val _lockRefreshSeq = MutableStateFlow(0L)
     val lockRefreshSeq: StateFlow<Long> = _lockRefreshSeq.asStateFlow()
 
     @Synchronized
+    fun currentAuthGeneration(): Long = authGeneration
+
+    fun addAuthInvalidationListener(listener: (Long) -> Unit) {
+        authInvalidationListeners.add(listener)
+    }
+
+    fun removeAuthInvalidationListener(listener: (Long) -> Unit) {
+        authInvalidationListeners.remove(listener)
+    }
+
+    /**
+     * Unconditionally handles a process-level `ACTION_SCREEN_OFF` broadcast:
+     * - Immediately locks [lockUseCase] (invalidating session + in-flight auth) and increments
+     *   [lockRefreshSeq] when available.
+     * - Latches [pendingScreenOffRelock] + [forceImmediateRelock] when [lockUseCase] is not yet
+     *   ready during cold start so [onLockUseCaseReady] or subsequent [onActivityStart] still locks.
+     * - Always bumps [authGeneration] and notifies registered prompt-cancellation listeners.
+     */
+    fun onScreenOff(lockUseCase: AppLockUseCase?): Boolean {
+        val invalidatedGen: Long
+        val relockedNow: Boolean
+        synchronized(this) {
+            authGeneration += 1L
+            invalidatedGen = authGeneration
+            backgroundedAtElapsedMs = null
+            if (lockUseCase != null) {
+                forceImmediateRelock = false
+                pendingScreenOffRelock = false
+                lockUseCase.lockSession()
+                _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
+                relockedNow = true
+            } else {
+                forceImmediateRelock = true
+                pendingScreenOffRelock = true
+                relockedNow = false
+            }
+        }
+        notifyAuthInvalidated(invalidatedGen)
+        return relockedNow
+    }
+
+    /**
+     * Completes any screen-off relock that arrived during cold start before [AppLockUseCase] was
+     * initialized, even if an earlier `onActivityStart(lockUseCase = null)` already ran.
+     */
+    fun onLockUseCaseReady(lockUseCase: AppLockUseCase): Boolean {
+        val invalidatedGen: Long
+        synchronized(this) {
+            if (!pendingScreenOffRelock) return false
+            pendingScreenOffRelock = false
+            forceImmediateRelock = false
+            backgroundedAtElapsedMs = null
+            authGeneration += 1L
+            invalidatedGen = authGeneration
+            lockUseCase.lockSession()
+            _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
+        }
+        notifyAuthInvalidated(invalidatedGen)
+        return true
+    }
+
     fun onStop(
         elapsedRealtimeMs: Long,
         isChangingConfigurations: Boolean,
@@ -54,7 +121,6 @@ internal class BackgroundRelockTracker(
         )
     }
 
-    @Synchronized
     fun onActivityStop(
         elapsedRealtimeMs: Long,
         isChangingConfigurations: Boolean,
@@ -64,35 +130,44 @@ internal class BackgroundRelockTracker(
         lockUseCase: AppLockUseCase?,
         instanceId: Long = DEFAULT_INSTANCE_ID,
     ): Boolean {
-        releaseStartedAndUpdateOwner(instanceId)
-        if (instanceId in retiredInstanceIds) return false
-        if (startedInstanceIds.isNotEmpty() || isSupersededByOtherOwner(instanceId)) return false
-        if (isChangingConfigurations) return false
-        if (isFinishing) {
-            retiredInstanceIds.add(instanceId)
-            return relockAndResetLocked(lockUseCase)
+        var invalidatedGen: Long? = null
+        val relocked = synchronized(this) {
+            releaseStartedAndUpdateOwner(instanceId)
+            if (instanceId in retiredInstanceIds) return@synchronized false
+            if (startedInstanceIds.isNotEmpty() || isSupersededByOtherOwner(instanceId)) return@synchronized false
+            if (isChangingConfigurations) return@synchronized false
+            if (isFinishing) {
+                retiredInstanceIds.add(instanceId)
+                return@synchronized relockAndResetLocked(lockUseCase) { invalidatedGen = it }
+            }
+            if (isBiometricPromptActive) return@synchronized false
+            if (!isScreenInteractive) {
+                forceImmediateRelock = true
+            }
+            if (backgroundedAtElapsedMs == null) {
+                backgroundedAtElapsedMs = elapsedRealtimeMs
+            }
+            false
         }
-        if (isBiometricPromptActive) return false
-        if (!isScreenInteractive) {
-            forceImmediateRelock = true
-        }
-        if (backgroundedAtElapsedMs == null) {
-            backgroundedAtElapsedMs = elapsedRealtimeMs
-        }
-        return false
+        invalidatedGen?.let(::notifyAuthInvalidated)
+        return relocked
     }
 
-    @Synchronized
     fun onActivityFinish(
         isChangingConfigurations: Boolean,
         lockUseCase: AppLockUseCase?,
         instanceId: Long = DEFAULT_INSTANCE_ID,
     ): Boolean {
-        if (isChangingConfigurations) return false
-        releaseStartedAndUpdateOwner(instanceId)
-        if (!retiredInstanceIds.add(instanceId)) return false
-        if (startedInstanceIds.isNotEmpty() || isSupersededByOtherOwner(instanceId)) return false
-        return relockAndResetLocked(lockUseCase)
+        var invalidatedGen: Long? = null
+        val relocked = synchronized(this) {
+            if (isChangingConfigurations) return@synchronized false
+            releaseStartedAndUpdateOwner(instanceId)
+            if (!retiredInstanceIds.add(instanceId)) return@synchronized false
+            if (startedInstanceIds.isNotEmpty() || isSupersededByOtherOwner(instanceId)) return@synchronized false
+            relockAndResetLocked(lockUseCase) { invalidatedGen = it }
+        }
+        invalidatedGen?.let(::notifyAuthInvalidated)
+        return relocked
     }
 
     @Synchronized
@@ -136,42 +211,58 @@ internal class BackgroundRelockTracker(
         return true
     }
 
-    @Synchronized
     fun onActivityStart(
         elapsedRealtimeMs: Long,
         lockUseCase: AppLockUseCase?,
         instanceId: Long = DEFAULT_INSTANCE_ID,
     ): Boolean {
-        val shouldRelock = consumeShouldRelockOnStart(
-            elapsedRealtimeMs = elapsedRealtimeMs,
-            instanceId = instanceId,
-        )
-        if (shouldRelock && lockUseCase != null) {
-            lockUseCase.lockSession()
-            _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
-            return true
+        var invalidatedGen: Long? = null
+        val relocked = synchronized(this) {
+            val shouldRelock = consumeShouldRelockOnStart(
+                elapsedRealtimeMs = elapsedRealtimeMs,
+                instanceId = instanceId,
+            )
+            if (shouldRelock && lockUseCase != null) {
+                pendingScreenOffRelock = false
+                authGeneration += 1L
+                invalidatedGen = authGeneration
+                lockUseCase.lockSession()
+                _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
+                true
+            } else {
+                false
+            }
         }
-        return false
+        invalidatedGen?.let(::notifyAuthInvalidated)
+        return relocked
     }
 
-    @Synchronized
     fun onActivityDestroy(
         isFinishing: Boolean,
         isChangingConfigurations: Boolean,
         lockUseCase: AppLockUseCase?,
         instanceId: Long = DEFAULT_INSTANCE_ID,
     ): Boolean {
-        val shouldRelock = consumeShouldRelockOnDestroy(
-            isFinishing = isFinishing,
-            isChangingConfigurations = isChangingConfigurations,
-            instanceId = instanceId,
-        )
-        if (shouldRelock && lockUseCase != null) {
-            lockUseCase.lockSession()
-            _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
-            return true
+        var invalidatedGen: Long? = null
+        val relocked = synchronized(this) {
+            val shouldRelock = consumeShouldRelockOnDestroy(
+                isFinishing = isFinishing,
+                isChangingConfigurations = isChangingConfigurations,
+                instanceId = instanceId,
+            )
+            if (shouldRelock && lockUseCase != null) {
+                pendingScreenOffRelock = false
+                authGeneration += 1L
+                invalidatedGen = authGeneration
+                lockUseCase.lockSession()
+                _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
+                true
+            } else {
+                false
+            }
         }
-        return false
+        invalidatedGen?.let(::notifyAuthInvalidated)
+        return relocked
     }
 
     private fun releaseStartedAndUpdateOwner(instanceId: Long) {
@@ -186,16 +277,28 @@ internal class BackgroundRelockTracker(
         return owner != null && owner != instanceId
     }
 
-    private fun relockAndResetLocked(lockUseCase: AppLockUseCase?): Boolean {
+    private fun relockAndResetLocked(
+        lockUseCase: AppLockUseCase?,
+        onInvalidatedGen: (Long) -> Unit,
+    ): Boolean {
         forceImmediateRelock = false
         backgroundedAtElapsedMs = null
         activeOwnerInstanceId = null
         if (lockUseCase != null) {
+            pendingScreenOffRelock = false
+            authGeneration += 1L
+            onInvalidatedGen(authGeneration)
             lockUseCase.lockSession()
             _lockRefreshSeq.value = _lockRefreshSeq.value + 1L
             return true
         }
         return false
+    }
+
+    private fun notifyAuthInvalidated(invalidatedGen: Long) {
+        for (listener in authInvalidationListeners) {
+            listener(invalidatedGen)
+        }
     }
 
     companion object {

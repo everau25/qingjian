@@ -286,7 +286,10 @@ class QingJianDataLayer(
                     val data = QingJianDataLayer(
                         database = database,
                         preferencesRepository = preferencesRepository,
-                        appLockRepository = DataStoreAppLockRepository(preferencesRepository.dataStore),
+                        appLockRepository = DataStoreAppLockRepository(
+                            dataStore = preferencesRepository.dataStore,
+                            corruptionRecoveryGate = preferencesRepository.corruptionRecoveryGate,
+                        ),
                         alarmScheduler = AlarmScheduler(appContext),
                         diagnosticExporter = DiagnosticBundleExporter.forContext(appContext),
                         taskImageStorage = taskImageStorage,

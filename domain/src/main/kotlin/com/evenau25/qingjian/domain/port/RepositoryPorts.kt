@@ -198,6 +198,15 @@ interface TrashedTransactionRepositoryPort {
     suspend fun clearAll(): Int
 }
 
+/** Atomic read snapshot of persisted AppLock configuration and lockout counters. */
+data class AppLockStorageSnapshot(
+    val isEnabled: Boolean,
+    val hasPin: Boolean,
+    val failedAttempts: Int,
+    val lockoutUntilMs: Long,
+    val lockoutUntilElapsedMs: Long,
+)
+
 interface AppLockRepositoryPort {
     suspend fun isLockEnabled(): Boolean
     suspend fun hasPin(): Boolean = true
@@ -205,6 +214,27 @@ interface AppLockRepositoryPort {
     suspend fun getFailedAttempts(): Int
     suspend fun getLockoutUntilMs(): Long
     suspend fun getLockoutUntilElapsedMs(): Long = 0L
+    suspend fun readSnapshot(): AppLockStorageSnapshot {
+        val enabled = isLockEnabled()
+        val pinPresent = hasPin()
+        return if (!enabled) {
+            AppLockStorageSnapshot(
+                isEnabled = false,
+                hasPin = pinPresent,
+                failedAttempts = 0,
+                lockoutUntilMs = 0L,
+                lockoutUntilElapsedMs = 0L,
+            )
+        } else {
+            AppLockStorageSnapshot(
+                isEnabled = true,
+                hasPin = pinPresent,
+                failedAttempts = getFailedAttempts(),
+                lockoutUntilMs = getLockoutUntilMs(),
+                lockoutUntilElapsedMs = getLockoutUntilElapsedMs(),
+            )
+        }
+    }
     suspend fun saveFailureState(failedAttempts: Int, lockoutUntilMs: Long)
     suspend fun saveFailureState(
         failedAttempts: Int,
@@ -215,4 +245,12 @@ interface AppLockRepositoryPort {
     }
     suspend fun resetFailures()
     suspend fun verifyPin(pin: String): Boolean
+
+    /**
+     * Atomically resets backing AppLock storage ONLY when genuine storage corruption is confirmed
+     * during the reset operation. Returns `true` iff genuinely corrupted storage was reset;
+     * returns `false` without modifying healthy storage. Throws `IOException` / `AppLockStorageException`
+     * on transient I/O errors.
+     */
+    suspend fun resetCorruptedStorage(): Boolean = false
 }

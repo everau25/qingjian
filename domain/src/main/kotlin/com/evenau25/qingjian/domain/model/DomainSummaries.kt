@@ -10,6 +10,7 @@ import com.evenau25.qingjian.core.RefundInfo
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.bookkeeping.QingJianBackupSnapshot
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import java.io.IOException
 import java.time.LocalDate
 
 /** Category aggregation row for expense or income breakdowns. */
@@ -147,6 +148,22 @@ data class BackupRestoreSummary(
     val merchantRuleCount: Int = 0,
 )
 
+/** Classifies why persisted AppLock configuration could not be read or written. */
+enum class AppLockStorageFailureKind {
+    IO_ERROR,
+    CORRUPTED,
+}
+
+/**
+ * Typed fail-closed storage exception thrown by [com.evenau25.qingjian.domain.port.AppLockRepositoryPort]
+ * when persisted AppLock settings cannot be read due to transient I/O failure or file corruption.
+ */
+class AppLockStorageException(
+    val kind: AppLockStorageFailureKind,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
 /** Snapshot of cold-start PIN/biometric app-lock state. */
 data class AppLockState(
     val isEnabled: Boolean,
@@ -155,6 +172,9 @@ data class AppLockState(
     val lockoutUntilMs: Long,
     val remainingLockoutMs: Long,
     val maxAttemptsBeforeLockout: Int = 5,
+    val hasPin: Boolean = true,
+    val storageFailure: AppLockStorageFailureKind? = null,
 ) {
     val isLockedOut: Boolean get() = remainingLockoutMs > 0L
+    val hasStorageFailure: Boolean get() = storageFailure != null
 }

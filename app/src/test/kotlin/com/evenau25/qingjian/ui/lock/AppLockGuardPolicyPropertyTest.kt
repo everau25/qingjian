@@ -11,7 +11,9 @@ import com.evenau25.qingjian.BackgroundRelockTracker
 import com.evenau25.qingjian.MainActivity
 import com.evenau25.qingjian.QingJianApp
 import com.evenau25.qingjian.resolveAllowedBiometricAuthenticators
+import com.evenau25.qingjian.shouldDeliverBiometricSuccess
 import com.evenau25.qingjian.domain.model.AppLockState
+import com.evenau25.qingjian.domain.model.AppLockStorageFailureKind
 import com.evenau25.qingjian.domain.port.AppLockRepositoryPort
 import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.usecase.AppLockUseCase
@@ -1136,8 +1138,9 @@ class AppLockGuardPolicyPropertyTest {
                 "app/src/main/java/com/evenau25/qingjian/ui/nav/AppRoot.kt",
             ).readText(Charsets.UTF_8)
 
-            securityPrefs shouldContain "lockUseCase.verifyPin(entered, relockOnFailure = false)"
-            appRoot shouldContain "uc.verifyPin(entered)"
+            securityPrefs shouldContain "lockUseCase.verifyPin(entered, relockOnFailure = false, expectedLockGeneration = attemptGen)"
+            appRoot shouldContain "uc.verifyPin(entered, expectedLockGeneration = attemptGen)"
+            appRoot.contains("uc.verifyPin(entered, relockOnFailure = false").shouldBeFalse()
 
             // Simulate unlocked user mistyping PIN once in settings, cancelling, then toggling theme / rotating screen.
             val clock = MutableRelockClock(initialElapsedMs = 50_000L)
@@ -1179,6 +1182,309 @@ class AppLockGuardPolicyPropertyTest {
                 relockPending = false,
                 lockSettingEnabled = true,
             ) shouldBe AppLockUiGate.UNLOCKED
+        }
+
+    @OptIn(ExperimentalKotest::class)
+    @Test
+    fun `B02 storageFailure always resolves to CONFIG_ERROR veil and IO_ERROR never exposes corruption reset`() =
+        runBugProperty(
+            bugId = "B02",
+            testName = "app_lock_config_error_gate_and_recovery_mode_policy",
+        ) { config ->
+            // 1. Any storageFailure MUST resolve to CONFIG_ERROR regardless of other flags.
+            checkAll(
+                config,
+                Arb.enum<AppLockStorageFailureKind>(),
+                Arb.boolean(),
+                Arb.boolean(),
+                Arb.boolean(),
+                Arb.boolean(),
+            ) { failure, enabled, locked, relockPending, settingEnabled ->
+                val state = AppLockState(
+                    isEnabled = enabled,
+                    isLocked = locked,
+                    failedAttempts = 0,
+                    lockoutUntilMs = 0L,
+                    remainingLockoutMs = 0L,
+                    storageFailure = failure,
+                )
+                val gate = resolveAppLockUiGate(
+                    lockState = state,
+                    hasLockUseCase = true,
+                    relockPending = relockPending,
+                    lockSettingEnabled = settingEnabled,
+                )
+                gate shouldBe AppLockUiGate.CONFIG_ERROR
+                isAppLockedForGate(gate).shouldBeTrue()
+                shouldShowLockDialog(gate).shouldBeTrue()
+                shouldDismissHostImeForGate(gate).shouldBeTrue()
+                shouldShowInAppModal(appLocked = isAppLockedForGate(gate), requested = true).shouldBeFalse()
+            }
+
+            // 2. Exhaustive error-mode matrix: IO_ERROR -> retry only; CORRUPTED gated by live canUseBiometric.
+            checkAll(
+                config.copy(iterations = 4),
+                Exhaustive.enum<AppLockStorageFailureKind>(),
+                Exhaustive.boolean(),
+            ) { failure, canUseBio ->
+                val expected = when (failure) {
+                    AppLockStorageFailureKind.IO_ERROR -> AppLockConfigErrorMode.IO_RETRY_ONLY
+                    AppLockStorageFailureKind.CORRUPTED -> if (canUseBio) {
+                        AppLockConfigErrorMode.CORRUPTION_BIOMETRIC_RESET
+                    } else {
+                        AppLockConfigErrorMode.CORRUPTION_NO_CREDENTIAL_RESET
+                    }
+                }
+                resolveAppLockConfigErrorMode(failure, canUseBio) shouldBe expected
+            }
+
+            // 3. Source wiring verification for B02->B03 generation capture & confirmStep reset key.
+            val repoRoot = locateRepoRoot()
+            val appRoot = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/nav/AppRoot.kt")
+                .readText(Charsets.UTF_8)
+            appRoot shouldContain "resetConfirmKey = lockRefreshSeq"
+            appRoot shouldContain "val attemptGen = uc.currentLockGeneration()"
+            appRoot shouldContain "executeLockCorruptionRecovery("
+            val bioRecoverStart = appRoot.indexOf("onRecoverCorruptedWithBiometric = {")
+            val bioLaunchIdx = appRoot.indexOf("onLaunchBiometric(\"验证系统身份\"", startIndex = bioRecoverStart)
+            val attemptGenIdx = appRoot.indexOf("val attemptGen = uc.currentLockGeneration()", startIndex = bioRecoverStart)
+            (bioRecoverStart >= 0 && attemptGenIdx in (bioRecoverStart + 1) until bioLaunchIdx).shouldBeTrue()
+        }
+
+    @Test
+    fun `B03 Home then screen-off relocks immediately within 30s and invalidates in-flight auth callbacks`() =
+        runBugProperty(
+            bugId = "B03",
+            testName = "home_then_screen_off_relocks_and_invalidates_auth",
+        ) { config ->
+            val grace = BackgroundRelockTracker.DEFAULT_GRACE_PERIOD_MS
+            val shortAwayArb = Arb.long(0L..(grace - 1L)).withEdgecases(0L, 1_000L, 10_000L, grace - 1L)
+
+            checkAll(
+                config,
+                Arb.long(10_000L..1_000_000L),
+                Arb.long(0L..5_000L).withEdgecases(0L, 500L, 2_000L),
+                shortAwayArb,
+            ) { startAt, beforeOffMs, returnAfterOffMs ->
+                val clock = MutableRelockClock(initialElapsedMs = startAt)
+                val useCase = createUnlockedAppLockUseCase(clock)
+                val tracker = BackgroundRelockTracker(gracePeriodMs = grace)
+                val invalidatedGens = mutableListOf<Long>()
+                val listener: (Long) -> Unit = { invalidatedGens += it }
+                tracker.addAuthInvalidationListener(listener)
+
+                tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 1L).shouldBeFalse()
+                val preOffAuthGen = tracker.currentAuthGeneration()
+                val preOffLockGen = useCase.currentLockGeneration()
+
+                // Press Home while screen is ON -> enters 30s grace window.
+                tracker.onActivityStop(
+                    elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                    isChangingConfigurations = false,
+                    isBiometricPromptActive = false,
+                    isScreenInteractive = true,
+                    isFinishing = false,
+                    lockUseCase = useCase,
+                    instanceId = 1L,
+                ).shouldBeFalse()
+                useCase.currentState().isLocked.shouldBeFalse()
+
+                // Screen turns OFF while in background -> MUST lock immediately & notify auth listeners.
+                clock.advanceMs(beforeOffMs)
+                tracker.onScreenOff(useCase).shouldBeTrue()
+                useCase.currentState().isLocked.shouldBeTrue()
+                tracker.lockRefreshSeq.value shouldBe 1L
+                (tracker.currentAuthGeneration() > preOffAuthGen).shouldBeTrue()
+                invalidatedGens shouldBe listOf(tracker.currentAuthGeneration())
+
+                // Late in-flight biometric/PIN callbacks from before screen-off MUST NOT unlock.
+                (useCase.unlockWithBiometric(preOffLockGen) is PinVerifyResult.Stale).shouldBeTrue()
+                (useCase.verifyPin("1234", expectedLockGeneration = preOffLockGen) is PinVerifyResult.Stale).shouldBeTrue()
+                useCase.currentState().isLocked.shouldBeTrue()
+
+                // Return within < 30s (e.g. 10s) -> STILL locked, zero bypass.
+                clock.advanceMs(returnAfterOffMs)
+                tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 1L).shouldBeFalse()
+                useCase.currentState().isLocked.shouldBeTrue()
+                tracker.lockRefreshSeq.value shouldBe 1L
+
+                // After genuine re-unlock, normal screen-on < 30s trip stays unlocked and >= 30s relocks.
+                (useCase.verifyPin("1234") is PinVerifyResult.Unlocked).shouldBeTrue()
+                useCase.currentState().isLocked.shouldBeFalse()
+                tracker.onActivityStop(
+                    elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                    isChangingConfigurations = false,
+                    isBiometricPromptActive = false,
+                    isScreenInteractive = true,
+                    isFinishing = false,
+                    lockUseCase = useCase,
+                    instanceId = 1L,
+                ).shouldBeFalse()
+                clock.advanceMs(10_000L)
+                tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 1L).shouldBeFalse()
+                useCase.currentState().isLocked.shouldBeFalse()
+
+                tracker.onActivityStop(
+                    elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                    isChangingConfigurations = false,
+                    isBiometricPromptActive = false,
+                    isScreenInteractive = true,
+                    isFinishing = false,
+                    lockUseCase = useCase,
+                    instanceId = 1L,
+                ).shouldBeFalse()
+                clock.advanceMs(grace)
+                tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 1L).shouldBeTrue()
+                useCase.currentState().isLocked.shouldBeTrue()
+                tracker.removeAuthInvalidationListener(listener)
+            }
+        }
+
+    @Test
+    fun `B03 foreground screen-off in both event orders and cold-start screen-off race always relock cleanly`() =
+        runBugProperty(
+            bugId = "B03",
+            testName = "foreground_screen_off_both_orders_and_cold_start_race",
+        ) { config ->
+            val grace = BackgroundRelockTracker.DEFAULT_GRACE_PERIOD_MS
+            checkAll(
+                config,
+                Arb.long(10_000L..1_000_000L),
+                Arb.boolean(),
+                Arb.boolean(),
+                Arb.boolean(),
+            ) { startAt, screenOffBeforeStop, biometricActiveAtStop, configChangeAtStop ->
+                val clock = MutableRelockClock(initialElapsedMs = startAt)
+                val useCase = createUnlockedAppLockUseCase(clock)
+                val tracker = BackgroundRelockTracker(gracePeriodMs = grace)
+
+                tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 1L).shouldBeFalse()
+                if (screenOffBeforeStop) {
+                    tracker.onScreenOff(useCase).shouldBeTrue()
+                    tracker.onActivityStop(
+                        elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                        isChangingConfigurations = configChangeAtStop,
+                        isBiometricPromptActive = biometricActiveAtStop,
+                        isScreenInteractive = false,
+                        isFinishing = false,
+                        lockUseCase = useCase,
+                        instanceId = 1L,
+                    ).shouldBeFalse()
+                } else {
+                    tracker.onActivityStop(
+                        elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                        isChangingConfigurations = configChangeAtStop,
+                        isBiometricPromptActive = biometricActiveAtStop,
+                        isScreenInteractive = false,
+                        isFinishing = false,
+                        lockUseCase = useCase,
+                        instanceId = 1L,
+                    ).shouldBeFalse()
+                    tracker.onScreenOff(useCase).shouldBeTrue()
+                }
+
+                // Immediately locked regardless of event order or active biometric/config flags.
+                useCase.currentState().isLocked.shouldBeTrue()
+
+                // Returning 5s later remains locked cleanly.
+                clock.advanceMs(5_000L)
+                tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 1L)
+                useCase.currentState().isLocked.shouldBeTrue()
+
+                // Subsequent unlock + normal screen-on < 30s background trip still preserves grace.
+                (useCase.verifyPin("1234") is PinVerifyResult.Unlocked).shouldBeTrue()
+                tracker.onActivityStop(
+                    elapsedRealtimeMs = clock.elapsedRealtimeMs(),
+                    isChangingConfigurations = false,
+                    isBiometricPromptActive = false,
+                    isScreenInteractive = true,
+                    isFinishing = false,
+                    lockUseCase = useCase,
+                    instanceId = 1L,
+                ).shouldBeFalse()
+                clock.advanceMs(10_000L)
+                tracker.onActivityStart(clock.elapsedRealtimeMs(), useCase, instanceId = 1L).shouldBeFalse()
+                useCase.currentState().isLocked.shouldBeFalse()
+            }
+
+            // Cold-start race: ACTION_SCREEN_OFF fires before readyData/AppLockUseCase is ready,
+            // even if onActivityStart(lockUseCase = null) runs in between.
+            val coldClock = MutableRelockClock(initialElapsedMs = 20_000L)
+            val coldTracker = BackgroundRelockTracker(gracePeriodMs = grace)
+            val preUnlockedUseCase = createUnlockedAppLockUseCase(coldClock)
+            coldTracker.onScreenOff(lockUseCase = null).shouldBeFalse()
+            coldTracker.onActivityStart(coldClock.elapsedRealtimeMs(), lockUseCase = null, instanceId = 1L).shouldBeFalse()
+            coldTracker.onLockUseCaseReady(preUnlockedUseCase).shouldBeTrue()
+            preUnlockedUseCase.currentState().isLocked.shouldBeTrue()
+            coldTracker.lockRefreshSeq.value shouldBe 1L
+            // Idempotent: second call is a no-op.
+            coldTracker.onLockUseCaseReady(preUnlockedUseCase).shouldBeFalse()
+
+            // Normal cold-start with NO prior screen-off: onLockUseCaseReady is a no-op.
+            val cleanTracker = BackgroundRelockTracker(gracePeriodMs = grace)
+            val cleanUseCase = createUnlockedAppLockUseCase(coldClock)
+            cleanTracker.onLockUseCaseReady(cleanUseCase).shouldBeFalse()
+            cleanUseCase.currentState().isLocked.shouldBeFalse()
+            cleanTracker.lockRefreshSeq.value shouldBe 0L
+        }
+
+    @OptIn(ExperimentalKotest::class)
+    @Test
+    fun `B03 resolvePinVerifyUiUpdate and shouldDeliverBiometricSuccess reject stale or canceled callbacks`() =
+        runBugProperty(
+            bugId = "B03",
+            testName = "ui_update_and_biometric_callback_fencing",
+        ) { config ->
+            val unlockedState = AppLockState(true, false, 0, 0L, 0L)
+            val lockedState = AppLockState(true, true, 0, 0L, 0L)
+            val errorState = AppLockState(true, true, 0, 0L, 0L, storageFailure = AppLockStorageFailureKind.IO_ERROR)
+
+            // Fresh Unlocked applies; stale Unlocked is dropped (returns null) so UI never reverts to unlocked.
+            resolvePinVerifyUiUpdate(PinVerifyResult.Unlocked(unlockedState), attemptGeneration = 3L, currentGeneration = 3L) shouldBe
+                LockVerifyUiUpdate(unlockedState, nextErrorText = null, bumpErrorSeq = false)
+            resolvePinVerifyUiUpdate(PinVerifyResult.Unlocked(unlockedState), attemptGeneration = 3L, currentGeneration = 4L) shouldBe null
+
+            // Stale & StorageError stay locked with zero fake error vibration.
+            resolvePinVerifyUiUpdate(PinVerifyResult.Stale(lockedState), attemptGeneration = 3L, currentGeneration = 4L) shouldBe
+                LockVerifyUiUpdate(lockedState, nextErrorText = null, bumpErrorSeq = false)
+            resolvePinVerifyUiUpdate(
+                PinVerifyResult.StorageError(errorState, AppLockStorageFailureKind.IO_ERROR),
+                attemptGeneration = 3L,
+                currentGeneration = 3L,
+            ) shouldBe LockVerifyUiUpdate(errorState, nextErrorText = null, bumpErrorSeq = false)
+
+            // WrongPin & LockedOut bump errorSeq cleanly.
+            val wrongUpd = resolvePinVerifyUiUpdate(
+                PinVerifyResult.WrongPin(lockedState, remainingAttempts = 3),
+                attemptGeneration = 3L,
+                currentGeneration = 3L,
+            )
+            wrongUpd shouldBe LockVerifyUiUpdate(lockedState, nextErrorText = "PIN 码错误，还可重试 3 次", bumpErrorSeq = true)
+            resolvePinVerifyUiUpdate(
+                PinVerifyResult.LockedOut(lockedState),
+                attemptGeneration = 3L,
+                currentGeneration = 3L,
+            ) shouldBe LockVerifyUiUpdate(lockedState, nextErrorText = "已临时锁定，请稍后再试", bumpErrorSeq = true)
+
+            // Exhaustive BiometricPrompt success callback guard.
+            checkAll(
+                config.copy(iterations = 32),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+                Exhaustive.boolean(),
+            ) { isCurrent, isCanceled, genMatches, finishing, destroyed ->
+                val expected = isCurrent && !isCanceled && genMatches && !finishing && !destroyed
+                shouldDeliverBiometricSuccess(
+                    isCurrentSignal = isCurrent,
+                    isSignalCanceled = isCanceled,
+                    promptAuthGeneration = 7L,
+                    currentAuthGeneration = if (genMatches) 7L else 8L,
+                    isFinishing = finishing,
+                    isDestroyed = destroyed,
+                ) shouldBe expected
+            }
         }
 
     private suspend fun createUnlockedAppLockUseCase(clock: ClockPort): AppLockUseCase {

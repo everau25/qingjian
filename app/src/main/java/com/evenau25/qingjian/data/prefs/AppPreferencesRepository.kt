@@ -14,7 +14,6 @@ import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -27,21 +26,25 @@ import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 
+val qingJianPrefsCorruptionGate: PreferencesCorruptionRecoveryGate = PreferencesCorruptionRecoveryGate()
+
 val Context.qingJianPreferencesDataStore: DataStore<Preferences> by preferencesDataStore(
     name = AppPreferencesRepository.STORE_NAME,
+    corruptionHandler = qingJianPrefsCorruptionGate.asCorruptionHandler(),
 )
 
 /**
@@ -53,6 +56,7 @@ class AppPreferencesRepository(
     val dataStore: DataStore<Preferences>,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val syncMirror: SharedPreferences? = null,
+    val corruptionRecoveryGate: PreferencesCorruptionRecoveryGate? = null,
 ) {
     private val _state = MutableStateFlow(readInitialMirror(syncMirror))
     val state: StateFlow<AppPreferences> = _state.asStateFlow()
@@ -63,30 +67,42 @@ class AppPreferencesRepository(
     private val editMutex = Mutex()
     private val publishLock = Any()
     private val editEpoch = AtomicLong(0L)
+    private val refreshTrigger = MutableStateFlow(0L)
 
     init {
         scope.launch {
             var seenEpoch = editEpoch.get()
-            dataStore.data
-                .catch { error ->
-                    if (error is IOException) emit(emptyPreferences()) else throw error
-                }
-                .collect { prefs ->
-                    editMutex.withLock {
-                        val currentEpoch = editEpoch.get()
-                        val effectivePrefs = if (currentEpoch != seenEpoch) {
-                            seenEpoch = currentEpoch
-                            dataStore.data
-                                .catch { error ->
-                                    if (error is IOException) emit(emptyPreferences()) else throw error
-                                }
-                                .first()
+            while (currentCoroutineContext().isActive) {
+                val epochBeforeCollect = refreshTrigger.value
+                var readFailed = false
+                dataStore.data
+                    .catch { error ->
+                        if (error is IOException) {
+                            readFailed = true
                         } else {
-                            prefs
+                            throw error
                         }
-                        publishSnapshot(toSnapshot(effectivePrefs))
                     }
-                }
+                    .collect { prefs ->
+                        editMutex.withLock {
+                            val currentEpoch = editEpoch.get()
+                            val effectivePrefs = if (currentEpoch != seenEpoch) {
+                                seenEpoch = currentEpoch
+                                try {
+                                    dataStore.data.first()
+                                } catch (_: IOException) {
+                                    return@withLock
+                                }
+                            } else {
+                                prefs
+                            }
+                            publishSnapshot(toSnapshot(effectivePrefs))
+                        }
+                    }
+                if (!readFailed) break
+                // Pause instead of tight-looping on permanent corruption; wake on explicit retry/recovery.
+                refreshTrigger.first { it != epochBeforeCollect }
+            }
         }
     }
 
@@ -94,19 +110,33 @@ class AppPreferencesRepository(
     val current: AppPreferences
         get() = _state.value
 
-    /** Suspends until the first persisted DataStore snapshot has been read from disk. */
+    /** Suspends until the first persisted DataStore snapshot has been read from disk (or fails safely without poisoning the mirror). */
     suspend fun awaitLoaded(): AppPreferences {
         if (_isLoaded.value) return _state.value
         return editMutex.withLock {
             if (_isLoaded.value) return@withLock _state.value
-            val snapshot = dataStore.data
-                .catch { error ->
-                    if (error is IOException) emit(emptyPreferences()) else throw error
-                }
-                .map(::toSnapshot)
-                .first()
+            try {
+                val snapshot = toSnapshot(dataStore.data.first())
+                publishSnapshot(snapshot)
+                snapshot
+            } catch (_: IOException) {
+                _state.value
+            }
+        }
+    }
+
+    /**
+     * Explicitly re-reads persisted DataStore preferences after a transient I/O retry or
+     * corruption recovery, reviving the background collector if it had paused on read failure.
+     */
+    suspend fun refreshFromStorage(): Boolean = editMutex.withLock {
+        try {
+            val snapshot = toSnapshot(dataStore.data.first())
             publishSnapshot(snapshot)
-            snapshot
+            refreshTrigger.update { it + 1L }
+            true
+        } catch (_: IOException) {
+            false
         }
     }
 
@@ -125,6 +155,7 @@ class AppPreferencesRepository(
         val updated = dataStore.edit { prefs -> transform(prefs) }
         val snapshot = toSnapshot(updated)
         publishSnapshot(snapshot)
+        refreshTrigger.update { it + 1L }
         snapshot
     }
 
@@ -133,6 +164,7 @@ class AppPreferencesRepository(
             putBoolean(MIRROR_AUTO, snapshot.autoBookkeepingEnabled)
             putBoolean(MIRROR_BANK_NOTIFY, snapshot.bankNotifyEnabled)
             putBoolean(MIRROR_BOOT_RESTORE, snapshot.bootAutoRestoreEnabled)
+            putBoolean(MIRROR_BIOMETRIC_LOCK, snapshot.biometricLockEnabled)
         }
     }
 
@@ -293,6 +325,7 @@ class AppPreferencesRepository(
         private const val MIRROR_AUTO = "auto_bookkeeping_enabled"
         private const val MIRROR_BANK_NOTIFY = "bank_notify_enabled"
         private const val MIRROR_BOOT_RESTORE = "boot_auto_restore_enabled"
+        private const val MIRROR_BIOMETRIC_LOCK = "biometric_lock_enabled"
 
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_PRIVACY_MASK = booleanPreferencesKey("privacy_mask_enabled")
@@ -313,18 +346,26 @@ class AppPreferencesRepository(
         private val KEY_DEBUG_SHOW_PILL = booleanPreferencesKey("debug_show_floating_pill")
 
         private fun readInitialMirror(mirror: SharedPreferences?): AppPreferences {
-            if (mirror == null || !mirror.contains(MIRROR_AUTO)) return AppPreferences()
+            if (mirror == null || (!mirror.contains(MIRROR_AUTO) && !mirror.contains(MIRROR_BIOMETRIC_LOCK))) {
+                return AppPreferences()
+            }
             return AppPreferences(
                 autoBookkeepingEnabled = mirror.getBoolean(MIRROR_AUTO, false),
                 bankNotifyEnabled = mirror.getBoolean(MIRROR_BANK_NOTIFY, true),
                 bootAutoRestoreEnabled = mirror.getBoolean(MIRROR_BOOT_RESTORE, true),
+                biometricLockEnabled = mirror.getBoolean(MIRROR_BIOMETRIC_LOCK, false),
             )
         }
 
         fun create(context: Context, scope: CoroutineScope): AppPreferencesRepository {
             val appCtx = context.applicationContext
             val mirror = appCtx.getSharedPreferences(MIRROR_PREFS_NAME, Context.MODE_PRIVATE)
-            return AppPreferencesRepository(appCtx.qingJianPreferencesDataStore, scope, mirror)
+            return AppPreferencesRepository(
+                dataStore = appCtx.qingJianPreferencesDataStore,
+                scope = scope,
+                syncMirror = mirror,
+                corruptionRecoveryGate = qingJianPrefsCorruptionGate,
+            )
         }
     }
 }

@@ -71,6 +71,7 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
     override val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     override val clock: ClockPort = AndroidClockPort
     internal val relockTracker: BackgroundRelockTracker = BackgroundRelockTracker()
+    internal val screenOffRelockMonitor: ScreenOffRelockMonitor = ScreenOffRelockMonitor { relockTracker.onScreenOff(readyData?.appLockUseCase) }
     internal val coldStartAutoHeal: ColdStartAutoHealCoordinator = ColdStartAutoHealCoordinator()
     private val rootServiceSyncLock = Any()
 
@@ -191,6 +192,7 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
     override fun onCreate() {
         super.onCreate()
         crashLogStore = CrashBlackboxHandler.install(this)
+        screenOffRelockMonitor.register(this)
         preferencesRepository = AppPreferencesRepository.create(this, applicationScope)
         debugSessionController = ManualDebugSessionController(
             recorder = manualDebugRecorder,
@@ -276,6 +278,7 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
         }
         activeAlarmRescheduler = AlarmRescheduleCallback { data.rescheduleAllAlarms() }
         readyData = data
+        relockTracker.onLockUseCaseReady(data.appLockUseCase)
         applicationScope.launch(Dispatchers.IO) {
             runTaskRecoveryGate(recoverySignal, prevSignal) {
                 runGuardedStep(diagnostics, "startup", "await_prefs", ::logDiagnosticFallback) {
