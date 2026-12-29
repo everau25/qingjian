@@ -7,6 +7,7 @@
 package com.evenau25.qingjian.ui.add
 
 import com.evenau25.qingjian.CaptureAddPrefill
+import com.evenau25.qingjian.capture.CaptureFullEditSaveRequest
 import com.evenau25.qingjian.core.bookkeeping.CalcKey
 import com.evenau25.qingjian.core.bookkeeping.CalcState
 import com.evenau25.qingjian.core.bookkeeping.CalculatorEngine
@@ -15,6 +16,7 @@ import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
+import com.evenau25.qingjian.domain.usecase.FullEditCaptureContext
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.ui.state.MainUiState
 import com.evenau25.qingjian.ui.state.maskMoneyInMessage
@@ -24,66 +26,6 @@ import java.util.UUID
 
 /** Active modal picker dialog hosted by [AddTransactionSheet]. */
 internal enum class ActiveSheetDialog { NONE, ACCOUNT, TO_ACCOUNT, LEDGER, REFUND, DATE, TIME, DISCOUNT }
-
-/** Storage seam for transient new-entry drafts so pure-JVM tests never share global state. */
-interface AddSheetDraftStorage {
-    fun peek(): SavedAddDraft?
-    fun save(draft: SavedAddDraft?)
-    fun clear()
-}
-
-/**
- * Only plain manual new-entry requests (or follow-up entries created after "保存并再记一笔")
- * may write into the shared [AddDraftStore]. Contextual requests (`editTxId`, `prefill`,
- * `refundOfTxId`, `presetEpochDay`) must never overwrite or pollute the global draft box.
- */
-internal fun canPersistAddSheetDraft(
-    request: AddSheetRequest,
-    continuedAfterKeepOpen: Boolean = false,
-): Boolean = shouldRestoreSavedDraft(request) || continuedAfterKeepOpen
-
-/**
- * ViewModel-scoped transient controller cache keyed by [AddSheetRequest.key].
- * Preserves in-flight form and calculator edits across configuration changes (rotation / theme
- * toggle) and app-lock relocks without touching [AddDraftStore], and clears on dismissal.
- */
-internal class AddSheetSessionCache {
-    private var cached: AddSheetStateController? = null
-
-    fun getOrCreate(
-        request: AddSheetRequest,
-        mainState: MainUiState,
-        zoneId: ZoneId,
-        nowMs: Long = System.currentTimeMillis(),
-        draftStorage: AddSheetDraftStorage = AddDraftStore,
-    ): AddSheetStateController {
-        val existing = cached
-        if (existing != null && existing.request.key == request.key) {
-            return existing
-        }
-        val created = AddSheetStateController.create(
-            request = request,
-            mainState = mainState,
-            zoneId = zoneId,
-            nowMs = nowMs,
-            draftStorage = draftStorage,
-        )
-        cached = created
-        return created
-    }
-
-    fun clear() {
-        cached?.clearStateObserver()
-        cached = null
-    }
-
-    fun flushAndClear() {
-        val cur = cached ?: return
-        cached = null
-        cur.clearStateObserver()
-        cur.onDispose(retainInSession = false)
-    }
-}
 
 /** Immutable snapshot of all form, picker, draft, and async-coordination state for [AddTransactionSheet]. */
 internal data class AddSheetFormState(
@@ -103,6 +45,7 @@ internal data class AddSheetFormState(
     val timeEdited: Boolean = false,
     val pendingPickedDate: LocalDate? = null,
     val draftBannerVisible: Boolean = false,
+    val consumedDraftVersion: Long? = null,
     val activeDialog: ActiveSheetDialog = ActiveSheetDialog.NONE,
     val validationError: String? = null,
     val saving: Boolean = false,
@@ -136,7 +79,11 @@ internal sealed interface AddSheetSubmitDecision {
     data object Ignored : AddSheetSubmitDecision
     data object EvaluatedPendingOperator : AddSheetSubmitDecision
     data class ValidationFailed(val message: String) : AddSheetSubmitDecision
-    data class ReadyToSave(val draft: TransactionDraft, val editTxId: Long?) : AddSheetSubmitDecision
+    data class ReadyToSave(
+        val draft: TransactionDraft,
+        val editTxId: Long?,
+        val fullEditSave: CaptureFullEditSaveRequest? = null,
+    ) : AddSheetSubmitDecision
 }
 
 /**
@@ -245,12 +192,13 @@ internal class AddSheetStateController private constructor(
     }
 
     fun onClearDraftBanner() {
-        draftStorage.clear()
+        state.consumedDraftVersion?.let(draftStorage::clearIfVersion)
         val nextCalc = engine.reset(0L)
         update { it.copy(
             calcState = nextCalc, merchant = "", note = "", discountCents = 0L, refundOfId = null,
             refundSelectionEpoch = it.refundSelectionEpoch + 1L,
             refundAutoFill = RefundAutoFillState(), draftBannerVisible = false,
+            consumedDraftVersion = null,
         ) }
     }
 
@@ -349,35 +297,107 @@ internal class AddSheetStateController private constructor(
             discountCents = cur.discountCents, editReviewStateOverride = cur.editReviewStateOverride,
             newUidProvider = newUidProvider,
         )
+        val fullEditSave = if (cur.editingTx == null) {
+            cur.activePrefill?.captureHandoff?.let { handoff ->
+                val origin = handoff.originCandidate
+                CaptureFullEditSaveRequest(
+                    handoff = handoff,
+                    context = FullEditCaptureContext(
+                        originCandidate = origin,
+                        userEditedAmount = draft.amountCents != origin.amountCents,
+                        userEditedAccount = cur.accountEdited || cur.activePrefill.accountId != origin.accountId,
+                        userEditedMerchant = cur.merchant.trim() != origin.merchant.trim(),
+                        userEditedType = draft.type != origin.type,
+                        userEditedTime = cur.timeEdited || draft.occurredAtMs != origin.occurredAtMs,
+                    ),
+                )
+            }
+        } else {
+            null
+        }
         update { it.copy(saving = true, validationError = null) }
-        return AddSheetSubmitDecision.ReadyToSave(draft = draft, editTxId = cur.editingTx?.id)
+        return AddSheetSubmitDecision.ReadyToSave(
+            draft = draft,
+            editTxId = cur.editingTx?.id,
+            fullEditSave = fullEditSave,
+        )
     }
 
-    /** Applies async save outcome; returns `true` when the sheet should dismiss. */
-    fun onSaveResult(result: Result<Transaction>, keepOpen: Boolean, privacyMask: Boolean): Boolean =
-        result.fold(
-            onSuccess = {
-                draftStorage.clear()
-                if (!keepOpen) {
-                    update { it.copy(saving = false, skipDraftSaveOnDispose = true) }
-                    return@fold true
+    /**
+     * Applies async save outcome; returns `true` only when the save succeeded with `keepOpen = false`
+     * while this request is still active ([isRequestActive]). Only retires the exact draft version
+     * consumed by this standalone manual sheet (never clearing unrelated or newer drafts).
+     */
+    fun onSaveResult(
+        result: Result<Transaction>,
+        keepOpen: Boolean,
+        privacyMask: Boolean,
+        isRequestActive: Boolean = true,
+    ): Boolean = result.fold(
+        onSuccess = {
+            state.consumedDraftVersion?.let(draftStorage::clearIfVersion)
+            if (!isRequestActive) {
+                update {
+                    it.copy(
+                        saving = false,
+                        skipDraftSaveOnDispose = true,
+                        consumedDraftVersion = null,
+                        draftBannerVisible = false,
+                        activePrefill = null,
+                    )
                 }
-                val r = resolveKeepOpenReset(state.kind, state.refundSelectionEpoch, state.ledgerTxsReloadSeq)
-                val nextCalc = engine.reset(0L)
-                update { it.copy(
-                    saving = false, calcState = nextCalc, merchant = "", note = "", discountCents = 0L, refundOfId = r.refundOfId,
-                    refundSelectionEpoch = r.refundSelectionEpoch, ledgerTxsReloadSeq = r.ledgerTxsReloadSeq,
-                    refundAutoFill = r.refundAutoFill, draftBannerVisible = false, categoryEdited = false, accountEdited = false,
-                    activePrefill = null, continuedAfterKeepOpen = true,
-                    resolvedRefundOrigId = null, resolvedRefundOrigEpoch = -1L,
-                ) }
-                false
-            },
-            onFailure = { err ->
-                update { it.copy(saving = false, validationError = maskMoneyInMessage(err.message ?: "保存失败，请检查输入", privacyMask)) }
-                false
-            },
-        )
+                return@fold false
+            }
+            if (!keepOpen) {
+                update {
+                    it.copy(
+                        saving = false,
+                        skipDraftSaveOnDispose = true,
+                        consumedDraftVersion = null,
+                        draftBannerVisible = false,
+                    )
+                }
+                return@fold true
+            }
+            val r = resolveKeepOpenReset(state.kind, state.refundSelectionEpoch, state.ledgerTxsReloadSeq)
+            val nextCalc = engine.reset(0L)
+            update {
+                it.copy(
+                    saving = false,
+                    calcState = nextCalc,
+                    merchant = "",
+                    note = "",
+                    discountCents = 0L,
+                    refundOfId = r.refundOfId,
+                    refundSelectionEpoch = r.refundSelectionEpoch,
+                    ledgerTxsReloadSeq = r.ledgerTxsReloadSeq,
+                    refundAutoFill = r.refundAutoFill,
+                    draftBannerVisible = false,
+                    consumedDraftVersion = null,
+                    categoryEdited = false,
+                    accountEdited = false,
+                    activePrefill = null,
+                    continuedAfterKeepOpen = true,
+                    resolvedRefundOrigId = null,
+                    resolvedRefundOrigEpoch = -1L,
+                )
+            }
+            false
+        },
+        onFailure = { err ->
+            if (!isRequestActive) {
+                update { it.copy(saving = false) }
+                return@fold false
+            }
+            update {
+                it.copy(
+                    saving = false,
+                    validationError = maskMoneyInMessage(err.message ?: "保存失败，请检查输入", privacyMask),
+                )
+            }
+            false
+        },
+    )
 
     /** Explicitly settles sheet closure, saving a non-empty plain new draft once without double-saving on dispose. */
     fun closeWithDraftCheck(): Boolean {
@@ -385,22 +405,37 @@ internal class AddSheetStateController private constructor(
         update { it.copy(skipDraftSaveOnDispose = true) }
         if (!canPersistAddSheetDraft(request, cur.continuedAfterKeepOpen) || cur.saving) return false
         val draft = cur.toSavedAddDraft()
-        draftStorage.save(draft)
-        return draft.hasContent
+        if (shouldRestoreSavedDraft(request)) {
+            if (draft.hasContent) {
+                draftStorage.save(draft)
+                update { it.copy(consumedDraftVersion = null) }
+                return true
+            }
+            cur.consumedDraftVersion?.let(draftStorage::clearIfVersion)
+            update { it.copy(consumedDraftVersion = null) }
+            return false
+        }
+        if (!draft.hasContent) return false
+        return draftStorage.saveIfAbsent(draft) != null
     }
 
     /**
-     * Persists an unsettled non-empty plain new draft when the sheet actually closes.
+     * Persists an unsettled non-empty plain new draft when the sheet actually closes (idempotent).
      * When [retainInSession] is `true` (e.g. rotation / theme toggle / app-lock while the request
      * remains active in ViewModel), the cached controller keeps edits alive without touching [AddDraftStore].
      */
     fun onDispose(retainInSession: Boolean = false) {
         if (retainInSession) return
         val cur = state
+        update { it.copy(skipDraftSaveOnDispose = true) }
         if (!canPersistAddSheetDraft(request, cur.continuedAfterKeepOpen)) return
         val draft = cur.toSavedAddDraft()
-        if (shouldPersistDraftOnDispose(isEditRequest, cur.saving, cur.skipDraftSaveOnDispose, draft)) {
+        if (!shouldPersistDraftOnDispose(isEditRequest, cur.saving, cur.skipDraftSaveOnDispose, draft)) return
+        if (shouldRestoreSavedDraft(request)) {
             draftStorage.save(draft)
+            update { it.copy(consumedDraftVersion = null) }
+        } else {
+            draftStorage.saveIfAbsent(draft)
         }
     }
 
@@ -423,7 +458,8 @@ internal class AddSheetStateController private constructor(
             val initialRefundOrig = loadedEdit?.refundOriginal
                 ?: (editingTx?.refundOfId ?: request.refundOfTxId ?: request.prefill?.refundOfId)
                     ?.let { id -> mainState.allLedgerTransactions.firstOrNull { it.id == id } }
-            val restoredDraft = if (shouldRestoreSavedDraft(request)) draftStorage.peek() else null
+            val restoredEntry = if (shouldRestoreSavedDraft(request)) draftStorage.peekVersioned() else null
+            val restoredDraft = restoredEntry?.draft
             val init = resolveInitialAddSheetForm(request, mainState, editingTx, initialRefundOrig, restoredDraft, zoneId, nowMs)
             val engine = CalculatorEngine(init.amountCents)
             val initialState = AddSheetFormState(
@@ -431,7 +467,8 @@ internal class AddSheetStateController private constructor(
                 categoryId = init.categoryId, accountId = init.accountId, toAccountId = init.toAccountId,
                 ledgerId = init.ledgerId, refundOfId = init.refundOfId, merchant = init.merchant, note = init.note,
                 discountCents = init.discountCents, refundAutoFill = init.refundAutoFill, occurredAtMs = init.occurredAtMs,
-                draftBannerVisible = restoredDraft != null, categoryEdited = restoredDraft != null, accountEdited = restoredDraft != null,
+                draftBannerVisible = restoredDraft != null, consumedDraftVersion = restoredEntry?.version,
+                categoryEdited = restoredDraft != null, accountEdited = restoredDraft != null,
                 activePrefill = request.prefill,
             )
             return AddSheetStateController(request, engine, initialState, draftStorage, onStateChanged)

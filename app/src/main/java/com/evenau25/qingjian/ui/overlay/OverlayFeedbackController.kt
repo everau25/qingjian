@@ -71,7 +71,7 @@ class OverlayFeedbackController(
         val isDryRun: Boolean,
         val onCommit: (CaptureUserOverrides?) -> Unit,
         val onDismiss: () -> Unit,
-        val onHandoff: () -> Unit,
+        val onProgrammaticDismiss: () -> Unit,
         val onFullEdit: (PendingCaptureCandidate, CaptureUserOverrides?) -> Unit,
     )
 
@@ -117,11 +117,42 @@ class OverlayFeedbackController(
             isDryRun = false,
             onCommit = onCommit,
             onDismiss = onDismiss,
-            onHandoff = onHandoffToFullEdit,
+            onProgrammaticDismiss = onHandoffToFullEdit,
             onFullEdit = { cand, overrides ->
                 liveUpdate.cancel()
                 onHandoffToFullEdit()
                 onOpenFullEdit(cand, overrides)
+            },
+        )
+    }
+
+    override fun showPendingOverlayWithFullEdit(
+        taskId: Long,
+        candidate: PendingCaptureCandidate,
+        countdownSec: Int,
+        onCommit: (CaptureUserOverrides?) -> Unit,
+        onDismiss: () -> Unit,
+        onProgrammaticDismiss: () -> Unit,
+        onRequestFullEdit: (CaptureUserOverrides?) -> Unit,
+    ) {
+        val style = feedbackStyleProvider()
+        val wm = windowManager
+        val canDraw = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
+        if (style == FeedbackStyle.LIVE_ONLY || wm == null || !canDraw) {
+            onCommit(null)
+            return
+        }
+        presentOverlay(
+            wm = wm,
+            candidate = candidate,
+            countdownSec = countdownSec,
+            isDryRun = false,
+            onCommit = onCommit,
+            onDismiss = onDismiss,
+            onProgrammaticDismiss = onProgrammaticDismiss,
+            onFullEdit = { _, overrides ->
+                liveUpdate.cancel()
+                onRequestFullEdit(overrides)
             },
         )
     }
@@ -214,7 +245,7 @@ class OverlayFeedbackController(
             isDryRun = true,
             onCommit = { activeOverlay = null },
             onDismiss = { activeOverlay = null },
-            onHandoff = { activeOverlay = null },
+            onProgrammaticDismiss = { activeOverlay = null },
             onFullEdit = { _, _ -> activeOverlay = null },
         )
         return true
@@ -227,10 +258,10 @@ class OverlayFeedbackController(
         isDryRun: Boolean,
         onCommit: (CaptureUserOverrides?) -> Unit,
         onDismiss: () -> Unit,
-        onHandoff: () -> Unit,
+        onProgrammaticDismiss: () -> Unit,
         onFullEdit: (PendingCaptureCandidate, CaptureUserOverrides?) -> Unit,
     ) {
-        val request = OverlayRequest(wm, candidate, countdownSec.coerceAtLeast(0), isDryRun, onCommit, onDismiss, onHandoff, onFullEdit)
+        val request = OverlayRequest(wm, candidate, countdownSec.coerceAtLeast(0), isDryRun, onCommit, onDismiss, onProgrammaticDismiss, onFullEdit)
         mainHandler.post {
             when (
                 val plan = presentation.onPresent(
@@ -343,7 +374,7 @@ class OverlayFeedbackController(
             if (plan.hadLoading && notifyDismiss) {
                 if (first != null && !first.isDryRun) {
                     liveUpdate.cancel()
-                    first.onHandoff()
+                    first.onProgrammaticDismiss()
                 }
                 plan.drained.drop(1).filterNot { it.isDryRun }.forEach { it.onCommit(null) }
                 return true
@@ -354,7 +385,7 @@ class OverlayFeedbackController(
         val wasVisible = current.dismissImmediate(notifyDismiss = false)
         if (wasVisible && notifyDismiss && first != null && !first.isDryRun) {
             liveUpdate.cancel()
-            first.onHandoff()
+            first.onProgrammaticDismiss()
         }
         plan.drained.drop(1).filterNot { it.isDryRun }.forEach { it.onCommit(null) }
         return wasVisible

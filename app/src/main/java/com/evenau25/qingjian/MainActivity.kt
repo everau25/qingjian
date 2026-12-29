@@ -202,6 +202,7 @@ class MainActivity : ComponentActivity() {
                                 data = result.data,
                                 prefsRepo = app.preferencesRepository,
                                 rootHealthy = app.rootHealthy,
+                                fullEditHandoff = app.fullEditHandoff,
                             ),
                         )
                         AppRoot(
@@ -305,6 +306,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         val app = qingJianApp
+        if (isFinishing && !isChangingConfigurations) {
+            (pendingDeepLink.value as? AppDeepLink.OpenAdd)?.prefillToken?.let(app::discardUnconsumedPrefill)
+        }
         app.relockTracker.removeAuthInvalidationListener(authInvalidationListener)
         activePromptSignal?.cancel()
         activePromptSignal = null
@@ -375,6 +379,9 @@ class MainActivity : ComponentActivity() {
         )
         clearDeepLinkExtras(intent)
         resolveDeepLinkFromExtras(extras) { deepLinkSeq.incrementAndGet() }?.let { link ->
+            val prevToken = (pendingDeepLink.value as? AppDeepLink.OpenAdd)?.prefillToken
+            val nextToken = (link as? AppDeepLink.OpenAdd)?.prefillToken
+            if (prevToken != null && prevToken != nextToken) qingJianApp.discardUnconsumedPrefill(prevToken)
             pendingDeepLink.value = link
         }
     }

@@ -12,6 +12,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.CopyOnWriteArraySet
 
+/** Categorizes why [BackgroundRelockTracker] triggered a session relock or lifecycle teardown. */
+internal enum class RelockReason {
+    SCREEN_OFF,
+    BACKGROUND_TIMEOUT,
+    ACTIVITY_FINISH,
+}
+
 /**
  * Process-scoped monotonic background-relock tracker shared across [MainActivity] instances
  * (aligned with the process-singleton [AppLockUseCase] lifecycle):
@@ -38,6 +45,7 @@ internal class BackgroundRelockTracker(
     private val retiredInstanceIds: MutableSet<Long> = HashSet()
     private var activeOwnerInstanceId: Long? = null
     private val authInvalidationListeners = CopyOnWriteArraySet<(Long) -> Unit>()
+    private val relockListeners = CopyOnWriteArraySet<(RelockReason) -> Unit>()
     private val _lockRefreshSeq = MutableStateFlow(0L)
     val lockRefreshSeq: StateFlow<Long> = _lockRefreshSeq.asStateFlow()
 
@@ -50,6 +58,14 @@ internal class BackgroundRelockTracker(
 
     fun removeAuthInvalidationListener(listener: (Long) -> Unit) {
         authInvalidationListeners.remove(listener)
+    }
+
+    fun addRelockListener(listener: (RelockReason) -> Unit) {
+        relockListeners.add(listener)
+    }
+
+    fun removeRelockListener(listener: (RelockReason) -> Unit) {
+        relockListeners.remove(listener)
     }
 
     /**
@@ -80,6 +96,7 @@ internal class BackgroundRelockTracker(
             }
         }
         notifyAuthInvalidated(invalidatedGen)
+        notifyRelocked(RelockReason.SCREEN_OFF)
         return relockedNow
     }
 
@@ -131,6 +148,7 @@ internal class BackgroundRelockTracker(
         instanceId: Long = DEFAULT_INSTANCE_ID,
     ): Boolean {
         var invalidatedGen: Long? = null
+        var finishedSession = false
         val relocked = synchronized(this) {
             releaseStartedAndUpdateOwner(instanceId)
             if (instanceId in retiredInstanceIds) return@synchronized false
@@ -138,6 +156,7 @@ internal class BackgroundRelockTracker(
             if (isChangingConfigurations) return@synchronized false
             if (isFinishing) {
                 retiredInstanceIds.add(instanceId)
+                finishedSession = true
                 return@synchronized relockAndResetLocked(lockUseCase) { invalidatedGen = it }
             }
             if (isBiometricPromptActive) return@synchronized false
@@ -150,6 +169,7 @@ internal class BackgroundRelockTracker(
             false
         }
         invalidatedGen?.let(::notifyAuthInvalidated)
+        if (finishedSession) notifyRelocked(RelockReason.ACTIVITY_FINISH)
         return relocked
     }
 
@@ -159,14 +179,17 @@ internal class BackgroundRelockTracker(
         instanceId: Long = DEFAULT_INSTANCE_ID,
     ): Boolean {
         var invalidatedGen: Long? = null
+        var finishedSession = false
         val relocked = synchronized(this) {
             if (isChangingConfigurations) return@synchronized false
             releaseStartedAndUpdateOwner(instanceId)
             if (!retiredInstanceIds.add(instanceId)) return@synchronized false
             if (startedInstanceIds.isNotEmpty() || isSupersededByOtherOwner(instanceId)) return@synchronized false
+            finishedSession = true
             relockAndResetLocked(lockUseCase) { invalidatedGen = it }
         }
         invalidatedGen?.let(::notifyAuthInvalidated)
+        if (finishedSession) notifyRelocked(RelockReason.ACTIVITY_FINISH)
         return relocked
     }
 
@@ -174,11 +197,16 @@ internal class BackgroundRelockTracker(
     fun consumeShouldRelockOnStart(
         elapsedRealtimeMs: Long,
         instanceId: Long = DEFAULT_INSTANCE_ID,
-    ): Boolean {
+    ): Boolean = consumeRelockReasonOnStartLocked(elapsedRealtimeMs, instanceId) != null
+
+    private fun consumeRelockReasonOnStartLocked(
+        elapsedRealtimeMs: Long,
+        instanceId: Long,
+    ): RelockReason? {
         if (instanceId == DEFAULT_INSTANCE_ID) {
             retiredInstanceIds.remove(DEFAULT_INSTANCE_ID)
         } else if (instanceId in retiredInstanceIds) {
-            return false
+            return null
         }
         startedInstanceIds.add(instanceId)
         activeOwnerInstanceId = instanceId
@@ -186,10 +214,10 @@ internal class BackgroundRelockTracker(
         val bgAt = backgroundedAtElapsedMs
         forceImmediateRelock = false
         backgroundedAtElapsedMs = null
-        if (forced) return true
-        if (bgAt == null) return false
+        if (forced) return RelockReason.SCREEN_OFF
+        if (bgAt == null) return null
         val awayMs = elapsedRealtimeMs - bgAt
-        return awayMs >= gracePeriodMs || awayMs < 0L
+        return if (awayMs >= gracePeriodMs || awayMs < 0L) RelockReason.BACKGROUND_TIMEOUT else null
     }
 
     @Synchronized
@@ -217,12 +245,14 @@ internal class BackgroundRelockTracker(
         instanceId: Long = DEFAULT_INSTANCE_ID,
     ): Boolean {
         var invalidatedGen: Long? = null
+        var relockReason: RelockReason? = null
         val relocked = synchronized(this) {
-            val shouldRelock = consumeShouldRelockOnStart(
+            val reason = consumeRelockReasonOnStartLocked(
                 elapsedRealtimeMs = elapsedRealtimeMs,
                 instanceId = instanceId,
             )
-            if (shouldRelock && lockUseCase != null) {
+            relockReason = reason
+            if (reason != null && lockUseCase != null) {
                 pendingScreenOffRelock = false
                 authGeneration += 1L
                 invalidatedGen = authGeneration
@@ -234,6 +264,7 @@ internal class BackgroundRelockTracker(
             }
         }
         invalidatedGen?.let(::notifyAuthInvalidated)
+        relockReason?.let(::notifyRelocked)
         return relocked
     }
 
@@ -244,12 +275,14 @@ internal class BackgroundRelockTracker(
         instanceId: Long = DEFAULT_INSTANCE_ID,
     ): Boolean {
         var invalidatedGen: Long? = null
+        var finishedSession = false
         val relocked = synchronized(this) {
             val shouldRelock = consumeShouldRelockOnDestroy(
                 isFinishing = isFinishing,
                 isChangingConfigurations = isChangingConfigurations,
                 instanceId = instanceId,
             )
+            finishedSession = shouldRelock
             if (shouldRelock && lockUseCase != null) {
                 pendingScreenOffRelock = false
                 authGeneration += 1L
@@ -262,6 +295,7 @@ internal class BackgroundRelockTracker(
             }
         }
         invalidatedGen?.let(::notifyAuthInvalidated)
+        if (finishedSession) notifyRelocked(RelockReason.ACTIVITY_FINISH)
         return relocked
     }
 
@@ -298,6 +332,12 @@ internal class BackgroundRelockTracker(
     private fun notifyAuthInvalidated(invalidatedGen: Long) {
         for (listener in authInvalidationListeners) {
             listener(invalidatedGen)
+        }
+    }
+
+    private fun notifyRelocked(reason: RelockReason) {
+        for (listener in relockListeners) {
+            listener(reason)
         }
     }
 

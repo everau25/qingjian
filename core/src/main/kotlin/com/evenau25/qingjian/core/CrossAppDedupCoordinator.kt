@@ -332,6 +332,10 @@ object CrossAppDedupCoordinator {
             rightProvider in EXTERNAL_WALLET_PROVIDERS &&
             leftProvider != rightProvider
 
+    /** Returns `true` ONLY when [origin] carries genuine bank-tier evidence (`BANK_APP` or `BANK_SMS`). */
+    fun isBankTierOrigin(origin: String): Boolean =
+        isBankTier(classifySourceChannel(origin, isBankNotificationHint = null))
+
     private fun isBankTier(channel: CrossSourceChannel): Boolean =
         channel == CrossSourceChannel.BANK_APP || channel == CrossSourceChannel.BANK_SMS
 

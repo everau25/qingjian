@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.evenau25.qingjian.capture.CaptureFullEditSaveRequest
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
@@ -72,9 +73,9 @@ internal fun AddTransactionSheet(
     request: AddSheetRequest,
     state: MainUiState,
     zoneId: ZoneId,
-    onSave: (draft: TransactionDraft, editTxId: Long?, onDone: (Result<Transaction>) -> Unit) -> Unit,
+    onSave: (draft: TransactionDraft, editTxId: Long?, fullEditSave: CaptureFullEditSaveRequest?, onDone: (Result<Transaction>) -> Unit) -> Unit,
     onManageCategories: () -> Unit,
-    onDismiss: (savedDraft: Boolean) -> Unit,
+    onDismiss: (savedDraft: Boolean, reason: AddSheetDismissReason) -> Unit,
     onLoadEditTransaction: suspend (Long) -> LoadedEditTransaction? = { null },
     onLoadRefundOriginal: suspend (Long, Long?) -> LoadedRefundOriginal? = { _, _ -> null },
     onLoadLedgerTransactions: suspend (Long) -> List<Transaction> = { emptyList() },
@@ -88,6 +89,7 @@ internal fun AddTransactionSheet(
     val focusManager = LocalFocusManager.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val latestRequestKey by rememberUpdatedState(request.key)
     val latestEditTxId by rememberUpdatedState(request.editTxId)
     val latestPrivacyMask by rememberUpdatedState(state.prefs.privacyMaskEnabled)
     val latestIsRequestActive by rememberUpdatedState(isRequestActive)
@@ -106,7 +108,7 @@ internal fun AddTransactionSheet(
         if (!controller.needsEditLoad(targetId)) return@LaunchedEffect
         controller.markEditLoading(targetId)
         val loaded = onLoadEditTransaction(targetId)
-        if (latestEditTxId != targetId) return@LaunchedEffect
+        if (latestRequestKey != request.key || latestEditTxId != targetId) return@LaunchedEffect
         controller.onEditLoaded(targetId, loaded)
     }
 
@@ -142,7 +144,7 @@ internal fun AddTransactionSheet(
     val selectedToAccount = resolveAccountById(form.toAccountId, state.accountsById, state.allAccounts)
 
     fun closeWithDraftCheck() {
-        onDismiss(controller.closeWithDraftCheck())
+        onDismiss(controller.closeWithDraftCheck(), AddSheetDismissReason.USER_CANCEL)
     }
 
     fun submit(keepOpen: Boolean) {
@@ -155,9 +157,18 @@ internal fun AddTransactionSheet(
             categoriesById = state.categoriesById,
         )
         if (decision is AddSheetSubmitDecision.ReadyToSave) {
-            onSave(decision.draft, decision.editTxId) { result ->
-                if (controller.onSaveResult(result, keepOpen, latestPrivacyMask)) {
-                    onDismiss(false)
+            val submittedController = controller
+            val checkStillActive = isRequestActive
+            val dismissThisRequest = onDismiss
+            onSave(decision.draft, decision.editTxId, decision.fullEditSave) { result ->
+                if (submittedController.onSaveResult(
+                        result = result,
+                        keepOpen = keepOpen,
+                        privacyMask = latestPrivacyMask,
+                        isRequestActive = checkStillActive(),
+                    )
+                ) {
+                    dismissThisRequest(false, AddSheetDismissReason.SAVE_COMPLETED)
                 }
             }
         }

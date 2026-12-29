@@ -7,13 +7,18 @@
 package com.evenau25.qingjian
 
 import com.evenau25.qingjian.capture.CaptureDiagnosticSink
+import com.evenau25.qingjian.capture.CaptureFullEditHandoff
 import com.evenau25.qingjian.capture.CaptureProcessor
+import com.evenau25.qingjian.capture.CaptureRuntimeHost
+import com.evenau25.qingjian.capture.FullEditHandoffCoordinator
+import com.evenau25.qingjian.capture.PendingOverlayDedupCoordinator
 import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.data.DataOpenResult
+import com.evenau25.qingjian.data.QingJianDataLayer
 import com.evenau25.qingjian.diag.PiiScrubber
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.model.TransactionReviewState
@@ -24,6 +29,7 @@ import com.evenau25.qingjian.domain.port.CaptureLedgerPort
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
+import com.evenau25.qingjian.domain.port.ClockPort
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.QueuedTaskDescriptor
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
@@ -56,11 +62,13 @@ data class CaptureAddPrefill(
     val timeExplicit: Boolean = true,
     val identities: List<TransactionIdentity> = emptyList(),
     val discountCents: Long = 0L,
+    val captureHandoff: CaptureFullEditHandoff? = null,
 )
 
 internal fun buildCaptureAddPrefill(
     candidate: PendingCaptureCandidate,
     overrides: CaptureUserOverrides?,
+    captureHandoff: CaptureFullEditHandoff? = null,
 ): CaptureAddPrefill {
     val effectiveType = overrides?.type ?: candidate.type
     val effectiveRefundOfId = candidate.refundOfId.takeIf { effectiveType == TransactionKind.REFUND }
@@ -87,8 +95,33 @@ internal fun buildCaptureAddPrefill(
         } else {
             0L
         },
+        captureHandoff = captureHandoff,
     )
 }
+
+internal fun createAppFullEditHandoffCoordinator(
+    host: CaptureRuntimeHost,
+    pendingOverlayDedup: PendingOverlayDedupCoordinator,
+    clock: ClockPort,
+    readyDataProvider: () -> QingJianDataLayer?,
+    launchFullEditActivity: (Long) -> Boolean,
+): FullEditHandoffCoordinator = FullEditHandoffCoordinator(
+    pendingOverlayDedup = pendingOverlayDedup,
+    runtimeScope = host.applicationScope,
+    ledgerProvider = { host.captureLedger },
+    tasksProvider = { host.recognitionTasks },
+    commitFullEdit = { draft, ctx -> readyDataProvider()?.capturePipelineUseCase?.commitFullEditHandoff(draft, ctx) },
+    absorbFollowUp = { txId, ctx, cap, bill, key ->
+        readyDataProvider()?.capturePipelineUseCase?.absorbFullEditFollowUp(txId, ctx, cap, bill, key)
+    },
+    launchFullEditActivity = launchFullEditActivity,
+    replayFollowUp = { fu, parentSaved, allowAttach ->
+        CaptureProcessor(host).replayDeferredFollowUp(fu, parentSaved, allowAttach)
+    },
+    onStateChanged = host::onCaptureStateChanged,
+    nowMs = clock::nowMillis,
+    zoneId = clock::zoneId,
+)
 
 /** Escapes characters for compact single-line diagnostic JSON string values. */
 private fun escapeDiagJsonString(value: String): String = buildString(value.length) {

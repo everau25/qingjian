@@ -32,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -157,6 +158,7 @@ fun AppRoot(
         lockSettingEnabled = state.prefs.biometricLockEnabled,
     )
     val appLocked = isAppLockedForGate(lockGate)
+    LaunchedEffect(lockGate) { resolveHandoffAppLocked(lockGate)?.let(viewModel::onAppLockedChanged) }
     val showContent = contentRevealed || !appLocked
     SideEffect {
         if (lockGate == AppLockUiGate.UNLOCKED && !contentRevealed) {
@@ -168,9 +170,10 @@ fun AppRoot(
         if (lockGate != AppLockUiGate.UNLOCKED) return@LaunchedEffect
         val link = pendingDeepLink ?: return@LaunchedEffect
         when (link) {
-            is AppDeepLink.OpenAdd -> viewModel.openAddSheet(
-                prefill = resolveOpenAddPrefill(link, app::consumeCapturePrefill),
-            )
+            is AppDeepLink.OpenAdd -> {
+                val resolved = resolveOpenAddPrefill(link, app::consumeCapturePrefill)
+                if (shouldOpenAddForDeepLink(link, resolved)) viewModel.openAddSheet(prefill = resolved)
+            }
             is AppDeepLink.EditTransaction -> viewModel.openAddSheet(editTxId = link.transactionId)
             is AppDeepLink.OpenRootCenter -> navController.navigate(RootCenterRoute) { launchSingleTop = true }
         }
@@ -185,7 +188,7 @@ fun AppRoot(
 
     BackHandler(enabled = lockGate == AppLockUiGate.UNLOCKED && (addSheetRequest != null || canPopSubpage || !isOnHomeTab)) {
         when (resolveBackAction(addSheetRequest != null, canPopSubpage, isOnHomeTab)) {
-            BackAction.CLOSE_ADD_SHEET -> viewModel.dismissAddSheet()
+            BackAction.CLOSE_ADD_SHEET -> viewModel.dismissAddSheet(expectedKey = addSheetRequest?.key)
             BackAction.POP_BACK_STACK -> navController.popBackStack()
             BackAction.SWITCH_TO_HOME -> switchTab(navController, HomeRoute)
             BackAction.EXIT_APP -> onExitApp()
@@ -352,22 +355,30 @@ fun AppRoot(
 
             if (shouldShowInAppModal(appLocked = appLocked, requested = addSheetRequest != null)) {
                 addSheetRequest?.let { req ->
-                    AddTransactionSheet(
-                        request = req,
-                        state = state,
-                        zoneId = viewModel.zoneId,
-                        onLoadEditTransaction = viewModel::loadEditTransaction,
-                        onLoadRefundOriginal = viewModel::loadRefundOriginal,
-                        onLoadLedgerTransactions = viewModel::loadLedgerTransactions,
-                        acquireController = viewModel::acquireAddSheetController,
-                        isRequestActive = { viewModel.isAddSheetRequestActive(req.key) },
-                        onSave = { draft, editId, onDone -> viewModel.saveTransaction(draft, editId, onDone) },
-                        onManageCategories = { navController.navigate(CategoryManageRoute) },
-                        onDismiss = { savedDraft ->
-                            viewModel.dismissAddSheet()
-                            if (savedDraft) scope.launch { snackbar.showSnackbar("已暂存草稿") }
-                        },
-                    )
+                    key(req.key) {
+                        AddTransactionSheet(
+                            request = req,
+                            state = state,
+                            zoneId = viewModel.zoneId,
+                            onLoadEditTransaction = viewModel::loadEditTransaction,
+                            onLoadRefundOriginal = viewModel::loadRefundOriginal,
+                            onLoadLedgerTransactions = viewModel::loadLedgerTransactions,
+                            acquireController = viewModel::acquireAddSheetController,
+                            isRequestActive = { viewModel.isAddSheetRequestActive(req.key) },
+                            onSave = { draft, editId, fullEditSave, onDone ->
+                                viewModel.saveTransaction(
+                                    draft = draft, editTransactionId = editId, fullEditSave = fullEditSave,
+                                    isSheetStillActive = { viewModel.isAddSheetRequestActive(req.key) }, onResult = onDone,
+                                )
+                            },
+                            onManageCategories = { navController.navigate(CategoryManageRoute) },
+                            onDismiss = { savedDraft, reason ->
+                                if (viewModel.dismissAddSheet(expectedKey = req.key, reason = reason) && savedDraft) {
+                                    scope.launch { snackbar.showSnackbar("已暂存草稿") }
+                                }
+                            },
+                        )
+                    }
                 }
             }
 

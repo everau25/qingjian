@@ -15,6 +15,7 @@ import com.evenau25.qingjian.capture.AlarmRescheduleCallback
 import com.evenau25.qingjian.capture.CaptureDiagnosticSink
 import com.evenau25.qingjian.capture.CaptureRuntimeHost
 import com.evenau25.qingjian.capture.CaptureSettingsSnapshot
+import com.evenau25.qingjian.capture.FullEditHandoffCoordinator
 import com.evenau25.qingjian.capture.PaymentRecognitionQueue
 import com.evenau25.qingjian.capture.PendingOverlayDedupCoordinator
 import com.evenau25.qingjian.capture.RecognitionLiveUpdate
@@ -58,7 +59,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Application-wide dependency container implementing [CaptureRuntimeHost] and [AlarmServiceHost].
@@ -176,6 +176,9 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
 
     override val pendingOverlayDedup: PendingOverlayDedupCoordinator = PendingOverlayDedupCoordinator()
 
+    override lateinit var fullEditHandoff: FullEditHandoffCoordinator
+        private set
+
     private lateinit var debugSessionController: ManualDebugSessionController
 
     lateinit var debugFloatingPill: DebugFloatingPillController
@@ -186,8 +189,6 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
 
     private val globalAutoGen = AtomicLong(0L)
     private val pkgAutoGen = ConcurrentHashMap<String, AtomicLong>()
-    private val prefillSeq = AtomicLong(0L)
-    private val pendingPrefill = AtomicReference<Pair<Long, CaptureAddPrefill>?>(null)
 
     override fun onCreate() {
         super.onCreate()
@@ -215,6 +216,8 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
                 runCatching { startActivity(createRootCenterIntent()) }
             },
         )
+        fullEditHandoff = createAppFullEditHandoffCoordinator(this, pendingOverlayDedup, clock, { readyData }, ::launchFullEditIntent)
+        relockTracker.addRelockListener { reason -> fullEditHandoff.onAppRelocked(includeHandingOff = reason != RelockReason.BACKGROUND_TIMEOUT) }
         overlayController = buildOverlayController()
         captureQueue = PaymentRecognitionQueue(this) { isDatabaseAvailable && RootPrivilegeManager.isRootEverAuthorized(this) }
         activeTaskRecovery = CompletableDeferred()
@@ -458,20 +461,19 @@ class QingJianApp : Application(), CaptureRuntimeHost, AlarmServiceHost {
             RootCaptureService.isStreamConnected()
     }
 
-    fun consumeCapturePrefill(token: Long): CaptureAddPrefill? {
-        val current = pendingPrefill.get() ?: return null
-        if (current.first != token) return null
-        return if (pendingPrefill.compareAndSet(current, null)) current.second else null
+    fun consumeCapturePrefill(token: Long): CaptureAddPrefill? = fullEditHandoff.consumePrefill(token)
+
+    internal fun discardUnconsumedPrefill(token: Long) { fullEditHandoff.discardUnconsumedPrefill(token) }
+
+    private fun launchFullEditIntent(prefillToken: Long): Boolean {
+        val intent = createMainActivityIntent()
+            .putExtra(CaptureRuntimeHost.EXTRA_OPEN_ADD, true)
+            .putExtra(EXTRA_PREFILL_TOKEN, prefillToken)
+        return runCatching { startActivity(intent); true }.getOrDefault(false)
     }
 
     private fun openFullEditFromOverlay(candidate: PendingCaptureCandidate, overrides: CaptureUserOverrides?) {
-        val prefill = buildCaptureAddPrefill(candidate, overrides)
-        val token = prefillSeq.incrementAndGet()
-        pendingPrefill.set(token to prefill)
-        val intent = createMainActivityIntent()
-            .putExtra(CaptureRuntimeHost.EXTRA_OPEN_ADD, true)
-            .putExtra(EXTRA_PREFILL_TOKEN, token)
-        runCatching { startActivity(intent) }
+        fullEditHandoff.startStandaloneHandoff(candidate, overrides)
     }
 
     private fun buildOverlayController(): OverlayFeedbackController =

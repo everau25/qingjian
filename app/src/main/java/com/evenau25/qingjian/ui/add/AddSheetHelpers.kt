@@ -30,51 +30,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 
-/** Request payload opening [AddTransactionSheet]. */
-@Immutable
-data class AddSheetRequest(
-    val key: Long,
-    val editTxId: Long? = null,
-    val refundOfTxId: Long? = null,
-    val presetEpochDay: Long? = null,
-    val prefill: CaptureAddPrefill? = null,
-)
-
-/** Transient in-memory draft retained when the user closes a non-empty new-entry sheet. */
-@Immutable
-data class SavedAddDraft(
-    val kind: TransactionKind,
-    val amountCents: Long,
-    val categoryId: Long?,
-    val accountId: Long?,
-    val toAccountId: Long?,
-    val ledgerId: Long?,
-    val refundOfId: Long?,
-    val merchant: String,
-    val note: String,
-    val occurredAtMs: Long,
-    val discountCents: Long = 0L,
-) {
-    val hasContent: Boolean
-        get() = amountCents > 0L || discountCents > 0L || merchant.isNotBlank() || note.isNotBlank() || refundOfId != null
-}
-
-/** Process-local draft holder (never touches disk during composition, never used in edit mode). */
-object AddDraftStore : AddSheetDraftStorage {
-    @Volatile
-    private var cached: SavedAddDraft? = null
-
-    override fun peek(): SavedAddDraft? = cached?.takeIf { it.hasContent }
-
-    override fun save(draft: SavedAddDraft?) {
-        cached = draft?.takeIf { it.hasContent }
-    }
-
-    override fun clear() {
-        cached = null
-    }
-}
-
 private val DATE_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM月dd日 HH:mm", Locale.CHINA)
 private val SHORT_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.ROOT)
 
@@ -156,12 +111,6 @@ internal fun initialEditLoadState(
         ),
     )
 }
-
-internal fun shouldRestoreSavedDraft(request: AddSheetRequest): Boolean =
-    request.editTxId == null &&
-        request.refundOfTxId == null &&
-        request.prefill == null &&
-        request.presetEpochDay == null
 
 internal fun shouldPersistDraftOnDispose(
     isEditRequest: Boolean,

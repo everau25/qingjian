@@ -42,22 +42,34 @@ import java.time.ZoneId
 class AddSheetStateControllerTest {
 
     private class FakeDraftStorage(initial: SavedAddDraft? = null) : AddSheetDraftStorage {
-        private var stored: SavedAddDraft? = initial?.takeIf { it.hasContent }
+        private val delegate = InMemoryAddSheetDraftStorage(initial)
         var saveCalls: Int = 0
             private set
         var clearCalls: Int = 0
             private set
 
-        override fun peek(): SavedAddDraft? = stored?.takeIf { it.hasContent }
+        override fun peekVersioned(): VersionedAddDraft? = delegate.peekVersioned()
 
-        override fun save(draft: SavedAddDraft?) {
+        override fun save(draft: SavedAddDraft?): Long? {
             saveCalls += 1
-            stored = draft?.takeIf { it.hasContent }
+            return delegate.save(draft)
+        }
+
+        override fun saveIfAbsent(draft: SavedAddDraft): Long? {
+            val ver = delegate.saveIfAbsent(draft)
+            if (ver != null) saveCalls += 1
+            return ver
+        }
+
+        override fun clearIfVersion(expectedVersion: Long): Boolean {
+            val cleared = delegate.clearIfVersion(expectedVersion)
+            if (cleared) clearCalls += 1
+            return cleared
         }
 
         override fun clear() {
             clearCalls += 1
-            stored = null
+            delegate.clear()
         }
     }
 
@@ -1303,11 +1315,16 @@ class AddSheetStateControllerTest {
         } ?: error("Unable to locate qingjian repository root")
 
         val vmSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/state/LedgerViewModel.kt").readText(Charsets.UTF_8)
-        vmSrc shouldContain "AddSheetSessionCache()"
+        vmSrc shouldContain "AddSheetHostCoordinator("
         vmSrc shouldContain "acquireAddSheetController"
         vmSrc shouldContain "isAddSheetRequestActive"
-        vmSrc shouldContain "addSheetSession.clear()"
-        vmSrc shouldContain "addSheetSession.flushAndClear()"
+        vmSrc shouldContain "addSheetHost.dismiss("
+        vmSrc shouldContain "addSheetHost.clearOnHostCleared()"
+
+        val storeSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/add/AddSheetDraftStore.kt").readText(Charsets.UTF_8)
+        storeSrc shouldContain "AddSheetSessionCache"
+        storeSrc shouldContain "session.clear()"
+        storeSrc shouldContain "session.flushAndClear()"
 
         val sheetSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/add/AddTransactionSheet.kt").readText(Charsets.UTF_8)
         sheetSrc shouldContain "acquireController"
@@ -1317,6 +1334,7 @@ class AddSheetStateControllerTest {
         val rootSrc = File(repoRoot, "app/src/main/java/com/evenau25/qingjian/ui/nav/AppRoot.kt").readText(Charsets.UTF_8)
         rootSrc shouldContain "acquireController = viewModel::acquireAddSheetController"
         rootSrc shouldContain "isRequestActive = { viewModel.isAddSheetRequestActive(req.key) }"
+        rootSrc shouldContain "key(req.key)"
     }
 
     @Test

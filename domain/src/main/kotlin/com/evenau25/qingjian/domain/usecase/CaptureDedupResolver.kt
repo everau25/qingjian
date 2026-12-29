@@ -98,7 +98,7 @@ internal class CaptureDedupResolver(
 ) {
     private val bankConfirmedTxAtMs = ConcurrentHashMap<Long, Long>()
     private val explicitWalletBalanceTxAtMs = ConcurrentHashMap<Long, Long>()
-    private val mergeMutator = CaptureMergeMutator(
+    internal val mergeMutator = CaptureMergeMutator(
         accountRepo = accountRepo,
         channelDefaultRepo = channelDefaultRepo,
         txRepo = txRepo,
@@ -109,13 +109,13 @@ internal class CaptureDedupResolver(
         /** Legacy pre-v4 note marker read-only guard; new discount reconciliations use structured `discountCents`. */
         const val DISCOUNT_RECONCILE_NOTE_MARKER: String = "·立减¥"
         private const val TRACKED_TX_TTL_MS: Long = 10 * 60_000L
-        private val BANK_CONFIRMED_IDENTITY = TransactionIdentity(
+        internal val BANK_CONFIRMED_IDENTITY = TransactionIdentity(
             scope = TransactionIdentities.BANK_CONFIRMED_SCOPE,
             value = TransactionIdentities.BANK_CONFIRMED_VALUE,
         )
     }
 
-    private suspend fun loadBankConfirmedIds(recentTxs: List<Transaction>): Set<Long> {
+    internal suspend fun loadBankConfirmedIds(recentTxs: List<Transaction>): Set<Long> {
         val confirmed = snapshotTrackedIds(bankConfirmedTxAtMs).toMutableSet()
         for (tx in recentTxs) {
             if (tx.id in confirmed) continue
@@ -145,6 +145,13 @@ internal class CaptureDedupResolver(
     fun markExplicitWalletBalanceTx(txId: Long) {
         markTracked(explicitWalletBalanceTxAtMs, txId)
     }
+
+    internal fun markBankConfirmedTx(txId: Long) {
+        markTracked(bankConfirmedTxAtMs, txId)
+    }
+
+    internal fun snapshotExplicitWalletBalanceIds(): Set<Long> =
+        snapshotTrackedIds(explicitWalletBalanceTxAtMs)
     suspend fun findSummary(transactionId: Long): CapturedTxSummary? {
         val tx = txRepo.getById(transactionId) ?: return null
         return CapturePipelineSupport.buildSummary(tx, categoryRepo, accountRepo)

@@ -30,6 +30,16 @@ internal fun resolveOpenAddPrefill(
     consumeToken: (Long) -> CaptureAddPrefill?,
 ): CaptureAddPrefill? = link.prefill ?: link.prefillToken?.let(consumeToken)
 
+/**
+ * Returns `false` when an [AppDeepLink.OpenAdd] carried an explicit [AppDeepLink.OpenAdd.prefillToken]
+ * whose in-process payload was already consumed, overwritten, expired, or lost across process restart,
+ * preventing dead full-edit deep links from accidentally opening standalone manual mode or touching drafts.
+ */
+internal fun shouldOpenAddForDeepLink(
+    link: AppDeepLink.OpenAdd,
+    resolvedPrefill: CaptureAddPrefill?,
+): Boolean = resolvedPrefill != null || (link.prefill == null && link.prefillToken == null)
+
 internal fun buildTransferPrefill(
     activeLedgerId: Long,
     firstAccountId: Long?,
@@ -48,6 +58,17 @@ internal fun buildTransferPrefill(
 )
 
 internal enum class AppLockUiGate { LOADING_MASK, LOCKED, CONFIG_ERROR, UNLOCKED }
+
+/**
+ * Maps [AppLockUiGate] to full-edit handoff lock state while ignoring transient [AppLockUiGate.LOADING_MASK]
+ * emitted on frame 1 of Activity recreation (screen rotation / theme change / font scale) so active
+ * `EDITING` reservations are never prematurely abandoned during configuration changes.
+ */
+internal fun resolveHandoffAppLocked(gate: AppLockUiGate): Boolean? = when (gate) {
+    AppLockUiGate.LOADING_MASK -> null
+    AppLockUiGate.UNLOCKED -> false
+    AppLockUiGate.LOCKED, AppLockUiGate.CONFIG_ERROR -> true
+}
 
 internal fun resolveAppLockUiGate(
     lockState: AppLockState?,

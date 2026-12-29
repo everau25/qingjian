@@ -9,11 +9,13 @@ package com.evenau25.qingjian.capture
 import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import com.evenau25.qingjian.ocr.RecognitionException
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -208,4 +210,19 @@ internal object CaptureNoticeFormatter {
             // Secondary recent-task telemetry must never fail a committed notification bill.
         }
     }
+
+    inline fun guardOverlayRecovery(block: () -> Unit) {
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Secondary failure during overlay recovery must not abort remaining cleanup or crash runtimeScope.
+        }
+    }
+
+    fun overlayFailureMessage(isCommit: Boolean, error: Exception): String =
+        ((error as? DomainValidationException)?.message ?: (error as? RecognitionException)?.userMessage)
+            ?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (isCommit) COMMIT_FAILED_MESSAGE else DISMISS_FAILED_MESSAGE
 }

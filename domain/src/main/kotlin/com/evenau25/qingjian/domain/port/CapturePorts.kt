@@ -246,6 +246,28 @@ interface CaptureFeedbackPort {
         onHandoffToFullEdit: () -> Unit = onDismiss,
     )
 
+    /**
+     * Separates explicit user "完整编辑" handoff (carrying any quick-edit overrides) from
+     * programmatic overlay teardown ([onProgrammaticDismiss]). Default implementation delegates to
+     * [showPendingOverlay] so existing implementations and test fakes stay source-compatible.
+     */
+    fun showPendingOverlayWithFullEdit(
+        taskId: Long,
+        candidate: PendingCaptureCandidate,
+        countdownSec: Int,
+        onCommit: (CaptureUserOverrides?) -> Unit,
+        onDismiss: () -> Unit,
+        onProgrammaticDismiss: () -> Unit,
+        onRequestFullEdit: (CaptureUserOverrides?) -> Unit,
+    ) = showPendingOverlay(
+        taskId = taskId,
+        candidate = candidate,
+        countdownSec = countdownSec,
+        onCommit = onCommit,
+        onDismiss = onDismiss,
+        onHandoffToFullEdit = { onRequestFullEdit(null) },
+    )
+
     fun showSavedFeedback(saved: CaptureIngestResult.Saved)
 
     fun showTerminalNotice(message: String)

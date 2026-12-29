@@ -8,6 +8,7 @@ package com.evenau25.qingjian.ui.state
 
 import com.evenau25.qingjian.core.bookkeeping.CalendarGrid
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
+import com.evenau25.qingjian.data.QingJianDataLayer
 import com.evenau25.qingjian.data.prefs.AppPreferences
 import com.evenau25.qingjian.data.prefs.WeekStartDay
 import com.evenau25.qingjian.domain.model.Account
@@ -27,7 +28,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import java.time.Instant
 import java.time.LocalDate
@@ -402,3 +406,45 @@ internal fun buildMainUiState(
     nowMs = nowMs,
     zone = zone,
 )
+
+internal fun observeGlobalSnapshotFlow(data: QingJianDataLayer): Flow<GlobalSnapshot> = combine(
+    combine(
+        data.ledgerRepository.observeAll(),
+        data.accountRepository.observeAll(includeArchived = true),
+        data.categoryRepository.observeAll(includeArchived = true),
+        ::Triple,
+    ),
+    combine(
+        data.recurringRepository.observeAll(),
+        data.importBatchRepository.observeAll(),
+        ::Pair,
+    ),
+) { core, support ->
+    GlobalSnapshot(
+        ledgers = core.first,
+        allAccounts = core.second,
+        allCategories = core.third,
+        recurringRules = support.first,
+        importBatches = support.second,
+    )
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun observeLedgerScopedSnapshotFlow(
+    activeLedgerFlow: Flow<Triple<GlobalSnapshot, AppPreferences, Boolean>>,
+    data: QingJianDataLayer,
+): Flow<LedgerScopedSnapshot> = activeLedgerFlow
+    .map { (global, prefs, _) -> resolveActiveLedger(global.ledgers, prefs.activeLedgerId)?.id ?: 0L }
+    .distinctUntilChanged()
+    .flatMapLatest { ledgerId ->
+        if (ledgerId <= 0L) {
+            flowOf(LedgerScopedSnapshot(0L, emptyList(), emptyList(), isLoaded = true))
+        } else {
+            combine(
+                data.transactionRepository.observeByLedger(ledgerId, Long.MIN_VALUE, Long.MAX_VALUE),
+                data.budgetRepository.observeByLedger(ledgerId),
+            ) { txs, budgets ->
+                LedgerScopedSnapshot(ledgerId, txs, budgets, isLoaded = true)
+            }
+        }
+    }

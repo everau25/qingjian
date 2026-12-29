@@ -7,6 +7,8 @@
 package com.evenau25.qingjian.ui.state
 
 import android.database.sqlite.SQLiteConstraintException
+import com.evenau25.qingjian.capture.CaptureFullEditSaveRequest
+import com.evenau25.qingjian.capture.FullEditHandoffBridge
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.MerchantMatchMode
 import com.evenau25.qingjian.data.QingJianDataLayer
@@ -43,9 +45,19 @@ import com.evenau25.qingjian.domain.usecase.shouldLearnMerchantCategoryOnSave as
 internal class LedgerMutations(
     private val data: QingJianDataLayer,
     private val prefsRepo: AppPreferencesRepository,
+    private val fullEditHandoff: FullEditHandoffBridge = FullEditHandoffBridge.NoOp,
 ) {
-    suspend fun saveTransaction(draft: TransactionDraft, editTransactionId: Long?): Transaction =
-        data.ledgerManagementUseCase.saveTransaction(draft, editTransactionId)
+    suspend fun saveTransaction(
+        draft: TransactionDraft,
+        editTransactionId: Long?,
+        fullEditSave: CaptureFullEditSaveRequest? = null,
+        isSheetStillActive: () -> Boolean = { true },
+    ): Transaction {
+        if (editTransactionId == null && fullEditSave != null) {
+            fullEditHandoff.commitFullEditSave(draft, fullEditSave, isSheetStillActive)?.let { return it }
+        }
+        return data.ledgerManagementUseCase.saveTransaction(draft, editTransactionId)
+    }
 
     suspend fun deleteTransactionWithSnapshot(txId: Long): Transaction =
         data.ledgerManagementUseCase.deleteTransactionWithSnapshot(txId)

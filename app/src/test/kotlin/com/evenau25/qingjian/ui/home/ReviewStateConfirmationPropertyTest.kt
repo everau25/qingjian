@@ -24,6 +24,7 @@ import com.evenau25.qingjian.domain.usecase.ComputeStatsUseCase
 import com.evenau25.qingjian.pbt.runBugProperty
 import com.evenau25.qingjian.ui.add.AddSheetDraftStorage
 import com.evenau25.qingjian.ui.add.AddSheetRequest
+import com.evenau25.qingjian.ui.add.VersionedAddDraft
 import com.evenau25.qingjian.ui.add.AddSheetStateController
 import com.evenau25.qingjian.ui.add.AddSheetSubmitDecision
 import com.evenau25.qingjian.ui.add.SavedAddDraft
@@ -59,8 +60,10 @@ import java.time.ZoneId
 class ReviewStateConfirmationPropertyTest {
 
     private class NoopDraftStorage : AddSheetDraftStorage {
-        override fun peek(): SavedAddDraft? = null
-        override fun save(draft: SavedAddDraft?) = Unit
+        override fun peekVersioned(): VersionedAddDraft? = null
+        override fun save(draft: SavedAddDraft?): Long? = null
+        override fun saveIfAbsent(draft: SavedAddDraft): Long? = null
+        override fun clearIfVersion(expectedVersion: Long): Boolean = false
         override fun clear() = Unit
     }
 

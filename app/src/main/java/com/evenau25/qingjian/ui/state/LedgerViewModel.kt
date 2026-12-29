@@ -10,6 +10,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.evenau25.qingjian.CaptureAddPrefill
+import com.evenau25.qingjian.capture.CaptureFullEditSaveRequest
+import com.evenau25.qingjian.capture.FullEditHandoffBridge
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.MerchantMatchMode
 import com.evenau25.qingjian.core.bookkeeping.CalendarGrid
@@ -34,9 +36,9 @@ import com.evenau25.qingjian.domain.model.TrashedTransaction
 import com.evenau25.qingjian.domain.usecase.AccountDeleteResult
 import com.evenau25.qingjian.domain.usecase.TransactionDraft
 import com.evenau25.qingjian.domain.usecase.TrashRestoreResult
+import com.evenau25.qingjian.ui.add.AddSheetDismissReason
+import com.evenau25.qingjian.ui.add.AddSheetHostCoordinator
 import com.evenau25.qingjian.ui.add.AddSheetRequest
-import com.evenau25.qingjian.ui.add.AddSheetSessionCache
-import com.evenau25.qingjian.ui.add.AddSheetStateController
 import com.evenau25.qingjian.ui.add.LoadedEditTransaction
 import com.evenau25.qingjian.ui.add.LoadedRefundOriginal
 import com.evenau25.qingjian.ui.add.loadEditTransactionFromRepo
@@ -46,20 +48,14 @@ import com.evenau25.qingjian.ui.assets.AccountDetailTransactions
 import com.evenau25.qingjian.ui.assets.observeAccountDetailTransactionsFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -69,7 +65,6 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 internal const val MIN_MIDNIGHT_TICK_DELAY_MS: Long = 1_000L
 
@@ -103,17 +98,17 @@ internal fun buildMidnightClockTicker(
  * Activity-scoped shared ViewModel bridging Room/DataStore streams and `:domain` use cases into
  * a single immutable [MainUiState]. Never performs synchronous disk IO on the main thread.
  */
-@OptIn(ExperimentalCoroutinesApi::class)
 class LedgerViewModel(
     val data: QingJianDataLayer,
     val prefsRepo: AppPreferencesRepository,
     val rootHealthy: StateFlow<Boolean?>,
+    private val fullEditHandoff: FullEditHandoffBridge = FullEditHandoffBridge.NoOp,
 ) : ViewModel() {
 
     val zoneId: ZoneId
         get() = data.clock.zoneId()
 
-    private val mutations = LedgerMutations(data, prefsRepo)
+    private val mutations = LedgerMutations(data, prefsRepo, fullEditHandoff)
     private val initialToday: LocalDate = data.clock.today()
     private val initialMonth: YearMonth = YearMonth.from(initialToday)
 
@@ -129,10 +124,12 @@ class LedgerViewModel(
     private val upstreamFailed = AtomicBoolean(false)
     private val errorMessage = MutableStateFlow<String?>(null)
     private val manualClockOverride = MutableStateFlow(data.clock.nowMillis())
-    private val addSheetSeq = AtomicLong(0L)
-    private val addSheetSession = AddSheetSessionCache()
-    private val _addSheetRequest = MutableStateFlow<AddSheetRequest?>(null)
-    val addSheetRequest: StateFlow<AddSheetRequest?> = _addSheetRequest.asStateFlow()
+    private val addSheetHost = AddSheetHostCoordinator(
+        onRequestOpened = { req -> req.prefill?.captureHandoff?.let(fullEditHandoff::onSheetOpened) },
+        onRequestCancelled = { req, wasSaving -> req.prefill?.captureHandoff?.let { fullEditHandoff.onSheetCancelled(it, wasSaving) } },
+        onRequestAbandoned = { req, wasSaving -> req.prefill?.captureHandoff?.let { fullEditHandoff.onSheetAbandoned(it, wasSaving) } },
+    )
+    val addSheetRequest: StateFlow<AddSheetRequest?> = addSheetHost.request
 
     private val clockTicker: Flow<Long> = buildMidnightClockTicker(
         nowMillis = { data.clock.nowMillis() },
@@ -143,27 +140,7 @@ class LedgerViewModel(
         maxOf(tick, manual)
     }
 
-    private val globalFlow: Flow<GlobalSnapshot> = combine(
-        combine(
-            data.ledgerRepository.observeAll(),
-            data.accountRepository.observeAll(includeArchived = true),
-            data.categoryRepository.observeAll(includeArchived = true),
-            ::Triple,
-        ),
-        combine(
-            data.recurringRepository.observeAll(),
-            data.importBatchRepository.observeAll(),
-            ::Pair,
-        ),
-    ) { core, support ->
-        GlobalSnapshot(
-            ledgers = core.first,
-            allAccounts = core.second,
-            allCategories = core.third,
-            recurringRules = support.first,
-            importBatches = support.second,
-        )
-    }
+    private val globalFlow: Flow<GlobalSnapshot> = observeGlobalSnapshotFlow(data)
 
     private val activeLedgerFlow: Flow<Triple<GlobalSnapshot, AppPreferences, Boolean>> = combine(
         globalFlow,
@@ -172,21 +149,8 @@ class LedgerViewModel(
         ::Triple,
     )
 
-    private val ledgerScopedFlow: Flow<LedgerScopedSnapshot> = activeLedgerFlow
-        .map { (global, prefs, _) -> resolveActiveLedger(global.ledgers, prefs.activeLedgerId)?.id ?: 0L }
-        .distinctUntilChanged()
-        .flatMapLatest { ledgerId ->
-            if (ledgerId <= 0L) {
-                flowOf(LedgerScopedSnapshot(0L, emptyList(), emptyList(), isLoaded = true))
-            } else {
-                combine(
-                    data.transactionRepository.observeByLedger(ledgerId, Long.MIN_VALUE, Long.MAX_VALUE),
-                    data.budgetRepository.observeByLedger(ledgerId),
-                ) { txs, budgets ->
-                    LedgerScopedSnapshot(ledgerId, txs, budgets, isLoaded = true)
-                }
-            }
-        }
+    private val ledgerScopedFlow: Flow<LedgerScopedSnapshot> =
+        observeLedgerScopedSnapshotFlow(activeLedgerFlow, data)
 
     private val initialUiState = MainUiState(
         isLoaded = false,
@@ -247,16 +211,20 @@ class LedgerViewModel(
         presetEpochDay: Long? = null,
         prefill: CaptureAddPrefill? = null,
     ) {
-        addSheetSession.clear()
-        _addSheetRequest.value = AddSheetRequest(addSheetSeq.incrementAndGet(), editTxId, refundOfTxId, presetEpochDay, prefill)
+        addSheetHost.open(editTxId, refundOfTxId, presetEpochDay, prefill)
     }
 
-    fun dismissAddSheet() { _addSheetRequest.value = null; addSheetSession.clear() }
+    fun dismissAddSheet(
+        expectedKey: Long? = null,
+        reason: AddSheetDismissReason = AddSheetDismissReason.USER_CANCEL,
+    ): Boolean = addSheetHost.dismiss(expectedKey, reason)
 
     internal fun acquireAddSheetController(req: AddSheetRequest, mainState: MainUiState, zone: ZoneId) =
-        addSheetSession.getOrCreate(req, mainState, zone)
+        addSheetHost.acquireController(req, mainState, zone)
 
-    internal fun isAddSheetRequestActive(key: Long): Boolean = _addSheetRequest.value?.key == key
+    internal fun isAddSheetRequestActive(key: Long): Boolean = addSheetHost.isRequestActive(key)
+
+    fun onAppLockedChanged(appLocked: Boolean) = fullEditHandoff.onAppLockedChanged(appLocked)
 
     suspend fun loadEditTransaction(txId: Long): LoadedEditTransaction? =
         withContext(Dispatchers.IO) { loadEditTransactionFromRepo(data.transactionRepository, txId) }
@@ -365,8 +333,10 @@ class LedgerViewModel(
     fun saveTransaction(
         draft: TransactionDraft,
         editTransactionId: Long? = null,
+        fullEditSave: CaptureFullEditSaveRequest? = null,
+        isSheetStillActive: () -> Boolean = { true },
         onResult: (Result<Transaction>) -> Unit = {},
-    ) = runMutation(onResult) { mutations.saveTransaction(draft, editTransactionId) }
+    ) = runMutation(onResult) { mutations.saveTransaction(draft, editTransactionId, fullEditSave, isSheetStillActive) }
 
     fun deleteTransactionWithUndo(
         txId: Long,
@@ -477,20 +447,21 @@ class LedgerViewModel(
         }
     }
 
-    override fun onCleared() { addSheetSession.flushAndClear(); super.onCleared() }
+    override fun onCleared() { addSheetHost.clearOnHostCleared(); super.onCleared() }
 
     /** ViewModelProvider factory requiring no reflection-based DI framework. */
     class Factory(
         private val data: QingJianDataLayer,
         private val prefsRepo: AppPreferencesRepository,
         private val rootHealthy: StateFlow<Boolean?>,
+        private val fullEditHandoff: FullEditHandoffBridge = FullEditHandoffBridge.NoOp,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(LedgerViewModel::class.java)) {
                 "Unsupported ViewModel class: ${modelClass.name}"
             }
-            return LedgerViewModel(data, prefsRepo, rootHealthy) as T
+            return LedgerViewModel(data, prefsRepo, rootHealthy, fullEditHandoff) as T
         }
     }
 }

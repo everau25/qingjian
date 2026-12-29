@@ -90,6 +90,9 @@ interface CaptureRuntimeHost {
     val pendingOverlayDedup: PendingOverlayDedupCoordinator?
         get() = null
 
+    val fullEditHandoff: FullEditHandoffCoordinator?
+        get() = null
+
     val notificationSmallIconRes: Int
         get() = android.R.drawable.ic_menu_agenda
 

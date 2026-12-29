@@ -77,6 +77,18 @@ class CapturePipelineUseCase(
         clock = clock,
     )
 
+    private val fullEditCommitter = FullEditCaptureCommitter(
+        txRunner = txRunner,
+        accountRepo = accountRepo,
+        txRepo = txRepo,
+        identityRepo = identityRepo,
+        captureEventRepo = captureEventRepo,
+        commitTransaction = commitTransaction,
+        dedupResolver = dedupResolver,
+        merchantSupport = merchantSupport,
+        clock = clock,
+    )
+
     override suspend fun hasCaptureEvent(eventKey: String): Boolean =
         captureEventRepo.exists(eventKey)
 
@@ -403,6 +415,27 @@ class CapturePipelineUseCase(
 
     override suspend fun undoTransaction(transactionId: Long, expectedUid: String): Boolean =
         commitTransaction.undo(transactionId = transactionId, expectedUid = expectedUid, cascadeRefunds = false)
+
+    /** Atomically commits or reconciles an overlay full-edit handoff inside a single DB transaction. */
+    suspend fun commitFullEditHandoff(
+        draft: TransactionDraft,
+        context: FullEditCaptureContext,
+    ): FullEditCommitOutcome = fullEditCommitter.commitFullEditHandoff(draft, context)
+
+    /** Absorbs an attached `samePayment` follow-up onto a full-edit saved transaction without double-booking. */
+    suspend fun absorbFullEditFollowUp(
+        savedTxId: Long,
+        context: FullEditCaptureContext,
+        capture: Capture,
+        bill: ParsedBill,
+        eventKey: String?,
+    ): FullEditFollowUpResult? = fullEditCommitter.absorbFullEditFollowUp(
+        savedTxId = savedTxId,
+        context = context,
+        capture = capture,
+        bill = bill,
+        eventKey = eventKey,
+    )
 
     /** Silently records a user override for a concrete non-generic merchant without overwriting manual rules. */
     suspend fun learnMerchantPreference(

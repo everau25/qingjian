@@ -49,12 +49,8 @@ import java.time.ZoneId
  */
 class AddSheetDiscountPropertyTest {
 
-    private class MemoryDraftStorage(initial: SavedAddDraft? = null) : AddSheetDraftStorage {
-        private var stored: SavedAddDraft? = initial?.takeIf { it.hasContent }
-        override fun peek(): SavedAddDraft? = stored?.takeIf { it.hasContent }
-        override fun save(draft: SavedAddDraft?) { stored = draft?.takeIf { it.hasContent } }
-        override fun clear() { stored = null }
-    }
+    private class MemoryDraftStorage(initial: SavedAddDraft? = null) :
+        AddSheetDraftStorage by InMemoryAddSheetDraftStorage(initial)
 
     private val zone: ZoneId = ZoneId.of("Asia/Shanghai")
     private val nowMs: Long = 1_760_000_000_000L

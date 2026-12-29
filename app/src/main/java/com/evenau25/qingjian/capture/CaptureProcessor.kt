@@ -17,7 +17,6 @@ import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.PaymentPage
 import com.evenau25.qingjian.core.Source
 import com.evenau25.qingjian.core.bank.ParsedBankNotification
-import com.evenau25.qingjian.domain.model.DomainValidationException
 import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.model.TransactionReviewState
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
@@ -78,18 +77,15 @@ class CaptureProcessor(
     private val zoneId: () -> ZoneId = { ZoneId.systemDefault() },
     private val isDatabaseAvailable: () -> Boolean = { true },
     private val pendingOverlayDedup: PendingOverlayDedupCoordinator = PendingOverlayDedupCoordinator(),
+    private val fullEditHandoff: FullEditHandoffCoordinator? = null,
 ) {
     constructor(host: CaptureRuntimeHost) : this(
-        ledger = host.captureLedger,
-        tasks = host.recognitionTasks,
-        feedback = host.captureFeedback,
-        client = host.ocrClient,
-        settingsProvider = host::settingsSnapshot,
-        runtimeScope = host.applicationScope,
-        diagnostics = host.diagnostics,
-        onStateChanged = host::onCaptureStateChanged,
+        ledger = host.captureLedger, tasks = host.recognitionTasks, feedback = host.captureFeedback,
+        client = host.ocrClient, settingsProvider = host::settingsSnapshot, runtimeScope = host.applicationScope,
+        diagnostics = host.diagnostics, onStateChanged = host::onCaptureStateChanged,
         isDatabaseAvailable = { host.isDatabaseAvailable },
         pendingOverlayDedup = host.pendingOverlayDedup ?: PendingOverlayDedupCoordinator(),
+        fullEditHandoff = host.fullEditHandoff,
     )
 
     /**
@@ -126,23 +122,14 @@ class CaptureProcessor(
                 onStateChanged()
                 CaptureProcessOutcome.Finalized(CaptureNoticeFormatter.toDuplicateIngestResult(prep))
             }
-            is CapturePrepOutcome.Ready -> handleReadyCandidate(
-                taskId = null,
-                candidate = prep.candidate,
-                decisionMeta = decisionMeta,
-                requireReview = false,
-            )
+            is CapturePrepOutcome.Ready -> handleReadyCandidate(null, prep.candidate, decisionMeta, requireReview = false)
         }
     }
 
     suspend fun processPrepared(
-        image: ByteArray,
-        task: QueuedTaskDescriptor,
-        allowed: () -> Boolean,
+        image: ByteArray, task: QueuedTaskDescriptor, allowed: () -> Boolean,
     ): CaptureProcessOutcome {
-        require(task.source == Source.OCR || task.source == Source.IMAGE) {
-            "Unsupported capture source: ${task.source}"
-        }
+        require(task.source == Source.OCR || task.source == Source.IMAGE) { "Unsupported capture source: ${task.source}" }
         val taskId = task.taskId.takeIf { it > 0L }
         val automatic = task.origin.startsWith("payment_auto:")
         val originPkg = task.origin.substringAfter(':', task.origin)
@@ -162,13 +149,8 @@ class CaptureProcessor(
 
             taskId?.let { tasks.markRecognizing(it) }
             val recognized = client.recognizePrepared(
-                image = image,
-                stillAllowed = allowed,
-                livePaymentAt = task.livePaymentAtMs,
-                expenseOnly = automatic && !task.allowIncome,
-                origin = task.origin,
-                automatic = automatic,
-                taskId = taskId,
+                image = image, stillAllowed = allowed, livePaymentAt = task.livePaymentAtMs,
+                expenseOnly = automatic && !task.allowIncome, origin = task.origin, automatic = automatic, taskId = taskId,
             )
             currentCoroutineContext().ensureActive()
             if (!allowed()) throw CancellationException("识别已停止")
@@ -274,7 +256,16 @@ class CaptureProcessor(
         requireReview: Boolean, allowPendingDedup: Boolean = true,
     ): CaptureProcessOutcome {
         val settings = settingsProvider()
+        val followUp = DeferredOverlayFollowUp(taskId, candidate.capture, candidate.bill, candidate.eventKey, requireReview, decisionMeta)
         if (!settings.overlayEnabled) {
+            if (allowPendingDedup) {
+                val attached = pendingOverlayDedup.tryAttachToPending(candidate, followUp, nowMs(), ::handleExpiredHandoffsAsync)
+                if (attached != null) {
+                    taskId?.let { tasks.markPendingOverlay(it, "等待关联账单确认") }
+                    onStateChanged()
+                    return CaptureProcessOutcome.PendingOverlay(attached.matchedCandidate)
+                }
+            }
             return CaptureProcessOutcome.Finalized(commitAndFinalize(taskId, candidate, null, decisionMeta))
         }
         val countdown = settings.overlayCountdownSec.coerceAtLeast(0)
@@ -282,8 +273,7 @@ class CaptureProcessor(
             dispatchPendingOverlay(taskId, candidate, countdown, decisionMeta, pendingToken = null)
             return CaptureProcessOutcome.PendingOverlay(candidate)
         }
-        val followUp = DeferredOverlayFollowUp(taskId, candidate.capture, candidate.bill, candidate.eventKey, requireReview, decisionMeta)
-        return when (val claim = pendingOverlayDedup.claimOrDefer(candidate, followUp, nowMs())) {
+        return when (val claim = pendingOverlayDedup.claimOrDefer(candidate, followUp, nowMs(), onExpiredHandoffs = ::handleExpiredHandoffsAsync)) {
             is OverlayClaimDecision.Claimed -> {
                 dispatchPendingOverlay(taskId, candidate, countdown, decisionMeta, pendingToken = claim.token)
                 CaptureProcessOutcome.PendingOverlay(candidate)
@@ -312,10 +302,10 @@ class CaptureProcessor(
         }
         val settled = AtomicBoolean(false)
         val validTaskId = taskId?.takeIf { it > 0L }
-        feedback.showPendingOverlay(
+        feedback.showPendingOverlayWithFullEdit(
             taskId = taskId ?: 0L, candidate = candidate, countdownSec = countdownSec,
             onCommit = { overrides ->
-                if (!settled.compareAndSet(false, true)) return@showPendingOverlay
+                if (!settled.compareAndSet(false, true)) return@showPendingOverlayWithFullEdit
                 launchOverlaySettlement(validTaskId, isCommit = true, decisionMeta = decisionMeta, pendingToken = pendingToken) {
                     val committed = commitAndFinalize(validTaskId, candidate, overrides, decisionMeta, notifyStateChanged = false)
                     val followUps = pendingToken?.let { tok ->
@@ -329,7 +319,7 @@ class CaptureProcessor(
                 }
             },
             onDismiss = {
-                if (!settled.compareAndSet(false, true)) return@showPendingOverlay
+                if (!settled.compareAndSet(false, true)) return@showPendingOverlayWithFullEdit
                 launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = pendingToken) {
                     ledger.dismissCandidate(candidate.eventKey, candidate.capture.receivedAt)
                     validTaskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, "已忽略，未记账", decisionJson = decisionMeta) }
@@ -337,14 +327,52 @@ class CaptureProcessor(
                     settleFollowUps(pendingToken?.let { pendingOverlayDedup.finishDismissed(it, nowMs()) }, dismissedByUser = true)
                 }
             },
-            onHandoffToFullEdit = {
-                if (!settled.compareAndSet(false, true)) return@showPendingOverlay
+            onProgrammaticDismiss = {
+                if (!settled.compareAndSet(false, true)) return@showPendingOverlayWithFullEdit
                 launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = pendingToken) {
-                    validTaskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, "已转入完整编辑", decisionJson = decisionMeta) }
-                    settleFollowUps(pendingToken?.let { pendingOverlayDedup.finishHandedOff(it) }, dismissedByUser = false)
+                    validTaskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, "已关闭悬浮确认卡", decisionJson = decisionMeta) }
+                    val stranded = pendingToken?.let { pendingOverlayDedup.finishProgrammaticDismiss(it) }.orEmpty()
+                    stranded.forEach { replayFollowUp(it, parentSaved = false, allowAttach = false) }
+                }
+            },
+            onRequestFullEdit = { overrides ->
+                if (!settled.compareAndSet(false, true)) return@showPendingOverlayWithFullEdit
+                val coordinator = fullEditHandoff
+                if (coordinator != null) {
+                    if (pendingToken != null) {
+                        coordinator.startHandoff(pendingToken, candidate, overrides, validTaskId, decisionMeta)
+                    } else {
+                        coordinator.startStandaloneHandoff(candidate, overrides, validTaskId, decisionMeta)
+                    }
+                } else {
+                    if (pendingToken != null) pendingOverlayDedup.beginFullEditHandoff(pendingToken, nowMs())
+                    launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = null) {
+                        validTaskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, "已转入完整编辑", decisionJson = decisionMeta) }
+                    }
                 }
             },
         )
+    }
+
+    internal suspend fun replayDeferredFollowUp(
+        fu: DeferredOverlayFollowUp, parentSaved: Boolean, allowAttach: Boolean,
+    ): CaptureProcessOutcome = replayFollowUp(fu, parentSaved, allowAttach)
+
+    private fun handleExpiredHandoffsAsync(expired: List<ExpiredPendingHandoff>) {
+        if (expired.isEmpty()) return
+        val coordinator = fullEditHandoff
+        if (coordinator != null) {
+            coordinator.handleExpiredHandoffs(expired)
+            return
+        }
+        runtimeScope.launch(Dispatchers.IO) {
+            for (exp in expired) {
+                for (fu in exp.followUps) {
+                    CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, parentSaved = false, allowAttach = !fu.samePayment) }
+                }
+            }
+            try { onStateChanged() } catch (_: Exception) { }
+        }
     }
 
     private suspend fun settleFollowUps(followUps: List<DeferredOverlayFollowUp>?, dismissedByUser: Boolean) {
@@ -372,10 +400,10 @@ class CaptureProcessor(
                 throw cancelled
             } catch (error: Exception) {
                 val stranded = pendingToken?.let { pendingOverlayDedup.finishFailedCommit(it) }.orEmpty()
-                val msg = overlayFailureMessage(isCommit, error)
-                taskId?.let { id -> guardOverlayRecovery { tasks.markTerminal(id, RecognitionTaskStatus.FAILED, msg, decisionJson = decisionMeta) } }
-                guardOverlayRecovery { feedback.showTerminalNotice(msg) }
-                guardOverlayRecovery {
+                val msg = CaptureNoticeFormatter.overlayFailureMessage(isCommit, error)
+                taskId?.let { id -> CaptureNoticeFormatter.guardOverlayRecovery { tasks.markTerminal(id, RecognitionTaskStatus.FAILED, msg, decisionJson = decisionMeta) } }
+                CaptureNoticeFormatter.guardOverlayRecovery { feedback.showTerminalNotice(msg) }
+                CaptureNoticeFormatter.guardOverlayRecovery {
                     diagnostics.recordEvent(
                         category = "capture",
                         stage = if (isCommit) "overlay_commit" else "overlay_dismiss",
@@ -383,57 +411,31 @@ class CaptureProcessor(
                         detailJson = buildJsonObject { put("errorType", error.javaClass.simpleName) }.toString(),
                     )
                 }
-                stranded.forEach { fu -> guardOverlayRecovery { replayFollowUp(fu, parentSaved = false, allowAttach = false) } }
+                stranded.forEach { fu -> CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, parentSaved = false, allowAttach = false) } }
             } finally {
                 try { onStateChanged() } catch (_: Exception) { }
             }
         }
     }
 
-    private inline fun guardOverlayRecovery(block: () -> Unit) {
-        try {
-            block()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // Secondary failure during overlay recovery must not abort remaining cleanup or crash runtimeScope.
-        }
-    }
-
-    private fun overlayFailureMessage(isCommit: Boolean, error: Exception): String =
-        ((error as? DomainValidationException)?.message ?: (error as? RecognitionException)?.userMessage)
-            ?.trim()?.takeIf { it.isNotEmpty() }
-            ?: if (isCommit) COMMIT_FAILED_MESSAGE else DISMISS_FAILED_MESSAGE
-
     private suspend fun commitAndFinalize(
-        taskId: Long?,
-        candidate: PendingCaptureCandidate,
-        overrides: CaptureUserOverrides?,
-        decisionMeta: String,
-        notifyStateChanged: Boolean = true,
+        taskId: Long?, candidate: PendingCaptureCandidate, overrides: CaptureUserOverrides?,
+        decisionMeta: String, notifyStateChanged: Boolean = true,
     ): CaptureIngestResult {
         val result = ledger.commitCandidate(candidate, overrides)
         val now = nowMs()
         when (result) {
             is CaptureIngestResult.Saved -> {
                 val summary = result.summary
-                val status = if (summary.reviewState == TransactionReviewState.REVIEW) {
-                    RecognitionTaskStatus.REVIEW
-                } else {
-                    RecognitionTaskStatus.SUCCEEDED
-                }
-                val msg = if (summary.reviewState == TransactionReviewState.REVIEW) {
-                    "金额待核对 ¥${Money.display(summary.amountCents)}"
-                } else {
-                    "已记账 ¥${Money.display(summary.amountCents)}"
-                }
+                val isReview = summary.reviewState == TransactionReviewState.REVIEW
+                val status = if (isReview) RecognitionTaskStatus.REVIEW else RecognitionTaskStatus.SUCCEEDED
+                val msg = (if (isReview) "金额待核对 ¥" else "已记账 ¥") + Money.display(summary.amountCents)
                 CaptureNoticeFormatter.recordOrMarkTerminalTask(
                     tasks, taskId, candidate.capture, candidate.bill.direction == Direction.INCOME,
                     candidate.eventKey, candidate.occurredAtMs, status, msg, summary.transactionId, decisionMeta,
                 )
                 feedback.showSavedFeedback(result)
             }
-
             is CaptureIngestResult.DuplicateSkipped -> {
                 val msg = CaptureNoticeFormatter.formatIngestDuplicateMessage(result, now, zoneId())
                 CaptureNoticeFormatter.recordOrMarkTerminalTask(
@@ -441,11 +443,8 @@ class CaptureProcessor(
                     candidate.eventKey, candidate.occurredAtMs,
                     RecognitionTaskStatus.DUPLICATE, msg, result.existing.transactionId, decisionMeta,
                 )
-                if (!result.silentMerge) {
-                    feedback.showTerminalNotice(msg)
-                }
+                if (!result.silentMerge) feedback.showTerminalNotice(msg)
             }
-
             is CaptureIngestResult.Skipped -> {
                 taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.SKIPPED, result.reason, decisionJson = decisionMeta) }
                 feedback.showTerminalNotice(result.reason)
@@ -468,32 +467,20 @@ class CaptureProcessor(
         const val NOTIFY_DISABLED_MESSAGE = "通知监听已关闭"
 
         fun isStaleDuplicateRecord(
-            receivedAtMs: Long,
-            occurredAtMs: Long,
-            nowMs: Long = System.currentTimeMillis(),
-            zone: ZoneId = ZoneId.systemDefault(),
+            receivedAtMs: Long, occurredAtMs: Long,
+            nowMs: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault(),
         ): Boolean = CaptureNoticeFormatter.isStaleDuplicateRecord(receivedAtMs, occurredAtMs, nowMs, zone)
 
         fun isStaleDuplicate(
-            record: CapturedTxSummary?,
-            nowMs: Long = System.currentTimeMillis(),
-            zone: ZoneId = ZoneId.systemDefault(),
+            record: CapturedTxSummary?, nowMs: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault(),
         ): Boolean = CaptureNoticeFormatter.isStaleDuplicate(record, nowMs, zone)
 
         fun duplicateTaskMessage(
-            record: CapturedTxSummary? = null,
-            enrichedMerchant: String? = null,
-            nowMs: Long = System.currentTimeMillis(),
-            zone: ZoneId = ZoneId.systemDefault(),
-            correctedAmountCents: Long? = null,
-            enrichedDiscountCents: Long? = null,
+            record: CapturedTxSummary? = null, enrichedMerchant: String? = null,
+            nowMs: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault(),
+            correctedAmountCents: Long? = null, enrichedDiscountCents: Long? = null,
         ): String = CaptureNoticeFormatter.duplicateTaskMessage(
-            record = record,
-            enrichedMerchant = enrichedMerchant,
-            nowMs = nowMs,
-            zone = zone,
-            correctedAmountCents = correctedAmountCents,
-            enrichedDiscountCents = enrichedDiscountCents,
+            record, enrichedMerchant, nowMs, zone, correctedAmountCents, enrichedDiscountCents,
         )
     }
 }
