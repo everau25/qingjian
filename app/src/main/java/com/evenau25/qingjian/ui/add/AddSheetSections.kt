@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
+import com.evenau25.qingjian.core.bookkeeping.CsvCodecSupport
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
@@ -392,6 +393,7 @@ internal fun AddMetadataStrip(
                     value = merchant,
                     placeholder = "商户名…",
                     onValueChange = onMerchantChange,
+                    maxLength = CsvCodecSupport.MAX_MERCHANT_LENGTH,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -400,6 +402,7 @@ internal fun AddMetadataStrip(
                 value = note,
                 placeholder = "备注…",
                 onValueChange = onNoteChange,
+                maxLength = CsvCodecSupport.MAX_NOTE_LENGTH,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -413,6 +416,7 @@ private fun InlineMetaField(
     placeholder: String,
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    maxLength: Int? = null,
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -432,7 +436,14 @@ private fun InlineMetaField(
                 }
                 BasicTextField(
                     value = value,
-                    onValueChange = onValueChange,
+                    onValueChange = { proposed ->
+                        val next = if (maxLength != null) {
+                            applySoftMaxLengthInput(value, proposed, maxLength)
+                        } else {
+                            proposed
+                        }
+                        if (next != value) onValueChange(next)
+                    },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),

@@ -157,10 +157,12 @@ object CsvImportParsers {
                     f.getValue(key).also { require(it.length <= max) { "$key 过长" } }
 
                 require(field("币种").uppercase(Locale.ROOT) in setOf("CNY", "RMB", "人民币")) { "仅支持人民币" }
-                val uid = field("账单UID", 160).also { require(it.isNotBlank()) { "账单 UID 不能为空" } }
+                val uid = field("账单UID", CsvCodecSupport.MAX_UID_LENGTH).also {
+                    require(it.isNotBlank()) { "账单 UID 不能为空" }
+                }
                 val kind = CsvCodecSupport.parseKindLabel(field("类型"))
                 val amount = CsvCodecSupport.parsePositiveOrZeroCents(field("金额"), allowZero = true)
-                val rawRefundId = field("退款单号", 160).trim().ifBlank { null }
+                val rawRefundId = field("退款单号", CsvCodecSupport.MAX_REFUND_ID_LENGTH).trim().ifBlank { null }
                 val refund = parseOptionalRefund(
                     original = field("原付款金额"),
                     refunded = field("已退款金额"),
@@ -172,7 +174,7 @@ object CsvImportParsers {
                 )
                 require(amount > 0L || refund != null) { "零金额账单缺少完整退款信息" }
                 val rawDiscount = f["优惠金额"]?.trim().orEmpty()
-                require(rawDiscount.length <= 64) { "优惠金额 过长" }
+                require(rawDiscount.length <= CsvCodecSupport.MAX_DISCOUNT_TEXT_LENGTH) { "优惠金额 过长" }
                 val discountCents = if (rawDiscount.isEmpty()) {
                     0L
                 } else {
@@ -200,32 +202,36 @@ object CsvImportParsers {
                     require(it in setOf("交易时间", "识别时间")) { "时间来源无效" }
                 } == "交易时间"
                 val rawRefundOfUid = f["关联原单UID"]?.trim().orEmpty()
-                require(rawRefundOfUid.length <= 160) { "关联原单UID 过长" }
+                require(rawRefundOfUid.length <= CsvCodecSupport.MAX_REFUND_OF_UID_LENGTH) { "关联原单UID 过长" }
                 val refundOfUid = rawRefundOfUid.ifBlank { null }
                 if (refundOfUid != null) {
                     require(kind == TransactionKind.REFUND) { "仅退款类型可填写关联原单UID" }
                     require(refundOfUid != uid) { "退款关联原单UID不能指向自身" }
                 }
                 val rawReviewState = f["复核状态"]?.trim().orEmpty()
-                require(rawReviewState.length <= 32) { "复核状态 过长" }
+                require(rawReviewState.length <= CsvCodecSupport.MAX_REVIEW_STATE_LENGTH) { "复核状态 过长" }
                 val reviewState = CsvCodecSupport.parseReviewStateLabel(rawReviewState)
                 parsed += ImportedCsvRow(
                     uid = uid,
                     occurredAtMs = occurredAt,
                     kind = kind,
                     amountCents = amount,
-                    category = field("分类", 80).ifBlank { "其他" },
-                    accountName = field("账户", 80),
-                    toAccountName = if (kind == TransactionKind.TRANSFER) field("转入账户", 80) else "",
-                    merchant = field("商户", 160),
-                    note = field("备注", 500),
+                    category = field("分类", CsvCodecSupport.MAX_CATEGORY_NAME_LENGTH).ifBlank { "其他" },
+                    accountName = field("账户", CsvCodecSupport.MAX_ACCOUNT_NAME_LENGTH),
+                    toAccountName = if (kind == TransactionKind.TRANSFER) {
+                        field("转入账户", CsvCodecSupport.MAX_ACCOUNT_NAME_LENGTH)
+                    } else {
+                        ""
+                    },
+                    merchant = field("商户", CsvCodecSupport.MAX_MERCHANT_LENGTH),
+                    note = field("备注", CsvCodecSupport.MAX_NOTE_LENGTH),
                     source = source,
-                    origin = field("来源应用", 200),
-                    transactionId = field("交易订单号", 160).ifBlank { null },
+                    origin = field("来源应用", CsvCodecSupport.MAX_ORIGIN_LENGTH),
+                    transactionId = field("交易订单号", CsvCodecSupport.MAX_TRANSACTION_ID_LENGTH).ifBlank { null },
                     recordedAtMs = recordedAt,
                     timeExplicit = timeExplicit,
                     refund = refund,
-                    ledgerName = field("账本", 80).ifBlank { "默认账本" },
+                    ledgerName = field("账本", CsvCodecSupport.MAX_LEDGER_NAME_LENGTH).ifBlank { "默认账本" },
                     externalRefundId = if (kind == TransactionKind.REFUND) rawRefundId else null,
                     discountCents = discountCents,
                     refundOfUid = refundOfUid,
@@ -286,7 +292,9 @@ object CsvImportParsers {
                 val note = buildList {
                     if (rawNote.isNotBlank()) add(rawNote)
                     if (tagText.isNotBlank()) add("标签：$tagText")
-                }.joinToString("；").also { require(it.length <= 500) { "备注超过 500 字" } }
+                }.joinToString("；").also {
+                    require(it.length <= CsvCodecSupport.MAX_NOTE_LENGTH) { "备注超过 ${CsvCodecSupport.MAX_NOTE_LENGTH} 字" }
+                }
 
                 parsed += ImportedCsvRow(
                     uid = uid,
@@ -319,7 +327,7 @@ object CsvImportParsers {
     ): Long {
         val trimmedIso = isoRaw?.trim().orEmpty()
         if (trimmedIso.isNotEmpty()) {
-            require(trimmedIso.length <= 64) { "$isoLabel 过长" }
+            require(trimmedIso.length <= CsvCodecSupport.MAX_ISO_TIMESTAMP_LENGTH) { "$isoLabel 过长" }
             require(localRaw.trim().isNotEmpty()) { "时间为空" }
             return CsvCodecSupport.parseIsoOffsetTimestamp(trimmedIso)
         }

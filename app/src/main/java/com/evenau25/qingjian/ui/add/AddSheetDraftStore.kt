@@ -60,6 +60,12 @@ interface AddSheetDraftStorage {
     fun save(draft: SavedAddDraft?): Long?
     fun saveIfAbsent(draft: SavedAddDraft): Long?
     fun clearIfVersion(expectedVersion: Long): Boolean
+    /** Atomically claims [expectedVersion] for an in-flight commit so new sheets cannot restore it. */
+    fun claimForCommit(expectedVersion: Long): Boolean = false
+    /** Permanently consumes a previously claimed [expectedVersion] once its commit succeeds. */
+    fun commitClaim(expectedVersion: Long): Boolean = clearIfVersion(expectedVersion)
+    /** Returns a claimed [expectedVersion] back to storage on failure if not superseded or cleared. */
+    fun releaseClaim(expectedVersion: Long): Boolean = false
     fun clear()
 }
 
@@ -70,6 +76,7 @@ class InMemoryAddSheetDraftStorage(initial: SavedAddDraft? = null) : AddSheetDra
     private var cached: VersionedAddDraft? = initial?.takeIf { it.hasContent }?.let {
         VersionedAddDraft(version = ++versionSeq, draft = it)
     }
+    private val claimed = mutableMapOf<Long, VersionedAddDraft>()
 
     override fun peekVersioned(): VersionedAddDraft? = synchronized(lock) {
         cached?.takeIf { it.draft.hasContent }
@@ -79,6 +86,8 @@ class InMemoryAddSheetDraftStorage(initial: SavedAddDraft? = null) : AddSheetDra
         val nonEmpty = draft?.takeIf { it.hasContent }
         if (nonEmpty == null) {
             cached = null
+            claimed.clear()
+            versionSeq += 1L
             null
         } else {
             val nextVersion = ++versionSeq
@@ -88,7 +97,9 @@ class InMemoryAddSheetDraftStorage(initial: SavedAddDraft? = null) : AddSheetDra
     }
 
     override fun saveIfAbsent(draft: SavedAddDraft): Long? = synchronized(lock) {
-        if (!draft.hasContent || cached?.draft?.hasContent == true) return null
+        if (!draft.hasContent || cached?.draft?.hasContent == true || claimed.containsKey(versionSeq)) {
+            return null
+        }
         val nextVersion = ++versionSeq
         cached = VersionedAddDraft(version = nextVersion, draft = draft)
         nextVersion
@@ -101,9 +112,30 @@ class InMemoryAddSheetDraftStorage(initial: SavedAddDraft? = null) : AddSheetDra
         true
     }
 
+    override fun claimForCommit(expectedVersion: Long): Boolean = synchronized(lock) {
+        val current = cached?.takeIf { it.draft.hasContent } ?: return false
+        if (current.version != expectedVersion) return false
+        cached = null
+        claimed[expectedVersion] = current
+        true
+    }
+
+    override fun commitClaim(expectedVersion: Long): Boolean = synchronized(lock) {
+        claimed.remove(expectedVersion) != null
+    }
+
+    override fun releaseClaim(expectedVersion: Long): Boolean = synchronized(lock) {
+        val entry = claimed.remove(expectedVersion) ?: return false
+        if (cached != null || versionSeq != expectedVersion || !entry.draft.hasContent) return false
+        cached = entry
+        true
+    }
+
     override fun clear() {
         synchronized(lock) {
             cached = null
+            claimed.clear()
+            versionSeq += 1L
         }
     }
 }

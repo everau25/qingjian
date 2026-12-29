@@ -56,6 +56,12 @@ class AddSheetDraftOwnershipAndStaleCallbackTest {
             private set
         var clearIfVersionCalls: Int = 0
             private set
+        var claimCalls: Int = 0
+            private set
+        var commitClaimCalls: Int = 0
+            private set
+        var releaseClaimCalls: Int = 0
+            private set
 
         override fun peekVersioned(): VersionedAddDraft? = delegate.peekVersioned()
 
@@ -73,6 +79,21 @@ class AddSheetDraftOwnershipAndStaleCallbackTest {
         override fun clearIfVersion(expectedVersion: Long): Boolean {
             clearIfVersionCalls += 1
             return delegate.clearIfVersion(expectedVersion)
+        }
+
+        override fun claimForCommit(expectedVersion: Long): Boolean {
+            claimCalls += 1
+            return delegate.claimForCommit(expectedVersion)
+        }
+
+        override fun commitClaim(expectedVersion: Long): Boolean {
+            commitClaimCalls += 1
+            return delegate.commitClaim(expectedVersion)
+        }
+
+        override fun releaseClaim(expectedVersion: Long): Boolean {
+            releaseClaimCalls += 1
+            return delegate.releaseClaim(expectedVersion)
         }
 
         override fun clear() = delegate.clear()
@@ -688,5 +709,408 @@ class AddSheetDraftOwnershipAndStaleCallbackTest {
         rootSrc shouldContain "key(req.key)"
         rootSrc shouldContain "viewModel.dismissAddSheet(expectedKey = req.key, reason = reason)"
         rootSrc shouldContain "viewModel.dismissAddSheet(expectedKey = addSheetRequest?.key)"
+    }
+
+    private fun draftThreeYuan(): SavedAddDraft = SavedAddDraft(
+        kind = TransactionKind.EXPENSE,
+        amountCents = 300L,
+        categoryId = catFood.id,
+        accountId = accCash.id,
+        toAccountId = null,
+        ledgerId = ledgerA.id,
+        refundOfId = null,
+        merchant = "豆浆油条",
+        note = "3元待提交草稿",
+        occurredAtMs = nowMs - 30_000L,
+    )
+
+    @Test
+    fun `R07-1 delayed save on restored 3-yuan draft prevents Sheet B from restoring v1 and prevents duplicate save`() =
+        runTest {
+            val state = sampleState()
+            val draftStorage = CountingDraftStorage(draftThreeYuan())
+            val v1 = draftStorage.peekVersioned().shouldNotBeNull().version
+            val host = AddSheetHostCoordinator(draftStorage = draftStorage)
+            val savedTxUids = mutableListOf<String>()
+
+            // Sheet A restores 3-yuan draft v1 and starts async save.
+            val reqA = host.open()
+            val ctrlA = host.acquireController(reqA, state, zone, nowMs)
+            ctrlA.state.draftBannerVisible.shouldBeTrue()
+            ctrlA.state.calcState.valueCents shouldBe 300L
+            ctrlA.state.consumedDraftVersion shouldBe v1
+
+            val decisionA = ctrlA.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            // Draft v1 MUST be claimed out of peekVersioned immediately on ReadyToSave.
+            draftStorage.peekVersioned().shouldBeNull()
+
+            val dbWriteA = CompletableDeferred<Result<Transaction>>()
+            var dismissedByA = false
+            val jobA = launch(UnconfinedTestDispatcher(testScheduler)) {
+                val res = dbWriteA.await()
+                if (res.isSuccess) savedTxUids += decisionA.draft.uid
+                dismissedByA = host.completeSave(ctrlA, res, keepOpen = false, privacyMask = false)
+            }
+
+            // Before A's DB callback fires, user closes A and opens plain manual Sheet B.
+            ctrlA.closeWithDraftCheck().shouldBeFalse()
+            host.dismiss(expectedKey = reqA.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+            ctrlA.onDispose(retainInSession = false)
+
+            val reqB = host.open()
+            val ctrlB = host.acquireController(reqB, state, zone, nowMs)
+            ctrlB.state.calcState.valueCents shouldBe 0L
+            ctrlB.state.draftBannerVisible.shouldBeFalse()
+            ctrlB.state.consumedDraftVersion.shouldBeNull()
+            ctrlB.state.merchant shouldBe ""
+            // Blank Sheet B cannot accidentally re-submit A's 3-yuan draft.
+            ctrlB.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ValidationFailed>()
+
+            // A's delayed save succeeds -> draft storage stays empty, Sheet B stays open, only 1 tx is saved.
+            dbWriteA.complete(Result.success(sampleTx(id = 701L, amountCents = 300L, merchant = "豆浆油条")))
+            jobA.join()
+
+            dismissedByA.shouldBeFalse()
+            host.request.value shouldBe reqB
+            draftStorage.peekVersioned().shouldBeNull()
+            savedTxUids.size shouldBe 1
+            draftStorage.claimCalls shouldBe 1
+            draftStorage.commitClaimCalls shouldBe 1
+            draftStorage.releaseClaimCalls shouldBe 0
+
+            // Closing blank Sheet B and reopening Sheet C still yields a clean empty sheet.
+            ctrlB.closeWithDraftCheck().shouldBeFalse()
+            host.dismiss(expectedKey = reqB.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+            val reqC = host.open()
+            val ctrlC = host.acquireController(reqC, state, zone, nowMs)
+            ctrlC.state.calcState.valueCents shouldBe 0L
+            ctrlC.state.draftBannerVisible.shouldBeFalse()
+        }
+
+    @Test
+    fun `R07-2 delayed save failure after Sheet A closes or is replaced returns v1 to draft storage for retry`() =
+        runTest {
+            val state = sampleState()
+
+            // 2a. Close A before callback, open and close blank Sheet B, then A fails -> v1 returns for retry.
+            val storeClose = CountingDraftStorage(draftThreeYuan())
+            val v1Close = storeClose.peekVersioned().shouldNotBeNull().version
+            val hostClose = AddSheetHostCoordinator(draftStorage = storeClose)
+            val reqA1 = hostClose.open()
+            val ctrlA1 = hostClose.acquireController(reqA1, state, zone, nowMs)
+            ctrlA1.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeClose.peekVersioned().shouldBeNull()
+
+            val dbWriteA1 = CompletableDeferred<Result<Transaction>>()
+            val jobA1 = launch(UnconfinedTestDispatcher(testScheduler)) {
+                hostClose.completeSave(ctrlA1, dbWriteA1.await(), keepOpen = false, privacyMask = false)
+            }
+
+            ctrlA1.closeWithDraftCheck().shouldBeFalse()
+            hostClose.dismiss(expectedKey = reqA1.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+            ctrlA1.onDispose(retainInSession = false)
+
+            val reqB1 = hostClose.open()
+            val ctrlB1 = hostClose.acquireController(reqB1, state, zone, nowMs)
+            ctrlB1.state.calcState.valueCents shouldBe 0L
+            ctrlB1.state.draftBannerVisible.shouldBeFalse()
+            ctrlB1.closeWithDraftCheck().shouldBeFalse()
+            hostClose.dismiss(expectedKey = reqB1.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+            storeClose.peekVersioned().shouldBeNull()
+
+            dbWriteA1.complete(Result.failure(IllegalStateException("数据库写入失败")))
+            jobA1.join()
+
+            storeClose.peekVersioned() shouldBe VersionedAddDraft(v1Close, draftThreeYuan())
+            val reqRetry = hostClose.open()
+            val ctrlRetry = hostClose.acquireController(reqRetry, state, zone, nowMs)
+            ctrlRetry.state.draftBannerVisible.shouldBeTrue()
+            ctrlRetry.state.calcState.valueCents shouldBe 300L
+            ctrlRetry.state.consumedDraftVersion shouldBe v1Close
+            ctrlRetry.state.merchant shouldBe draftThreeYuan().merchant
+
+            // 2b. Sheet A directly replaced by plain manual Sheet B -> B stays clean; when A fails, v1 returns without corrupting B.
+            val storeReplace = CountingDraftStorage(draftThreeYuan())
+            val v1Replace = storeReplace.peekVersioned().shouldNotBeNull().version
+            val hostReplace = AddSheetHostCoordinator(draftStorage = storeReplace)
+            val reqA2 = hostReplace.open()
+            val ctrlA2 = hostReplace.acquireController(reqA2, state, zone, nowMs)
+            ctrlA2.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeReplace.peekVersioned().shouldBeNull()
+
+            val dbWriteA2 = CompletableDeferred<Result<Transaction>>()
+            val jobA2 = launch(UnconfinedTestDispatcher(testScheduler)) {
+                hostReplace.completeSave(ctrlA2, dbWriteA2.await(), keepOpen = false, privacyMask = false)
+            }
+
+            val reqB2 = hostReplace.open()
+            val ctrlB2 = hostReplace.acquireController(reqB2, state, zone, nowMs)
+            ctrlB2.state.calcState.valueCents shouldBe 0L
+            ctrlB2.state.draftBannerVisible.shouldBeFalse()
+
+            dbWriteA2.complete(Result.failure(IllegalStateException("事务冲突")))
+            jobA2.join()
+
+            hostReplace.request.value shouldBe reqB2
+            ctrlB2.state.validationError.shouldBeNull()
+            ctrlB2.state.calcState.valueCents shouldBe 0L
+            storeReplace.peekVersioned() shouldBe VersionedAddDraft(v1Replace, draftThreeYuan())
+        }
+
+    @Test
+    fun `R07-3 delayed save failure never overwrites newer draft v2 or resurrects after v2 clear or full restore clear`() =
+        runTest {
+            val state = sampleState()
+
+            // 3a. Sheet B writes newer draft v2 while A is in-flight -> A fails -> v2 MUST stay intact.
+            val storeNewer = CountingDraftStorage(draftThreeYuan())
+            val v1a = storeNewer.peekVersioned().shouldNotBeNull().version
+            val hostNewer = AddSheetHostCoordinator(draftStorage = storeNewer)
+            val reqA1 = hostNewer.open()
+            val ctrlA1 = hostNewer.acquireController(reqA1, state, zone, nowMs)
+            ctrlA1.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeNewer.peekVersioned().shouldBeNull()
+
+            val dbWriteA1 = CompletableDeferred<Result<Transaction>>()
+            val jobA1 = launch(UnconfinedTestDispatcher(testScheduler)) {
+                hostNewer.completeSave(ctrlA1, dbWriteA1.await(), keepOpen = false, privacyMask = false)
+            }
+
+            ctrlA1.closeWithDraftCheck().shouldBeFalse()
+            hostNewer.dismiss(expectedKey = reqA1.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+            val reqB1 = hostNewer.open()
+            val ctrlB1 = hostNewer.acquireController(reqB1, state, zone, nowMs)
+            ctrlB1.state.calcState.valueCents shouldBe 0L
+            listOf(CalcKey.D1, CalcKey.D8).forEach(ctrlB1::onCalcKey)
+            ctrlB1.onMerchantChange("新草稿v2")
+            ctrlB1.closeWithDraftCheck().shouldBeTrue()
+            hostNewer.dismiss(expectedKey = reqB1.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+            val v2Entry = storeNewer.peekVersioned().shouldNotBeNull()
+            (v2Entry.version > v1a).shouldBeTrue()
+            v2Entry.draft.amountCents shouldBe 1_800L
+            v2Entry.draft.merchant shouldBe "新草稿v2"
+
+            dbWriteA1.complete(Result.failure(IllegalStateException("保存失败")))
+            jobA1.join()
+            storeNewer.peekVersioned() shouldBe v2Entry
+
+            // 3b. Sheet B writes v2 and Sheet C clears v2 (store empty again) -> A fails -> v1 MUST NOT resurrect.
+            val storeClearedV2 = CountingDraftStorage(draftThreeYuan())
+            val hostClearedV2 = AddSheetHostCoordinator(draftStorage = storeClearedV2)
+            val reqA2 = hostClearedV2.open()
+            val ctrlA2 = hostClearedV2.acquireController(reqA2, state, zone, nowMs)
+            ctrlA2.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeClearedV2.peekVersioned().shouldBeNull()
+
+            val dbWriteA2 = CompletableDeferred<Result<Transaction>>()
+            val jobA2 = launch(UnconfinedTestDispatcher(testScheduler)) {
+                hostClearedV2.completeSave(ctrlA2, dbWriteA2.await(), keepOpen = false, privacyMask = false)
+            }
+
+            ctrlA2.closeWithDraftCheck().shouldBeFalse()
+            hostClearedV2.dismiss(expectedKey = reqA2.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+            val reqB2 = hostClearedV2.open()
+            val ctrlB2 = hostClearedV2.acquireController(reqB2, state, zone, nowMs)
+            listOf(CalcKey.D2, CalcKey.D5).forEach(ctrlB2::onCalcKey)
+            ctrlB2.closeWithDraftCheck().shouldBeTrue()
+            hostClearedV2.dismiss(expectedKey = reqB2.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+
+            val reqC2 = hostClearedV2.open()
+            val ctrlC2 = hostClearedV2.acquireController(reqC2, state, zone, nowMs)
+            ctrlC2.onClearDraftBanner()
+            storeClearedV2.peekVersioned().shouldBeNull()
+
+            dbWriteA2.complete(Result.failure(IllegalStateException("保存失败")))
+            jobA2.join()
+            storeClearedV2.peekVersioned().shouldBeNull()
+
+            // 3c. Full restore calls clear() while A is in-flight -> A fails -> v1 MUST NOT resurrect.
+            val storeRestore = CountingDraftStorage(draftThreeYuan())
+            val hostRestore = AddSheetHostCoordinator(draftStorage = storeRestore)
+            val reqA3 = hostRestore.open()
+            val ctrlA3 = hostRestore.acquireController(reqA3, state, zone, nowMs)
+            ctrlA3.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeRestore.peekVersioned().shouldBeNull()
+
+            val dbWriteA3 = CompletableDeferred<Result<Transaction>>()
+            val jobA3 = launch(UnconfinedTestDispatcher(testScheduler)) {
+                hostRestore.completeSave(ctrlA3, dbWriteA3.await(), keepOpen = false, privacyMask = false)
+            }
+
+            ctrlA3.closeWithDraftCheck().shouldBeFalse()
+            hostRestore.dismiss(expectedKey = reqA3.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+            storeRestore.clear()
+
+            dbWriteA3.complete(Result.failure(IllegalStateException("旧账本已恢复替换")))
+            jobA3.join()
+            storeRestore.peekVersioned().shouldBeNull()
+
+            val reqAfterRestore = hostRestore.open()
+            val ctrlAfterRestore = hostRestore.acquireController(reqAfterRestore, state, zone, nowMs)
+            ctrlAfterRestore.state.draftBannerVisible.shouldBeFalse()
+            ctrlAfterRestore.state.calcState.valueCents shouldBe 0L
+        }
+
+    @Test
+    fun `R07-4 contextual deep-link replacement, keepOpen, banner guard while saving, and in-place retry stay intact`() =
+        runTest {
+            val state = sampleState()
+            val deepLinkPrefill = CaptureAddPrefill(
+                type = TransactionKind.EXPENSE,
+                amountCents = 4_200L,
+                ledgerId = ledgerA.id,
+                categoryId = catFood.id,
+                accountId = accCash.id,
+                refundOfId = null,
+                merchant = "深链浮窗消费",
+                note = "OCR",
+                occurredAtMs = nowMs,
+                source = TransactionSource.OCR,
+            )
+
+            // 4a. Contextual deep-link replaces saving Sheet A (success & failure paths) and contextual keepOpen never steals claimed v1.
+            val storeDeepOk = CountingDraftStorage(draftThreeYuan())
+            val hostDeepOk = AddSheetHostCoordinator(draftStorage = storeDeepOk)
+            val reqAOk = hostDeepOk.open()
+            val ctrlAOk = hostDeepOk.acquireController(reqAOk, state, zone, nowMs)
+            ctrlAOk.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeDeepOk.peekVersioned().shouldBeNull()
+
+            val reqDeepOk = hostDeepOk.open(prefill = deepLinkPrefill)
+            val ctrlDeepOk = hostDeepOk.acquireController(reqDeepOk, state, zone, nowMs)
+            ctrlDeepOk.state.draftBannerVisible.shouldBeFalse()
+            ctrlDeepOk.state.calcState.valueCents shouldBe 4_200L
+            hostDeepOk.completeSave(ctrlAOk, Result.success(sampleTx(id = 711L, amountCents = 300L)), keepOpen = false, privacyMask = false)
+                .shouldBeFalse()
+            hostDeepOk.request.value shouldBe reqDeepOk
+            storeDeepOk.peekVersioned().shouldBeNull()
+
+            val storeDeepFail = CountingDraftStorage(draftThreeYuan())
+            val v1DeepFail = storeDeepFail.peekVersioned().shouldNotBeNull().version
+            val hostDeepFail = AddSheetHostCoordinator(draftStorage = storeDeepFail)
+            val reqAFail = hostDeepFail.open()
+            val ctrlAFail = hostDeepFail.acquireController(reqAFail, state, zone, nowMs)
+            ctrlAFail.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeDeepFail.peekVersioned().shouldBeNull()
+
+            val reqDeepFail = hostDeepFail.open(prefill = deepLinkPrefill)
+            val ctrlDeepFail = hostDeepFail.acquireController(reqDeepFail, state, zone, nowMs)
+            // Contextual keepOpen follow-up cancelled while A's claim is still in flight must NOT steal slot from A.
+            ctrlDeepFail.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            hostDeepFail.completeSave(ctrlDeepFail, Result.success(sampleTx(id = 712L, amountCents = 4_200L)), keepOpen = true, privacyMask = false)
+                .shouldBeFalse()
+            ctrlDeepFail.onMerchantChange("上下文再记一笔中途退出")
+            ctrlDeepFail.closeWithDraftCheck().shouldBeFalse()
+            hostDeepFail.dismiss(expectedKey = reqDeepFail.key, reason = AddSheetDismissReason.USER_CANCEL).shouldBeTrue()
+
+            hostDeepFail.completeSave(ctrlAFail, Result.failure(IllegalStateException("保存失败")), keepOpen = false, privacyMask = false)
+                .shouldBeFalse()
+            storeDeepFail.peekVersioned() shouldBe VersionedAddDraft(v1DeepFail, draftThreeYuan())
+
+            // 4b. keepOpen ("再记一笔") with delayed save + onClearDraftBanner guarded while saving.
+            val storeKeep = CountingDraftStorage(draftThreeYuan())
+            val hostKeep = AddSheetHostCoordinator(draftStorage = storeKeep)
+            val reqKeep = hostKeep.open()
+            val ctrlKeep = hostKeep.acquireController(reqKeep, state, zone, nowMs)
+            ctrlKeep.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeKeep.peekVersioned().shouldBeNull()
+
+            // Guard: tapping clear-draft banner while save is in-flight MUST be ignored.
+            ctrlKeep.onClearDraftBanner()
+            ctrlKeep.state.saving.shouldBeTrue()
+            ctrlKeep.state.calcState.valueCents shouldBe 300L
+            ctrlKeep.state.draftBannerVisible.shouldBeTrue()
+
+            hostKeep.completeSave(ctrlKeep, Result.success(sampleTx(id = 713L, amountCents = 300L)), keepOpen = true, privacyMask = false)
+                .shouldBeFalse()
+            ctrlKeep.state.saving.shouldBeFalse()
+            ctrlKeep.state.calcState.valueCents shouldBe 0L
+            ctrlKeep.state.draftBannerVisible.shouldBeFalse()
+            ctrlKeep.state.consumedDraftVersion.shouldBeNull()
+            storeKeep.peekVersioned().shouldBeNull()
+
+            // Entry #2 after keepOpen can still persist a brand new draft v2.
+            listOf(CalcKey.D1, CalcKey.D2).forEach(ctrlKeep::onCalcKey)
+            ctrlKeep.onMerchantChange("再记一笔第二笔")
+            ctrlKeep.closeWithDraftCheck().shouldBeTrue()
+            storeKeep.peek().shouldNotBeNull().amountCents shouldBe 1_200L
+            storeKeep.peek().shouldNotBeNull().merchant shouldBe "再记一笔第二笔"
+
+            // 4c. In-place failure retry on Sheet A: claim -> fail releases v1 -> retry re-claims v1 -> success commits & clears.
+            val storeRetry = CountingDraftStorage(draftThreeYuan())
+            val v1Retry = storeRetry.peekVersioned().shouldNotBeNull().version
+            val hostRetry = AddSheetHostCoordinator(draftStorage = storeRetry)
+            val reqRetry = hostRetry.open()
+            val ctrlRetry = hostRetry.acquireController(reqRetry, state, zone, nowMs)
+
+            ctrlRetry.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeRetry.peekVersioned().shouldBeNull()
+
+            hostRetry.completeSave(ctrlRetry, Result.failure(IllegalStateException("临时冲突")), keepOpen = false, privacyMask = false)
+                .shouldBeFalse()
+            ctrlRetry.state.saving.shouldBeFalse()
+            ctrlRetry.state.validationError.shouldNotBeNull()
+            ctrlRetry.state.calcState.valueCents shouldBe 300L
+            ctrlRetry.state.consumedDraftVersion shouldBe v1Retry
+            storeRetry.peekVersioned() shouldBe VersionedAddDraft(v1Retry, draftThreeYuan())
+
+            // Second attempt on the same Sheet A re-claims v1 and succeeds.
+            ctrlRetry.prepareSubmit(categoriesById = catsById)
+                .shouldBeInstanceOf<AddSheetSubmitDecision.ReadyToSave>()
+            storeRetry.peekVersioned().shouldBeNull()
+
+            hostRetry.completeSave(ctrlRetry, Result.success(sampleTx(id = 714L, amountCents = 300L)), keepOpen = false, privacyMask = false)
+                .shouldBeTrue()
+            hostRetry.request.value.shouldBeNull()
+            storeRetry.peekVersioned().shouldBeNull()
+            storeRetry.claimCalls shouldBe 2
+            storeRetry.releaseClaimCalls shouldBe 1
+            storeRetry.commitClaimCalls shouldBe 1
+        }
+
+    @Test
+    fun `R07-5 InMemoryAddSheetDraftStorage claim, commit, release, save null, and saveIfAbsent invariants`() {
+        val store = InMemoryAddSheetDraftStorage(draftThreeYuan())
+        val v1 = store.peekVersioned().shouldNotBeNull().version
+
+        // Wrong version claim is rejected without disturbing v1.
+        store.claimForCommit(v1 + 99L).shouldBeFalse()
+        store.peekVersioned() shouldBe VersionedAddDraft(v1, draftThreeYuan())
+
+        // Claiming v1 hides it atomically; second claim fails; saveIfAbsent respects active claim.
+        store.claimForCommit(v1).shouldBeTrue()
+        store.peekVersioned().shouldBeNull()
+        store.claimForCommit(v1).shouldBeFalse()
+        store.saveIfAbsent(draftA()).shouldBeNull()
+
+        // Releasing v1 returns it; committing after re-claim prevents subsequent release resurrection.
+        store.releaseClaim(v1).shouldBeTrue()
+        store.releaseClaim(v1).shouldBeFalse()
+        store.peekVersioned() shouldBe VersionedAddDraft(v1, draftThreeYuan())
+        store.claimForCommit(v1).shouldBeTrue()
+        store.commitClaim(v1).shouldBeTrue()
+        store.commitClaim(v1).shouldBeFalse()
+        store.releaseClaim(v1).shouldBeFalse()
+        store.peekVersioned().shouldBeNull()
+
+        // Once v1 is committed, saveIfAbsent accepts a fresh draft v2; save(null) clears active claims too.
+        val v2 = store.saveIfAbsent(draftA()).shouldNotBeNull()
+        (v2 > v1).shouldBeTrue()
+        store.claimForCommit(v2).shouldBeTrue()
+        store.save(null).shouldBeNull()
+        store.releaseClaim(v2).shouldBeFalse()
+        store.peekVersioned().shouldBeNull()
     }
 }

@@ -93,6 +93,35 @@ object CsvCodecSupport {
     const val REVIEW_STATE_POSTED: String = "POSTED"
     const val REVIEW_STATE_REVIEW: String = "REVIEW"
 
+    // SSOT QingJian CSV field length limits shared by exporter preflight, importer validation, and UI inputs.
+    const val MAX_UID_LENGTH: Int = 160
+    const val MAX_LEDGER_NAME_LENGTH: Int = 80
+    const val MAX_CATEGORY_NAME_LENGTH: Int = 80
+    const val MAX_ACCOUNT_NAME_LENGTH: Int = 80
+    const val MAX_MERCHANT_LENGTH: Int = 160
+    const val MAX_NOTE_LENGTH: Int = 500
+    const val MAX_ORIGIN_LENGTH: Int = 200
+    const val MAX_TRANSACTION_ID_LENGTH: Int = 160
+    const val MAX_REFUND_ID_LENGTH: Int = 160
+    const val MAX_REFUND_OF_UID_LENGTH: Int = 160
+    const val MAX_REVIEW_STATE_LENGTH: Int = 32
+    const val MAX_DISCOUNT_TEXT_LENGTH: Int = 64
+    const val MAX_ISO_TIMESTAMP_LENGTH: Int = 64
+
+    /**
+     * Truncates [text] to at most [maxLength] UTF-16 code units without splitting a surrogate pair.
+     */
+    fun truncateAtCharLimit(text: String, maxLength: Int, trimEnd: Boolean = false): String {
+        require(maxLength >= 0) { "maxLength must be non-negative" }
+        if (text.length <= maxLength) return if (trimEnd) text.trimEnd() else text
+        var end = maxLength
+        if (end > 0 && text[end - 1].isHighSurrogate() && text[end].isLowSurrogate()) {
+            end -= 1
+        }
+        val slice = text.substring(0, end)
+        return if (trimEnd) slice.trimEnd() else slice
+    }
+
     private val formulaInjectionPattern = Regex("^[ \\t\\r\\n]*[=+\\-@']")
     private val plainDecimalAmount = Regex("[0-9]+(?:\\.[0-9]{1,2})?")
 

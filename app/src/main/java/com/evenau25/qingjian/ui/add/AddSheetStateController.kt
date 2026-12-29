@@ -46,6 +46,7 @@ internal data class AddSheetFormState(
     val pendingPickedDate: LocalDate? = null,
     val draftBannerVisible: Boolean = false,
     val consumedDraftVersion: Long? = null,
+    val claimedDraftVersion: Long? = null,
     val activeDialog: ActiveSheetDialog = ActiveSheetDialog.NONE,
     val validationError: String? = null,
     val saving: Boolean = false,
@@ -192,13 +193,14 @@ internal class AddSheetStateController private constructor(
     }
 
     fun onClearDraftBanner() {
+        if (state.saving) return
         state.consumedDraftVersion?.let(draftStorage::clearIfVersion)
         val nextCalc = engine.reset(0L)
         update { it.copy(
             calcState = nextCalc, merchant = "", note = "", discountCents = 0L, refundOfId = null,
             refundSelectionEpoch = it.refundSelectionEpoch + 1L,
             refundAutoFill = RefundAutoFillState(), draftBannerVisible = false,
-            consumedDraftVersion = null,
+            consumedDraftVersion = null, claimedDraftVersion = null,
         ) }
     }
 
@@ -315,7 +317,8 @@ internal class AddSheetStateController private constructor(
         } else {
             null
         }
-        update { it.copy(saving = true, validationError = null) }
+        val claimedVersion = cur.consumedDraftVersion?.takeIf(draftStorage::claimForCommit)
+        update { it.copy(saving = true, validationError = null, claimedDraftVersion = claimedVersion) }
         return AddSheetSubmitDecision.ReadyToSave(
             draft = draft,
             editTxId = cur.editingTx?.id,
@@ -335,13 +338,19 @@ internal class AddSheetStateController private constructor(
         isRequestActive: Boolean = true,
     ): Boolean = result.fold(
         onSuccess = {
-            state.consumedDraftVersion?.let(draftStorage::clearIfVersion)
+            val claimedVersion = state.claimedDraftVersion
+            if (claimedVersion != null) {
+                draftStorage.commitClaim(claimedVersion)
+            } else {
+                state.consumedDraftVersion?.let(draftStorage::clearIfVersion)
+            }
             if (!isRequestActive) {
                 update {
                     it.copy(
                         saving = false,
                         skipDraftSaveOnDispose = true,
                         consumedDraftVersion = null,
+                        claimedDraftVersion = null,
                         draftBannerVisible = false,
                         activePrefill = null,
                     )
@@ -354,6 +363,7 @@ internal class AddSheetStateController private constructor(
                         saving = false,
                         skipDraftSaveOnDispose = true,
                         consumedDraftVersion = null,
+                        claimedDraftVersion = null,
                         draftBannerVisible = false,
                     )
                 }
@@ -374,6 +384,7 @@ internal class AddSheetStateController private constructor(
                     refundAutoFill = r.refundAutoFill,
                     draftBannerVisible = false,
                     consumedDraftVersion = null,
+                    claimedDraftVersion = null,
                     categoryEdited = false,
                     accountEdited = false,
                     activePrefill = null,
@@ -385,13 +396,15 @@ internal class AddSheetStateController private constructor(
             false
         },
         onFailure = { err ->
+            state.claimedDraftVersion?.let(draftStorage::releaseClaim)
             if (!isRequestActive) {
-                update { it.copy(saving = false) }
+                update { it.copy(saving = false, claimedDraftVersion = null) }
                 return@fold false
             }
             update {
                 it.copy(
                     saving = false,
+                    claimedDraftVersion = null,
                     validationError = maskMoneyInMessage(err.message ?: "保存失败，请检查输入", privacyMask),
                 )
             }

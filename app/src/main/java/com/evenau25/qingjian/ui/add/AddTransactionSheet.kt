@@ -6,22 +6,23 @@
  */
 package com.evenau25.qingjian.ui.add
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.CircularProgressIndicator
@@ -42,15 +43,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.evenau25.qingjian.capture.CaptureFullEditSaveRequest
 import com.evenau25.qingjian.core.Direction
-import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.TransactionReviewState
@@ -59,7 +56,6 @@ import com.evenau25.qingjian.ui.lock.LocalAppLocked
 import com.evenau25.qingjian.ui.state.MainUiState
 import com.evenau25.qingjian.ui.theme.JadeSpacing
 import com.evenau25.qingjian.ui.theme.LocalJadeColors
-import com.evenau25.qingjian.ui.theme.MoneyHero
 import java.time.ZoneId
 
 /**
@@ -88,7 +84,6 @@ internal fun AddTransactionSheet(
     val jade = LocalJadeColors.current
     val focusManager = LocalFocusManager.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val latestRequestKey by rememberUpdatedState(request.key)
     val latestEditTxId by rememberUpdatedState(request.editTxId)
     val latestPrivacyMask by rememberUpdatedState(state.prefs.privacyMaskEnabled)
@@ -189,192 +184,197 @@ internal fun AddTransactionSheet(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
-        Column(modifier = Modifier.fillMaxWidth().fillMaxHeight(0.92f).navigationBarsPadding().imePadding()) {
+        val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.92f)
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            val isCompactHeight = maxHeight < 500.dp
             if (form.editLoadState is EditLoadState.Loading || form.editLoadState is EditLoadState.NotFound) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = JadeSpacing.sm, end = JadeSpacing.md, top = JadeSpacing.sm),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = ::closeWithDraftCheck) { Icon(Icons.Rounded.Close, contentDescription = "关闭") }
-                    Text("编辑账单", style = MaterialTheme.typography.titleMedium)
-                }
-                Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (form.editLoadState is EditLoadState.Loading) {
-                            CircularProgressIndicator()
-                            Text("正在加载账单…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            Text("该账单不存在或已被删除", style = MaterialTheme.typography.bodyMedium, color = jade.statusError)
-                            TextButton(onClick = ::closeWithDraftCheck) { Text("关闭") }
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = JadeSpacing.sm, end = JadeSpacing.md, top = JadeSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(onClick = ::closeWithDraftCheck) { Icon(Icons.Rounded.Close, contentDescription = "关闭") }
+                        Text("编辑账单", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (form.editLoadState is EditLoadState.Loading) {
+                                CircularProgressIndicator()
+                                Text("正在加载账单…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else {
+                                Text("该账单不存在或已被删除", style = MaterialTheme.typography.bodyMedium, color = jade.statusError)
+                                TextButton(onClick = ::closeWithDraftCheck) { Text("关闭") }
+                            }
                         }
                     }
                 }
-                return@ModalBottomSheet
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(start = JadeSpacing.sm, end = JadeSpacing.md, top = JadeSpacing.sm, bottom = JadeSpacing.sm),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = ::closeWithDraftCheck) { Icon(Icons.Rounded.Close, contentDescription = "关闭") }
-                KindSegmentedPill(
-                    selected = form.kind,
-                    onSelect = { next ->
-                        controller.onSelectKind(
-                            next,
-                            refundBindings.selectedRefundOrig,
-                            state.categoriesById,
-                            state.categories,
-                            state.accounts,
-                        )
-                    },
-                    modifier = Modifier.weight(1f),
-                )
+                return@BoxWithConstraints
             }
 
-            if (form.draftBannerVisible) {
-                DraftRestoredBanner(onClear = controller::onClearDraftBanner)
-            }
             val editEffectiveReview = form.effectiveEditReviewState
-            if (form.editingTx?.reviewState == TransactionReviewState.REVIEW && editEffectiveReview != null) {
-                EditReviewStateBanner(
-                    effectiveState = editEffectiveReview,
-                    onToggleTarget = controller::onToggleEditReviewState,
+            val showTopBarDone = imeVisible
+            val renderBannersAndAmount: @Composable () -> Unit = {
+                if (form.draftBannerVisible) {
+                    DraftRestoredBanner(onClear = controller::onClearDraftBanner)
+                }
+                if (form.editingTx?.reviewState == TransactionReviewState.REVIEW && editEffectiveReview != null) {
+                    EditReviewStateBanner(
+                        effectiveState = editEffectiveReview,
+                        onToggleTarget = controller::onToggleEditReviewState,
+                    )
+                }
+                AddSheetAmountHeader(
+                    form = form,
+                    amountColor = amountColor,
+                    compact = isCompactHeight,
+                    onClearFocus = { focusManager.clearFocus() },
+                    onClearDiscount = controller::onClearDiscount,
                 )
+                form.validationError?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = jade.statusError, modifier = Modifier.fillMaxWidth().padding(horizontal = JadeSpacing.xl, vertical = 2.dp))
+                }
+            }
+            val renderKindSection: @Composable (Modifier) -> Unit = { sectionModifier ->
+                Box(modifier = sectionModifier.padding(horizontal = JadeSpacing.md)) {
+                    when (form.kind) {
+                        TransactionKind.EXPENSE, TransactionKind.INCOME -> {
+                            val dir = if (form.kind == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
+                            val visibleCats = remember(state.categories, dir) { state.categories.filter { !it.isArchived && it.direction == dir } }
+                            CategoryGrid(visibleCats, form.categoryId, onSelect = { controller.onSelectCategory(it.id) }, onManage = { closeWithDraftCheck(); onManageCategories() })
+                        }
+                        TransactionKind.TRANSFER -> TransferAccountCard(
+                            from = selectedAccount,
+                            to = selectedToAccount,
+                            privacyMask = state.prefs.privacyMaskEnabled,
+                            onPickFrom = { controller.openDialog(ActiveSheetDialog.ACCOUNT) },
+                            onPickTo = { controller.openDialog(ActiveSheetDialog.TO_ACCOUNT) },
+                            onSwap = controller::onSwapTransferAccounts,
+                        )
+                        TransactionKind.REFUND -> RefundLinkSection(
+                            original = refundBindings.selectedRefundOrig,
+                            allTransactions = refundBindings.effectiveLedgerTxs,
+                            loadedEdit = form.loadedEdit,
+                            loadedRefundOriginal = refundBindings.loadedRefundOriginal,
+                            isLoadingOriginal = refundBindings.isLoadingOriginal,
+                            categoriesById = state.categoriesById,
+                            zoneId = zoneId,
+                            privacyMask = state.prefs.privacyMaskEnabled,
+                            onPickOriginal = { controller.openDialog(ActiveSheetDialog.REFUND) },
+                        )
+                    }
+                }
+            }
+            val renderMetadataAndKeypad: @Composable () -> Unit = {
+                AddMetadataStrip(
+                    showAccount = form.kind != TransactionKind.TRANSFER,
+                    selectedAccount = selectedAccount,
+                    accountName = formatAddSheetAccountLabel(selectedAccount, fallback = "选择账户"),
+                    dateLabel = formatAddSheetTimestamp(form.occurredAtMs, state.today, zoneId),
+                    showLedger = state.ledgers.size > 1,
+                    ledgerName = state.ledgers.firstOrNull { it.id == form.ledgerId }?.name ?: "账本",
+                    showDiscount = form.kind == TransactionKind.EXPENSE,
+                    discountCents = form.discountCents,
+                    showMerchant = form.kind != TransactionKind.TRANSFER,
+                    merchant = form.merchant,
+                    onMerchantChange = controller::onMerchantChange,
+                    note = form.note,
+                    onNoteChange = controller::onNoteChange,
+                    onPickAccount = { controller.openDialog(ActiveSheetDialog.ACCOUNT) },
+                    onPickDate = { controller.openDialog(ActiveSheetDialog.DATE) },
+                    onPickLedger = { controller.openDialog(ActiveSheetDialog.LEDGER) },
+                    onPickDiscount = { controller.openDialog(ActiveSheetDialog.DISCOUNT) },
+                    trailingChips = editEffectiveReview?.let { currentReview ->
+                        {
+                            EditReviewStateChip(
+                                effectiveState = currentReview,
+                                onToggleTarget = controller::onToggleEditReviewState,
+                            )
+                        }
+                    },
+                )
+                if (!imeVisible) {
+                    CalculatorKeypad(
+                        hasPendingOperator = form.calcState.hasPendingOperator,
+                        isEditMode = isEditRequest,
+                        onKey = controller::onCalcKey,
+                        onSaveAndContinue = { submit(keepOpen = true) },
+                        onPrimaryDone = { submit(keepOpen = false) },
+                        compact = isCompactHeight,
+                    )
+                }
             }
 
-            Column(
-                modifier = Modifier.fillMaxWidth().clickable { focusManager.clearFocus() }.padding(horizontal = JadeSpacing.xl, vertical = JadeSpacing.sm),
-                horizontalAlignment = Alignment.End,
-            ) {
-                if (form.kind == TransactionKind.EXPENSE && form.discountCents > 0L) {
-                    val actualForOrig = (form.calcState.valueCents ?: 0L).coerceAtLeast(0L)
-                    val origCents = runCatching {
-                        BookkeepingMath.originalAmountCents(actualForOrig, form.discountCents)
-                    }.getOrDefault(actualForOrig)
-                    val bannerText = if (actualForOrig > 0L) {
-                        "原价 ${BookkeepingMath.formatCents(origCents, includeSymbol = true)} · 惠 ${BookkeepingMath.formatCents(form.discountCents, includeSymbol = true)}"
-                    } else {
-                        "惠 ${BookkeepingMath.formatCents(form.discountCents, includeSymbol = true)}"
-                    }
-                    Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(jade.discountContainer)
-                            .padding(start = 9.dp, end = 6.dp, top = 2.5.dp, bottom = 2.5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = bannerText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = jade.discount,
-                            maxLines = 1,
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "清除优惠",
-                            tint = jade.discount,
-                            modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = controller::onClearDiscount),
-                        )
-                    }
-                }
-                if (form.calcState.hasPendingOperator) {
-                    Text(form.calcState.expression, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                val previewCents = form.calcState.valueCents
-                val headline = if (form.calcState.hasPendingOperator && previewCents != null) {
-                    "= ¥${BookkeepingMath.formatCents(previewCents)}"
-                } else {
-                    "¥${form.calcState.displayText}"
-                }
+            Column(modifier = Modifier.fillMaxSize()) {
                 Row(
-                    verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = if (isCompactHeight) JadeSpacing.xs else JadeSpacing.sm,
+                            end = if (isCompactHeight) JadeSpacing.sm else JadeSpacing.md,
+                            top = if (isCompactHeight) JadeSpacing.xs else JadeSpacing.sm,
+                            bottom = if (isCompactHeight) JadeSpacing.xs else JadeSpacing.sm,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (form.kind == TransactionKind.EXPENSE && form.discountCents > 0L) {
-                        Text(
-                            text = "实付",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(bottom = 6.dp),
-                        )
-                    }
-                    Text(headline, style = MoneyHero.copy(fontSize = 34.sp), color = amountColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-
-            form.validationError?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = jade.statusError, modifier = Modifier.fillMaxWidth().padding(horizontal = JadeSpacing.xl, vertical = 2.dp))
-            }
-
-            Box(modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = JadeSpacing.md)) {
-                when (form.kind) {
-                    TransactionKind.EXPENSE, TransactionKind.INCOME -> {
-                        val dir = if (form.kind == TransactionKind.INCOME) Direction.INCOME else Direction.EXPENSE
-                        val visibleCats = remember(state.categories, dir) { state.categories.filter { !it.isArchived && it.direction == dir } }
-                        CategoryGrid(visibleCats, form.categoryId, onSelect = { controller.onSelectCategory(it.id) }, onManage = { closeWithDraftCheck(); onManageCategories() })
-                    }
-                    TransactionKind.TRANSFER -> TransferAccountCard(
-                        from = selectedAccount,
-                        to = selectedToAccount,
-                        privacyMask = state.prefs.privacyMaskEnabled,
-                        onPickFrom = { controller.openDialog(ActiveSheetDialog.ACCOUNT) },
-                        onPickTo = { controller.openDialog(ActiveSheetDialog.TO_ACCOUNT) },
-                        onSwap = controller::onSwapTransferAccounts,
+                    IconButton(onClick = ::closeWithDraftCheck) { Icon(Icons.Rounded.Close, contentDescription = "关闭") }
+                    KindSegmentedPill(
+                        selected = form.kind,
+                        onSelect = { next ->
+                            controller.onSelectKind(
+                                next,
+                                refundBindings.selectedRefundOrig,
+                                state.categoriesById,
+                                state.categories,
+                                state.accounts,
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
                     )
-                    TransactionKind.REFUND -> RefundLinkSection(
-                        original = refundBindings.selectedRefundOrig,
-                        allTransactions = refundBindings.effectiveLedgerTxs,
-                        loadedEdit = form.loadedEdit,
-                        loadedRefundOriginal = refundBindings.loadedRefundOriginal,
-                        isLoadingOriginal = refundBindings.isLoadingOriginal,
-                        categoriesById = state.categoriesById,
-                        zoneId = zoneId,
-                        privacyMask = state.prefs.privacyMaskEnabled,
-                        onPickOriginal = { controller.openDialog(ActiveSheetDialog.REFUND) },
-                    )
-                }
-            }
-
-            AddMetadataStrip(
-                showAccount = form.kind != TransactionKind.TRANSFER,
-                selectedAccount = selectedAccount,
-                accountName = formatAddSheetAccountLabel(selectedAccount, fallback = "选择账户"),
-                dateLabel = formatAddSheetTimestamp(form.occurredAtMs, state.today, zoneId),
-                showLedger = state.ledgers.size > 1,
-                ledgerName = state.ledgers.firstOrNull { it.id == form.ledgerId }?.name ?: "账本",
-                showDiscount = form.kind == TransactionKind.EXPENSE,
-                discountCents = form.discountCents,
-                showMerchant = form.kind != TransactionKind.TRANSFER,
-                merchant = form.merchant,
-                onMerchantChange = controller::onMerchantChange,
-                note = form.note,
-                onNoteChange = controller::onNoteChange,
-                onPickAccount = { controller.openDialog(ActiveSheetDialog.ACCOUNT) },
-                onPickDate = { controller.openDialog(ActiveSheetDialog.DATE) },
-                onPickLedger = { controller.openDialog(ActiveSheetDialog.LEDGER) },
-                onPickDiscount = { controller.openDialog(ActiveSheetDialog.DISCOUNT) },
-                trailingChips = editEffectiveReview?.let { currentReview ->
-                    {
-                        EditReviewStateChip(
-                            effectiveState = currentReview,
-                            onToggleTarget = controller::onToggleEditReviewState,
-                        )
+                    if (showTopBarDone) {
+                        TextButton(
+                            onClick = {
+                                focusManager.clearFocus()
+                                submit(keepOpen = false)
+                            },
+                        ) {
+                            Text(if (form.calcState.hasPendingOperator) "=" else "完成", maxLines = 1)
+                        }
                     }
-                },
-            )
+                }
 
-            if (!imeVisible) {
-                CalculatorKeypad(
-                    hasPendingOperator = form.calcState.hasPendingOperator,
-                    isEditMode = isEditRequest,
-                    onKey = controller::onCalcKey,
-                    onSaveAndContinue = { submit(keepOpen = true) },
-                    onPrimaryDone = { submit(keepOpen = false) },
-                )
+                if (isCompactHeight) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        renderBannersAndAmount()
+                        val kindModifier = if (form.kind == TransactionKind.EXPENSE || form.kind == TransactionKind.INCOME) {
+                            Modifier.fillMaxWidth().height(104.dp)
+                        } else {
+                            Modifier.fillMaxWidth()
+                        }
+                        renderKindSection(kindModifier)
+                        renderMetadataAndKeypad()
+                    }
+                } else {
+                    renderBannersAndAmount()
+                    renderKindSection(Modifier.fillMaxWidth().weight(1f))
+                    renderMetadataAndKeypad()
+                }
             }
         }
     }

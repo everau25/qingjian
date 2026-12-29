@@ -106,7 +106,7 @@ internal fun DataBackupImportDialogs(
     pendingCsvOversized?.let { assessment ->
         AlertDialog(
             onDismissRequest = onDismissCsvOversized,
-            title = { Text("CSV 超出单文件导入上限") },
+            title = { Text(DataBackupImportActions.formatCsvWarningTitle(assessment)) },
             text = {
                 Text(
                     text = DataBackupImportActions.formatOversizedCsvWarningText(assessment),
@@ -120,7 +120,7 @@ internal fun DataBackupImportDialogs(
                     onClick = {
                         if (!busy) onConfirmCsvOversized()
                     },
-                ) { Text("仍导出单文件（仅外部查看）", color = jade.statusWarn) }
+                ) { Text(DataBackupImportActions.formatCsvWarningConfirmLabel(assessment), color = jade.statusWarn) }
             },
         )
     }

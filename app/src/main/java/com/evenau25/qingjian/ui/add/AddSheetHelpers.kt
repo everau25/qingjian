@@ -11,6 +11,7 @@ import com.evenau25.qingjian.CaptureAddPrefill
 import com.evenau25.qingjian.core.Direction
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
+import com.evenau25.qingjian.core.bookkeeping.CsvCodecSupport
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
@@ -363,6 +364,25 @@ internal fun resolveInitialAddSheetForm(
 }
 
 /**
+ * Soft-caps new typing/pasting in add-sheet text fields to [maxLength] while allowing users to
+ * view or shorten pre-existing legacy overlong values without silent truncation.
+ */
+internal fun applySoftMaxLengthInput(
+    current: String,
+    proposed: String,
+    maxLength: Int,
+): String {
+    if (proposed.length <= maxLength) return proposed
+    if (current.length > maxLength) {
+        return if (proposed.length <= current.length) proposed else current
+    }
+    if (current.length == maxLength && proposed.length == maxLength + 1) {
+        return current
+    }
+    return CsvCodecSupport.truncateAtCharLimit(proposed, maxLength)
+}
+
+/**
  * Builds a [TransactionDraft] from [AddTransactionSheet] inputs.
  * In edit mode, preserves all non-editable provenance/dedup/batch/recurring/review metadata verbatim
  * (never silently promoting `REVIEW` to `POSTED`), and preserves `timeExplicit` unless the user
@@ -394,7 +414,11 @@ internal fun buildAddSheetTransactionDraft(
     val resolvedMerchant = when {
         kind == TransactionKind.TRANSFER -> ""
         trimmedMerchant.isNotEmpty() -> trimmedMerchant
-        editingTx == null -> trimmedNote
+        editingTx == null -> CsvCodecSupport.truncateAtCharLimit(
+            text = trimmedNote,
+            maxLength = CsvCodecSupport.MAX_MERCHANT_LENGTH,
+            trimEnd = true,
+        )
         else -> ""
     }
     val resolvedTimeExplicit = when {

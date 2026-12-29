@@ -32,9 +32,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.evenau25.qingjian.core.bookkeeping.CalcKey
@@ -53,10 +56,22 @@ fun CalculatorKeypad(
     onSaveAndContinue: () -> Unit,
     onPrimaryDone: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     val haptic = LocalHapticFeedback.current
     val jade = LocalJadeColors.current
-    val keyShape = RoundedCornerShape(14.dp)
+    val keyHeight = if (compact) 40.dp else 50.dp
+    val keySpacing = if (compact) 6.dp else 8.dp
+    val keyShape = RoundedCornerShape(if (compact) 12.dp else 14.dp)
+    val digitFontSize = if (compact) 17.sp else 20.sp
+    val doneFontSize = when {
+        hasPendingOperator && compact -> 19.sp
+        hasPendingOperator -> 22.sp
+        compact -> 14.sp
+        else -> 15.sp
+    }
+    val iconSize = if (compact) 18.dp else 20.dp
+    val verticalPadding = if (compact) JadeSpacing.xs else JadeSpacing.sm
     val primaryGradient = Brush.linearGradient(
         colors = listOf(jade.heroGradientStart, jade.heroGradientEnd),
         start = Offset(0f, 0f),
@@ -72,32 +87,32 @@ fun CalculatorKeypad(
         modifier = modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .padding(horizontal = JadeSpacing.md, vertical = JadeSpacing.sm),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = JadeSpacing.md, vertical = verticalPadding),
+        verticalArrangement = Arrangement.spacedBy(keySpacing),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CalcDigitKey("7", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D7) }
-            CalcDigitKey("8", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D8) }
-            CalcDigitKey("9", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D9) }
-            CalcOperatorKey("+", Modifier.weight(1f)) { tap(CalcKey.ADD) }
+        Row(horizontalArrangement = Arrangement.spacedBy(keySpacing)) {
+            CalcDigitKey("7", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D7) }
+            CalcDigitKey("8", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D8) }
+            CalcDigitKey("9", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D9) }
+            CalcOperatorKey("+", Modifier.weight(1f), keyHeight, keyShape, digitFontSize) { tap(CalcKey.ADD) }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CalcDigitKey("4", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D4) }
-            CalcDigitKey("5", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D5) }
-            CalcDigitKey("6", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D6) }
-            CalcOperatorKey("−", Modifier.weight(1f)) { tap(CalcKey.SUB) }
+        Row(horizontalArrangement = Arrangement.spacedBy(keySpacing)) {
+            CalcDigitKey("4", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D4) }
+            CalcDigitKey("5", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D5) }
+            CalcDigitKey("6", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D6) }
+            CalcOperatorKey("−", Modifier.weight(1f), keyHeight, keyShape, digitFontSize) { tap(CalcKey.SUB) }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CalcDigitKey("1", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D1) }
-            CalcDigitKey("2", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D2) }
-            CalcDigitKey("3", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D3) }
+        Row(horizontalArrangement = Arrangement.spacedBy(keySpacing)) {
+            CalcDigitKey("1", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D1) }
+            CalcDigitKey("2", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D2) }
+            CalcDigitKey("3", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D3) }
             if (isEditMode) {
-                CalcOperatorKey("C", Modifier.weight(1f)) { tap(CalcKey.CLEAR) }
+                CalcOperatorKey("C", Modifier.weight(1f), keyHeight, keyShape, digitFontSize) { tap(CalcKey.CLEAR) }
             } else {
                 Surface(
                     modifier = Modifier
                         .weight(1f)
-                        .height(50.dp)
+                        .height(keyHeight)
                         .clip(keyShape)
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -109,21 +124,22 @@ fun CalculatorKeypad(
                     Box(contentAlignment = Alignment.Center) {
                         Text(
                             text = "再记",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
                         )
                     }
                 }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CalcDigitKey(".", Modifier.weight(1f), jade.hairline) { tap(CalcKey.DOT) }
-            CalcDigitKey("0", Modifier.weight(1f), jade.hairline) { tap(CalcKey.D0) }
+        Row(horizontalArrangement = Arrangement.spacedBy(keySpacing)) {
+            CalcDigitKey(".", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.DOT) }
+            CalcDigitKey("0", Modifier.weight(1f), jade.hairline, keyHeight, keyShape, digitFontSize) { tap(CalcKey.D0) }
             Surface(
                 modifier = Modifier
                     .weight(1f)
-                    .height(50.dp)
+                    .height(keyHeight)
                     .clip(keyShape)
                     .clickable { tap(CalcKey.BACKSPACE) },
                 shape = keyShape,
@@ -135,14 +151,14 @@ fun CalculatorKeypad(
                         imageVector = Icons.AutoMirrored.Rounded.Backspace,
                         contentDescription = "退格",
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(iconSize),
                     )
                 }
             }
             Surface(
                 modifier = Modifier
                     .weight(1f)
-                    .height(50.dp)
+                    .height(keyHeight)
                     .clip(keyShape)
                     .clickable {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -160,9 +176,10 @@ fun CalculatorKeypad(
                 ) {
                     Text(
                         text = if (hasPendingOperator) "=" else "完成",
-                        fontSize = if (hasPendingOperator) 22.sp else 15.sp,
+                        fontSize = doneFontSize,
                         fontWeight = FontWeight.SemiBold,
                         color = jade.onHeroCard,
+                        maxLines = 1,
                     )
                 }
             }
@@ -175,12 +192,14 @@ private fun CalcDigitKey(
     label: String,
     modifier: Modifier,
     hairline: Color,
+    keyHeight: Dp,
+    shape: Shape,
+    fontSize: TextUnit,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(14.dp)
     Surface(
         modifier = modifier
-            .height(50.dp)
+            .height(keyHeight)
             .clip(shape)
             .clickable(onClick = onClick),
         shape = shape,
@@ -190,9 +209,10 @@ private fun CalcDigitKey(
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
-                fontSize = 20.sp,
+                fontSize = fontSize,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
             )
         }
     }
@@ -202,12 +222,14 @@ private fun CalcDigitKey(
 private fun CalcOperatorKey(
     label: String,
     modifier: Modifier,
+    keyHeight: Dp,
+    shape: Shape,
+    fontSize: TextUnit,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(14.dp)
     Surface(
         modifier = modifier
-            .height(50.dp)
+            .height(keyHeight)
             .clip(shape)
             .clickable(onClick = onClick),
         shape = shape,
@@ -216,9 +238,10 @@ private fun CalcOperatorKey(
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = label,
-                fontSize = 20.sp,
+                fontSize = fontSize,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
             )
         }
     }

@@ -11,6 +11,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.evenau25.qingjian.BuildConfig
 import com.evenau25.qingjian.capture.RestoreCaptureCoordinator
+import com.evenau25.qingjian.core.bookkeeping.CsvCodecSupport
 import com.evenau25.qingjian.core.bookkeeping.CsvExportAssessment
 import com.evenau25.qingjian.core.bookkeeping.CsvExportRow
 import com.evenau25.qingjian.core.bookkeeping.CsvExporter
@@ -96,33 +97,82 @@ internal object DataBackupImportActions {
         if (assessment.isRoundTripSafe) {
             return "已导出 ${assessment.rowCount} 笔账单（UTF-8 BOM CSV）"
         }
+        val exceedsFileLimits = assessment.exceedsRowLimit || assessment.exceedsByteLimit
         val reasons = buildList {
             if (assessment.exceedsRowLimit) add("${assessment.rowCount} 行超过 ${assessment.maxRows} 行")
             if (assessment.exceedsByteLimit) {
                 add("约 ${formatMiB(assessment.utf8ByteSize, roundUp = true)} MB 超过 16 MB")
             }
+            if (assessment.hasOverlongFields) {
+                add(formatOverlongFieldsBrief(assessment))
+            }
         }.joinToString("、")
-        val refundSuffix = if (assessment.linkedRefundCount > 0) {
+        val refundSuffix = if (exceedsFileLimits && assessment.linkedRefundCount > 0) {
             "；含 ${assessment.linkedRefundCount} 笔关联退款，手动拆分须将退款与原支出同批或在其后导入"
         } else {
             ""
         }
-        return "已导出 ${assessment.rowCount} 笔账单（超出单文件导入上限：$reasons，仅供外部查看、无法直接原样导回$refundSuffix）"
+        val prefix = if (exceedsFileLimits) "超出单文件导入上限" else "含超长字段"
+        val impact = if (exceedsFileLimits) {
+            "仅供外部查看、无法直接原样导回"
+        } else {
+            "已保留原文，但超长行无法直接原样导回"
+        }
+        return "已导出 ${assessment.rowCount} 笔账单（$prefix：$reasons，$impact$refundSuffix）"
     }
+
+    internal fun formatCsvWarningTitle(assessment: CsvExportAssessment): String {
+        val exceedsFileLimits = assessment.exceedsRowLimit || assessment.exceedsByteLimit
+        return when {
+            exceedsFileLimits && assessment.hasOverlongFields -> "CSV 超出导入上限且含超长字段"
+            assessment.hasOverlongFields -> "CSV 含超长字段，无法直接原样导回"
+            else -> "CSV 超出单文件导入上限"
+        }
+    }
+
+    internal fun formatCsvWarningConfirmLabel(assessment: CsvExportAssessment): String =
+        if (assessment.exceedsRowLimit || assessment.exceedsByteLimit) {
+            "仍导出单文件（仅外部查看）"
+        } else {
+            "仍保留原文导出"
+        }
 
     internal fun formatOversizedCsvWarningText(assessment: CsvExportAssessment): String {
         val sizeText = formatMiB(assessment.utf8ByteSize, roundUp = assessment.exceedsByteLimit)
+        val exceedsFileLimits = assessment.exceedsRowLimit || assessment.exceedsByteLimit
         val limitReasons = buildList {
             if (assessment.exceedsRowLimit) add("行数 ${assessment.rowCount} 笔超过 ${assessment.maxRows} 行")
             if (assessment.exceedsByteLimit) add("体积约 $sizeText MB 超过 16 MB")
+            if (assessment.hasOverlongFields) add(formatOverlongFieldsBrief(assessment))
         }.joinToString("，且")
         return buildString {
-            append("当前待导出账单共 ${assessment.rowCount} 笔（约 $sizeText MB），$limitReasons。")
-            append("\n\n青笺记单文件 CSV 导入上限为 50,000 行 / 16 MB。若继续导出单文件，该 CSV 仅供外部表格查看，无法直接原样导回青笺记。")
+            if (exceedsFileLimits) {
+                append("当前待导出账单共 ${assessment.rowCount} 笔（约 $sizeText MB），$limitReasons。")
+                append("\n\n青笺记单文件 CSV 导入上限为 50,000 行 / 16 MB。若继续导出单文件，该 CSV 仅供外部表格查看，无法直接原样导回青笺记。")
+            } else {
+                append("当前待导出账单共 ${assessment.rowCount} 笔，$limitReasons。")
+            }
+            if (assessment.hasOverlongFields) {
+                val fields = assessment.overlongFieldLabels.joinToString("、").ifEmpty { "部分字段" }
+                append(
+                    "\n\n字段长度限制：青笺记 CSV 导入要求商户 ≤ ${CsvCodecSupport.MAX_MERCHANT_LENGTH} 字、" +
+                        "备注 ≤ ${CsvCodecSupport.MAX_NOTE_LENGTH} 字等。本次共有 ${assessment.overlongFieldRowCount} 笔" +
+                        "涉及超长字段（$fields）。继续导出将完整保留原始文本（绝不静默截断），但这些超长行在原样导回 CSV 时会被拒收。",
+                )
+            }
             append("\n\n如需完整备份迁移，可尝试「导出 JSON」全量备份（注意：全量 JSON 亦有 32 MB 单文件上限，超大账本同样可能受限）。")
-            if (assessment.linkedRefundCount > 0) {
+            if (exceedsFileLimits && assessment.linkedRefundCount > 0) {
                 append("\n\n关联退款提醒：当前包含 ${assessment.linkedRefundCount} 笔关联退款。如手动拆分 CSV 后分批导入，务必保证每笔关联退款与对应原支出在同一批次，或在原支出之后导入，否则退款将被跳过。")
             }
+        }
+    }
+
+    private fun formatOverlongFieldsBrief(assessment: CsvExportAssessment): String {
+        val fields = assessment.overlongFieldLabels.joinToString("、")
+        return if (fields.isNotEmpty()) {
+            "${assessment.overlongFieldRowCount} 笔含超长字段（$fields）"
+        } else {
+            "${assessment.overlongFieldRowCount} 笔含超长字段"
         }
     }
 
