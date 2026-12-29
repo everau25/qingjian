@@ -65,8 +65,7 @@ internal object CapturePipelineSupport {
         identityRepo: IdentityRepositoryPort,
         txRepo: TransactionRepositoryPort,
     ): Transaction? {
-        for (id in identities) {
-            if (TransactionIdentities.isInternalMarkerScope(id.scope)) continue
+        for (id in TransactionIdentities.dedupIdentities(identities)) {
             val txId = TransactionIdentities.lookupScopes(id.scope).firstNotNullOfOrNull { scope ->
                 identityRepo.findTransactionIdByIdentity(scope, id.value)
             } ?: continue

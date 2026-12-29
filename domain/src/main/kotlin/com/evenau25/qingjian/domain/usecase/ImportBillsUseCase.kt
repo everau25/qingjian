@@ -7,6 +7,7 @@
 package com.evenau25.qingjian.domain.usecase
 
 import com.evenau25.qingjian.core.Direction
+import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
@@ -186,9 +187,10 @@ class ImportBillsUseCase(
 
         for (row in orderedRows) {
             val rowIdentities = ImportPreviewSupport.resolveRowIdentities(row, preview.backupSnapshot)
+            val rowDedupIdentities = TransactionIdentities.dedupIdentities(rowIdentities)
             val dup = ImportPreviewSupport.isDuplicateRow(
                 uid = row.uid,
-                identities = rowIdentities,
+                identities = rowDedupIdentities,
                 seenUids = seenUids,
                 seenIdentities = seenIdentities,
                 txRepo = txRepo,
@@ -200,7 +202,7 @@ class ImportBillsUseCase(
                     ImportPreviewSupport.findExistingExpenseForDuplicate(
                         row = row,
                         ledgerId = ledgerId,
-                        identities = rowIdentities,
+                        identities = rowDedupIdentities,
                         txRepo = txRepo,
                         identityRepo = identityRepo,
                     )?.let { existing ->
@@ -216,6 +218,7 @@ class ImportBillsUseCase(
             }
             val effectiveUid = if (dup) UUID.randomUUID().toString() else row.uid
             val effectiveIdentities = if (dup) emptyList() else rowIdentities
+            val effectiveDedupIdentities = if (dup) emptyList() else rowDedupIdentities
 
             when {
                 row.kind == TransactionKind.TRANSFER -> {
@@ -253,7 +256,7 @@ class ImportBillsUseCase(
                     )
                     importedIds += created.id
                     seenUids += effectiveUid
-                    seenIdentities += effectiveIdentities
+                    seenIdentities += effectiveDedupIdentities
                 }
 
                 row.kind == TransactionKind.REFUND -> {
@@ -317,7 +320,7 @@ class ImportBillsUseCase(
                     importedIds += created.id
                     linkedRefundCount += 1
                     seenUids += effectiveUid
-                    seenIdentities += effectiveIdentities
+                    seenIdentities += effectiveDedupIdentities
                     if (distinctRefundKeys.isNotEmpty()) {
                         seenRefundKeysByParent.getOrPut(parent.id) { HashSet() } += distinctRefundKeys
                     }
@@ -353,7 +356,7 @@ class ImportBillsUseCase(
                     importedByUid[origTx.uid] = origTx
                     row.externalTxId?.let { importedByExternalId[it] = origTx }
                     seenUids += effectiveUid
-                    seenIdentities += effectiveIdentities
+                    seenIdentities += effectiveDedupIdentities
 
                     val refundUid = UUID.nameUUIDFromBytes(
                         "qingjian:import-refund:$effectiveUid".toByteArray(Charsets.UTF_8),
@@ -418,7 +421,7 @@ class ImportBillsUseCase(
                         row.externalTxId?.let { importedByExternalId[it] = created }
                     }
                     seenUids += effectiveUid
-                    seenIdentities += effectiveIdentities
+                    seenIdentities += effectiveDedupIdentities
                 }
             }
         }

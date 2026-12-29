@@ -264,4 +264,43 @@ class DuplicateDetectorPropertyTest {
             TransactionIdentities.decode(legacyEncoded) shouldBe legacyList
         }
     }
+
+    @Test
+    fun `A01 TransactionIdentities filters internal marker scopes from dedup and lookup while preserving persistence`() = runBugProperty(
+        bugId = "A01",
+        testName = "internal_marker_scope_dedup_filter_and_persistence_parity",
+    ) { config ->
+        val marker = TransactionIdentity(
+            scope = TransactionIdentities.BANK_CONFIRMED_SCOPE,
+            value = TransactionIdentities.BANK_CONFIRMED_VALUE,
+        )
+        val scopes = Arb.element(
+            "wechat",
+            "alipay",
+            "taobao",
+            "meituan",
+            "pinduoduo",
+            "app:${PaymentApps.TAOBAO}",
+            "app:${PaymentApps.MEITUAN}",
+            "app:${PaymentApps.PINDUODUO}",
+        )
+        checkAll(config, scopes, SyntheticArbs.syntheticTxId()) { realScope, txId ->
+            val realId = TransactionIdentity(realScope, txId)
+
+            // 1. Internal marker is strictly excluded from dedupIdentities & lookupScopes.
+            TransactionIdentities.isInternalMarkerScope(marker.scope).shouldBeTrue()
+            TransactionIdentities.isInternalMarkerScope(realScope).shouldBeFalse()
+            TransactionIdentities.lookupScopes(marker.scope) shouldBe emptyList()
+            TransactionIdentities.dedupIdentities(listOf(marker)) shouldBe emptyList()
+            TransactionIdentities.dedupIdentities(listOf(marker, realId)) shouldBe listOf(realId)
+            TransactionIdentities.dedupIdentities(listOf(realId, marker)) shouldBe listOf(realId)
+
+            // 2. Internal marker remains valid for storage, merge, and backup JSON round-trip.
+            TransactionIdentities.validScope(marker.scope).shouldBeTrue()
+            TransactionIdentities.valid(marker).shouldBeTrue()
+            val merged = TransactionIdentities.mergeNonConflictingIdentities(listOf(realId), listOf(marker))
+            merged shouldBe listOf(realId, marker)
+            TransactionIdentities.decode(TransactionIdentities.encode(merged)) shouldBe merged
+        }
+    }
 }

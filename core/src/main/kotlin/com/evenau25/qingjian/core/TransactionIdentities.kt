@@ -60,7 +60,15 @@ object TransactionIdentities {
 
     fun isInternalMarkerScope(scope: String): Boolean = scope == BANK_CONFIRMED_SCOPE
 
-    fun validScope(scope: String): Boolean = scope == BANK_CONFIRMED_SCOPE ||
+    /**
+     * Single source of truth filtering out internal status markers (such as `bank_confirmed/confirmed`)
+     * before any dedup lookup, in-batch seen-set insertion, or duplicate-parent matching.
+     * Persisted markers remain intact for storage, backup export/restore, and direct per-tx status checks.
+     */
+    fun dedupIdentities(identities: Collection<TransactionIdentity>): List<TransactionIdentity> =
+        identities.filterNot { isInternalMarkerScope(it.scope) }
+
+    fun validScope(scope: String): Boolean = isInternalMarkerScope(scope) ||
         scope in knownProviderScopes ||
         (scope.startsWith("app:") && scope.length <= 200 &&
             packageName.matches(scope.removePrefix("app:")) &&
@@ -78,8 +86,10 @@ object TransactionIdentities {
     /**
      * Returns all persisted scopes equivalent to [scope] (canonical first, then any historical alias)
      * so exact dedup remains compatible with identities written prior to scope canonicalization.
+     * Internal marker scopes never act as lookup keys and return an empty list.
      */
     fun lookupScopes(scope: String): List<String> {
+        if (isInternalMarkerScope(scope)) return emptyList()
         val canonical = canonicalScope(scope)
         val aliases = legacyScopeAliases[canonical]
         return if (aliases == null) listOf(canonical) else buildList(1 + aliases.size) {

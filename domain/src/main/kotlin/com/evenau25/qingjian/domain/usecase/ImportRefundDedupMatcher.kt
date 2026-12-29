@@ -31,7 +31,7 @@ internal object ImportRefundDedupMatcher {
         identityRepo: IdentityRepositoryPort,
     ): Boolean {
         if (uid in seenUids || txRepo.getByUid(uid) != null) return true
-        for (id in identities) {
+        for (id in TransactionIdentities.dedupIdentities(identities)) {
             val lookupScopes = TransactionIdentities.lookupScopes(id.scope)
             if (lookupScopes.any { scope -> TransactionIdentity(scope, id.value) in seenIdentities }) {
                 return true
@@ -142,14 +142,15 @@ internal object ImportRefundDedupMatcher {
             val row = rawRows[idx]
             if (row.kind == TransactionKind.REFUND) continue
             val ids = resolveRowIdentities(row, backupSnapshot)
-            val dup = isDuplicateRow(row.uid, ids, seenUids, seenIdentities, txRepo, identityRepo)
+            val dedupIds = TransactionIdentities.dedupIdentities(ids)
+            val dup = isDuplicateRow(row.uid, dedupIds, seenUids, seenIdentities, txRepo, identityRepo)
             if (dup) {
                 dupFlags[idx] = true
                 dupCount += 1
                 if (row.kind == TransactionKind.EXPENSE) {
                     val existingParents = findExistingExpensesForDuplicatePreview(
                         row = row,
-                        identities = ids,
+                        identities = dedupIds,
                         txRepo = txRepo,
                         identityRepo = identityRepo,
                     ).map(PreviewParent::Persisted).ifEmpty {
@@ -159,7 +160,7 @@ internal object ImportRefundDedupMatcher {
                 }
             } else {
                 seenUids += row.uid
-                seenIdentities += ids
+                seenIdentities += dedupIds
                 if (row.kind == TransactionKind.EXPENSE) {
                     val batchParent = PreviewParent.BatchOnly(row)
                     registerParent(row.uid, row.externalTxId, listOf(batchParent))
@@ -276,7 +277,7 @@ internal object ImportRefundDedupMatcher {
         txRepo.getByUid(row.uid)
             ?.takeIf(::isRootExpense)
             ?.let { found[it.id] = it }
-        for (id in identities) {
+        for (id in TransactionIdentities.dedupIdentities(identities)) {
             for (scope in TransactionIdentities.lookupScopes(id.scope)) {
                 val txId = identityRepo.findTransactionIdByIdentity(scope, id.value) ?: continue
                 txRepo.getById(txId)

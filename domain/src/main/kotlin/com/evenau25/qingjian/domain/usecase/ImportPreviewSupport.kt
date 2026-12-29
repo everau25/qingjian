@@ -136,7 +136,7 @@ internal object ImportPreviewSupport {
         txRepo.getByUid(row.uid)
             ?.takeIf(::isMatchingParent)
             ?.let { return it }
-        for (id in identities) {
+        for (id in TransactionIdentities.dedupIdentities(identities)) {
             val txId = TransactionIdentities.lookupScopes(id.scope).firstNotNullOfOrNull { scope ->
                 identityRepo.findTransactionIdByIdentity(scope, id.value)
             } ?: continue
