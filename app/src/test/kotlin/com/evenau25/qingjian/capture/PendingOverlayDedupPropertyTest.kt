@@ -16,6 +16,8 @@ import com.evenau25.qingjian.core.IncomingPostCashierDetection
 import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.PaymentApps
 import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.core.TransactionIdentities
+import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bank.BankCardHintExtractor
 import com.evenau25.qingjian.core.bank.BankCardKind
 import com.evenau25.qingjian.core.bank.BankNotificationApp
@@ -317,6 +319,7 @@ class PendingOverlayDedupPropertyTest {
                     occurredAtMs = bill.occurredAt,
                     timeExplicit = bill.timeExplicit,
                     reviewState = if (requireReview) TransactionReviewState.REVIEW else TransactionReviewState.POSTED,
+                    identities = TransactionIdentities.from(capture, bill),
                     discountCents = bill.discountCents,
                 ),
             )
@@ -496,6 +499,19 @@ class PendingOverlayDedupPropertyTest {
         val ocrProcessor: CaptureProcessor = CaptureProcessor(host)
         val bankProcessor: CaptureProcessor = CaptureProcessor(host)
 
+        fun newClockProcessor(): CaptureProcessor = CaptureProcessor(
+            ledger = ledger,
+            tasks = tasks,
+            feedback = feedback,
+            client = ocrClient,
+            settingsProvider = { settings },
+            runtimeScope = scope,
+            diagnostics = CaptureDiagnosticSink.NoOp,
+            onStateChanged = { stateChanges.incrementAndGet() },
+            nowMs = { this.nowMs.get() },
+            pendingOverlayDedup = sharedDedup,
+        )
+
         suspend fun awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {
             withTimeout(timeoutMs) {
                 while (!predicate()) {
@@ -535,6 +551,7 @@ class PendingOverlayDedupPropertyTest {
         cardTail: String = "1234",
         merchant: String = "招商银行消费",
         isRefund: Boolean = false,
+        rawBody: String = "您尾号$cardTail${if (isRefund) "退款" else "支出"}${amountCents / 100}.${(amountCents % 100).toString().padStart(2, '0')}元",
     ): ParsedBankNotification = ParsedBankNotification(
         packageName = pkg,
         bankId = bankId,
@@ -549,7 +566,7 @@ class PendingOverlayDedupPropertyTest {
         timeExplicit = true,
         eventIdentity = eventId,
         rawTitle = "${bankName}动账通知",
-        rawBody = "您尾号$cardTail${if (isRefund) "退款" else "支出"}${amountCents / 100}.${(amountCents % 100).toString().padStart(2, '0')}元",
+        rawBody = rawBody,
         isRefund = isRefund,
     )
 
@@ -835,6 +852,349 @@ class PendingOverlayDedupPropertyTest {
                 f.awaitCondition { f.feedback.overlayCalls.size == 2 }
                 f.ledger.savedRows.single().amountCents shouldBe 9900L
                 f.feedback.overlayCalls[1].candidate.amountCents shouldBe 2850L
+            } finally {
+                scope.cancel()
+                LocalOcrResultCache.clear()
+            }
+        }
+
+    private fun icbcStarbucksNotification(
+        occurredAtMs: Long,
+        eventId: String,
+        rawBody: String = "您尾号1234支出20.00元",
+    ): ParsedBankNotification = bankNotification(
+        amountCents = 2000L,
+        occurredAtMs = occurredAtMs,
+        eventId = eventId,
+        pkg = "com.icbc",
+        bankId = "bank_icbc",
+        bankName = "中国工商银行",
+        cardTail = "1234",
+        merchant = "星巴克",
+        rawBody = rawBody,
+    )
+
+    @Test
+    fun `A07 bank dismissed then explicit wallet balance or sub-channel screenshot pops independent overlay at 119s and 121s`(): Unit =
+        runBlocking {
+            val variants = listOf(
+                Triple(PaymentApps.ALIPAY, "付款方式：余额", "ali-balance"),
+                Triple(PaymentApps.WECHAT, "支付方式：零钱", "wx-lingqian"),
+                Triple(PaymentApps.ALIPAY, "付款方式：花呗", "ali-huabei"),
+            )
+            val delaysMs = listOf(119_000L, 121_000L)
+
+            for ((pkg, methodLine, label) in variants) {
+                for (delayMs in delaysMs) {
+                    LocalOcrResultCache.clear()
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                    val now = AtomicLong(1_760_000_000_000L)
+                    val f = TestCaptureFixture(scope, now, countdownSec = 0)
+                    val ocrProc = f.newClockProcessor()
+                    val bankProc = f.newClockProcessor()
+                    try {
+                        val bankEventId = "icbc-dismiss-$label-$delayMs"
+                        bankProc.processBankNotification(icbcStarbucksNotification(now.get(), bankEventId))
+                            .shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                        f.feedback.overlayCalls shouldHaveSize 1
+
+                        val beforeDismiss = f.stateChanges.get()
+                        f.feedback.overlayCalls.single().onDismiss()
+                        f.awaitCondition {
+                            bankEventId in f.ledger.dismissedEvents && f.stateChanges.get() > beforeDismiss
+                        }
+
+                        now.addAndGet(delayMs)
+                        val ocrEventId = "ocr-$label-$delayMs"
+                        val taskId = 100L + delayMs / 1_000L
+                        f.nextOcrResult = ocrResult(
+                            amountCents = 2000L,
+                            merchant = "星巴克",
+                            occurredAtMs = now.get(),
+                            rawText = "支付成功\n¥20.00\n星巴克\n$methodLine",
+                        )
+                        val outcome = ocrProc.processPrepared(
+                            byteArrayOf(11),
+                            ocrTask(taskId, pkg, ocrEventId, now.get()),
+                        ) { true }
+
+                        outcome.shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                        f.feedback.overlayCalls shouldHaveSize 2
+                        f.feedback.overlayCalls[1].candidate.eventKey shouldBe ocrEventId
+                        f.feedback.overlayCalls[1].candidate.merchant shouldBe "星巴克"
+                        f.feedback.overlayCalls[1].candidate.amountCents shouldBe 2000L
+                        f.tasks.terminals.none { it.first == taskId && it.second == RecognitionTaskStatus.DISMISSED }
+                            .shouldBeTrue()
+                    } finally {
+                        scope.cancel()
+                        LocalOcrResultCache.clear()
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `A07 bank still pending then explicit wallet balance or sub-channel screenshot pops independent overlay without attaching`(): Unit =
+        runBlocking {
+            val variants = listOf(
+                Triple(PaymentApps.ALIPAY, "付款方式：余额", "ali-balance"),
+                Triple(PaymentApps.WECHAT, "支付方式：零钱", "wx-lingqian"),
+                Triple(PaymentApps.ALIPAY, "付款方式：花呗", "ali-huabei"),
+            )
+
+            for ((pkg, methodLine, label) in variants) {
+                LocalOcrResultCache.clear()
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                val now = AtomicLong(1_760_000_000_000L)
+                val f = TestCaptureFixture(scope, now, countdownSec = 5)
+                val ocrProc = f.newClockProcessor()
+                val bankProc = f.newClockProcessor()
+                try {
+                    val bankEventId = "icbc-pending-$label"
+                    bankProc.processBankNotification(icbcStarbucksNotification(now.get(), bankEventId))
+                        .shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                    f.feedback.overlayCalls shouldHaveSize 1
+
+                    now.addAndGet(15_000L)
+                    val ocrEventId = "ocr-pending-$label"
+                    f.nextOcrResult = ocrResult(
+                        amountCents = 2000L,
+                        merchant = "星巴克",
+                        occurredAtMs = now.get(),
+                        rawText = "支付成功\n¥20.00\n星巴克\n$methodLine",
+                    )
+                    val outcome = ocrProc.processPrepared(
+                        byteArrayOf(12),
+                        ocrTask(120L, pkg, ocrEventId, now.get()),
+                    ) { true }
+
+                    val pending = outcome.shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                    pending.candidate.eventKey shouldBe ocrEventId
+                    f.feedback.overlayCalls shouldHaveSize 2
+                    f.feedback.overlayCalls[1].candidate.eventKey shouldBe ocrEventId
+
+                    // Dismissing Card 1 (bank) MUST NOT dismiss independent Card 2 (wallet balance/sub-channel).
+                    val beforeDismiss = f.stateChanges.get()
+                    f.feedback.overlayCalls[0].onDismiss()
+                    f.awaitCondition {
+                        bankEventId in f.ledger.dismissedEvents && f.stateChanges.get() > beforeDismiss
+                    }
+                    (ocrEventId in f.ledger.dismissedEvents) shouldBe false
+
+                    // Committing Card 2 saves the independent wallet payment cleanly.
+                    f.feedback.overlayCalls[1].onCommit(null)
+                    f.awaitCondition { f.ledger.savedRows.size == 1 }
+                    f.ledger.savedRows.single().merchant shouldBe "星巴克"
+                    f.ledger.savedRows.single().amountCents shouldBe 2000L
+                } finally {
+                    scope.cancel()
+                    LocalOcrResultCache.clear()
+                }
+            }
+        }
+
+    @Test
+    fun `A07 reverse order explicit wallet balance or sub-channel dismissed then bank notification pops independent overlay at 119s and 121s`(): Unit =
+        runBlocking {
+            val variants = listOf(
+                Triple(PaymentApps.ALIPAY, "付款方式：余额", "ali-balance"),
+                Triple(PaymentApps.WECHAT, "支付方式：零钱", "wx-lingqian"),
+                Triple(PaymentApps.ALIPAY, "付款方式：花呗", "ali-huabei"),
+            )
+            val delaysMs = listOf(119_000L, 121_000L)
+
+            for ((pkg, methodLine, label) in variants) {
+                for (delayMs in delaysMs) {
+                    LocalOcrResultCache.clear()
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                    val now = AtomicLong(1_760_000_000_000L)
+                    val f = TestCaptureFixture(scope, now, countdownSec = 0)
+                    val ocrProc = f.newClockProcessor()
+                    val bankProc = f.newClockProcessor()
+                    try {
+                        val ocrEventId = "ocr-dismiss-first-$label-$delayMs"
+                        f.nextOcrResult = ocrResult(
+                            amountCents = 2000L,
+                            merchant = "星巴克",
+                            occurredAtMs = now.get(),
+                            rawText = "支付成功\n¥20.00\n星巴克\n$methodLine",
+                        )
+                        ocrProc.processPrepared(
+                            byteArrayOf(13),
+                            ocrTask(130L, pkg, ocrEventId, now.get()),
+                        ) { true }.shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                        f.feedback.overlayCalls shouldHaveSize 1
+
+                        val beforeDismiss = f.stateChanges.get()
+                        f.feedback.overlayCalls.single().onDismiss()
+                        f.awaitCondition {
+                            ocrEventId in f.ledger.dismissedEvents && f.stateChanges.get() > beforeDismiss
+                        }
+
+                        now.addAndGet(delayMs)
+                        val bankEventId = "icbc-after-$label-$delayMs"
+                        val outcome = bankProc.processBankNotification(
+                            icbcStarbucksNotification(now.get(), bankEventId),
+                        )
+
+                        outcome.shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                        f.feedback.overlayCalls shouldHaveSize 2
+                        f.feedback.overlayCalls[1].candidate.eventKey shouldBe bankEventId
+                        f.feedback.overlayCalls[1].candidate.merchant shouldBe "星巴克"
+                        f.feedback.overlayCalls[1].candidate.amountCents shouldBe 2000L
+                    } finally {
+                        scope.cancel()
+                        LocalOcrResultCache.clear()
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `A07 bound-card regression bank dismissed suppresses screenshot without explicit non-bank method at 119s and allows at 121s`(): Unit =
+        runBlocking {
+            val variants = listOf(
+                Pair("支付成功\n¥20.00\n星巴克\n付款方式：支付宝", "generic-alipay"),
+                Pair("支付成功\n¥20.00\n星巴克", "no-method-row"),
+            )
+
+            for ((rawText, label) in variants) {
+                // 119s: MUST still be suppressed (bound-card regression protection).
+                run {
+                    LocalOcrResultCache.clear()
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                    val now = AtomicLong(1_760_000_000_000L)
+                    val f = TestCaptureFixture(scope, now, countdownSec = 0)
+                    val ocrProc = f.newClockProcessor()
+                    val bankProc = f.newClockProcessor()
+                    try {
+                        val bankEventId = "icbc-reg-119-$label"
+                        bankProc.processBankNotification(icbcStarbucksNotification(now.get(), bankEventId))
+                            .shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                        f.feedback.overlayCalls shouldHaveSize 1
+
+                        val beforeDismiss = f.stateChanges.get()
+                        f.feedback.overlayCalls.single().onDismiss()
+                        f.awaitCondition {
+                            bankEventId in f.ledger.dismissedEvents && f.stateChanges.get() > beforeDismiss
+                        }
+
+                        now.addAndGet(119_000L)
+                        val ocrEventId = "ocr-reg-119-$label"
+                        f.nextOcrResult = ocrResult(
+                            amountCents = 2000L,
+                            merchant = "星巴克",
+                            occurredAtMs = now.get(),
+                            rawText = rawText,
+                        )
+                        val outcome = ocrProc.processPrepared(
+                            byteArrayOf(14),
+                            ocrTask(140L, PaymentApps.ALIPAY, ocrEventId, now.get()),
+                        ) { true }
+
+                        outcome shouldBe CaptureProcessOutcome.Ignored
+                        f.feedback.overlayCalls shouldHaveSize 1
+                        (ocrEventId in f.ledger.dismissedEvents).shouldBeTrue()
+                        f.tasks.terminals.any { it.first == 140L && it.second == RecognitionTaskStatus.DISMISSED }
+                            .shouldBeTrue()
+                    } finally {
+                        scope.cancel()
+                        LocalOcrResultCache.clear()
+                    }
+                }
+
+                // 121s: past 120s TTL -> MUST pop Card 2!
+                run {
+                    LocalOcrResultCache.clear()
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                    val now = AtomicLong(1_760_000_000_000L)
+                    val f = TestCaptureFixture(scope, now, countdownSec = 0)
+                    val ocrProc = f.newClockProcessor()
+                    val bankProc = f.newClockProcessor()
+                    try {
+                        val bankEventId = "icbc-reg-121-$label"
+                        bankProc.processBankNotification(icbcStarbucksNotification(now.get(), bankEventId))
+                            .shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                        f.feedback.overlayCalls shouldHaveSize 1
+
+                        val beforeDismiss = f.stateChanges.get()
+                        f.feedback.overlayCalls.single().onDismiss()
+                        f.awaitCondition {
+                            bankEventId in f.ledger.dismissedEvents && f.stateChanges.get() > beforeDismiss
+                        }
+
+                        now.addAndGet(121_000L)
+                        val ocrEventId = "ocr-reg-121-$label"
+                        f.nextOcrResult = ocrResult(
+                            amountCents = 2000L,
+                            merchant = "星巴克",
+                            occurredAtMs = now.get(),
+                            rawText = rawText,
+                        )
+                        val outcome = ocrProc.processPrepared(
+                            byteArrayOf(15),
+                            ocrTask(141L, PaymentApps.ALIPAY, ocrEventId, now.get()),
+                        ) { true }
+
+                        outcome.shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                        f.feedback.overlayCalls shouldHaveSize 2
+                        f.feedback.overlayCalls[1].candidate.eventKey shouldBe ocrEventId
+                    } finally {
+                        scope.cancel()
+                        LocalOcrResultCache.clear()
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `A07 strong external order ID still suppresses explicit wallet balance screenshot after bank dismissal`(): Unit =
+        runBlocking {
+            LocalOcrResultCache.clear()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val now = AtomicLong(1_760_000_000_000L)
+            val f = TestCaptureFixture(scope, now, countdownSec = 0)
+            val ocrProc = f.newClockProcessor()
+            val bankProc = f.newClockProcessor()
+            try {
+                val sharedOrderId = "20261229000088889999"
+                val bankEventId = "icbc-strong-id"
+                bankProc.processBankNotification(
+                    icbcStarbucksNotification(
+                        occurredAtMs = now.get(),
+                        eventId = bankEventId,
+                        rawBody = "您尾号1234支出20.00元\n支付宝交易号：$sharedOrderId",
+                    ),
+                ).shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                f.feedback.overlayCalls shouldHaveSize 1
+                f.feedback.overlayCalls.single().candidate.identities shouldBe listOf(
+                    TransactionIdentity("alipay", sharedOrderId),
+                )
+
+                val beforeDismiss = f.stateChanges.get()
+                f.feedback.overlayCalls.single().onDismiss()
+                f.awaitCondition {
+                    bankEventId in f.ledger.dismissedEvents && f.stateChanges.get() > beforeDismiss
+                }
+
+                now.addAndGet(119_000L)
+                val ocrEventId = "ocr-balance-strong-id"
+                f.nextOcrResult = ocrResult(
+                    amountCents = 2000L,
+                    merchant = "星巴克",
+                    occurredAtMs = now.get(),
+                    rawText = "支付成功\n¥20.00\n星巴克\n付款方式：余额\n支付宝交易号：$sharedOrderId",
+                )
+                val outcome = ocrProc.processPrepared(
+                    byteArrayOf(16),
+                    ocrTask(150L, PaymentApps.ALIPAY, ocrEventId, now.get()),
+                ) { true }
+
+                outcome shouldBe CaptureProcessOutcome.Ignored
+                f.feedback.overlayCalls shouldHaveSize 1
+                (ocrEventId in f.ledger.dismissedEvents).shouldBeTrue()
+                f.tasks.terminals.any { it.first == 150L && it.second == RecognitionTaskStatus.DISMISSED }
+                    .shouldBeTrue()
             } finally {
                 scope.cancel()
                 LocalOcrResultCache.clear()

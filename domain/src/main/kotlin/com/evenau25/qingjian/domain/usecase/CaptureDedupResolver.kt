@@ -227,6 +227,7 @@ internal class CaptureDedupResolver(
                         enrichedMerchant = bankMerge.enrichedMerchantIfBetter,
                         upgradeAccountFromIncoming = bankMerge.upgradeAccountFromIncoming,
                         silent = bankMerge.silent,
+                        bankConfirmed = bankMerge.bankConfirmed,
                         correctedAmountCents = bankMerge.correctedAmountCents,
                         newDiscountCents = bankMerge.newDiscountCents,
                         bankCapture = capture,
@@ -393,6 +394,7 @@ internal class CaptureDedupResolver(
         enrichedMerchant: String?,
         upgradeAccountFromIncoming: Boolean,
         silent: Boolean,
+        bankConfirmed: Boolean,
         correctedAmountCents: Long?,
         newDiscountCents: Long?,
         bankCapture: Capture,
@@ -412,9 +414,10 @@ internal class CaptureDedupResolver(
                 return MergeAttempt.RejectedAllowNew
             }
         }
+        val mergedIdentities = if (bankConfirmed) identities + BANK_CONFIRMED_IDENTITY else identities
         CapturePipelineSupport.mergeIdentitiesSafely(
             txId = existingTxId,
-            incoming = identities + BANK_CONFIRMED_IDENTITY,
+            incoming = mergedIdentities,
             identityRepo = identityRepo,
         )
         val enriched = applyMerchantEnrichment(existingTxId, enrichedMerchant)
@@ -432,7 +435,9 @@ internal class CaptureDedupResolver(
         } else {
             null
         }
-        markTracked(bankConfirmedTxAtMs, existingTxId)
+        if (bankConfirmed) {
+            markTracked(bankConfirmedTxAtMs, existingTxId)
+        }
         if (eventKey != null) {
             captureEventRepo.remember(eventKey, bankCapture.receivedAt)
         }

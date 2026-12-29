@@ -87,6 +87,36 @@ object SubChannelResolver {
     val allChannelKeys: Set<String> = PaymentSubChannel.allChannelKeys
 
     /**
+     * Single source of truth for detecting whether raw text or account metadata explicitly proves
+     * a non-bank payment method (wallet balance `余额`/`零钱` in an explicit payment-method row,
+     * or a credit/wealth sub-channel such as `花呗`/`余额宝`/`零钱通`/`白条`).
+     *
+     * Never triggers on default wallet account names (`支付宝`/`微信`/`微信零钱`), bound bank
+     * cards, or promotional banners.
+     */
+    fun hasExplicitNonBankMethod(
+        rawText: String,
+        accountName: String = "",
+        accountNote: String = "",
+    ): Boolean = hasExplicitWalletBalanceMethod(rawText) ||
+        extract(rawText) != null ||
+        hasSubChannelAlias(accountName, accountNote)
+
+    /**
+     * Returns true when any non-blank metadata field (e.g. account name or note) contains an
+     * explicit non-bank sub-channel alias ([PaymentSubChannel.aliases]).
+     */
+    fun hasSubChannelAlias(vararg fields: String): Boolean =
+        fields.any { field ->
+            if (field.isBlank()) {
+                false
+            } else {
+                val normalized = normalize(field)
+                PaymentSubChannel.entries.any { sub -> sub.aliases.any(normalized::contains) }
+            }
+        }
+
+    /**
      * Returns true ONLY when an explicit payment-method row in raw OCR (`支付方式：...` / `付款方式\n...`)
      * proves payment came from wallet balance (`余额` / `零钱`) rather than a bound bank card.
      * Never triggers on default account names (`"支付宝"` / `"微信"`).

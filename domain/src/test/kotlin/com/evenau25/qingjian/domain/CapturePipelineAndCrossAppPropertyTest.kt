@@ -12,6 +12,7 @@ import com.evenau25.qingjian.core.ParsedBill
 import com.evenau25.qingjian.core.PaymentApps
 import com.evenau25.qingjian.core.RefundInfo
 import com.evenau25.qingjian.core.Source
+import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.bookkeeping.AccountType
 import com.evenau25.qingjian.core.bookkeeping.BookkeepingMath
@@ -1717,5 +1718,588 @@ class CapturePipelineAndCrossAppPropertyTest {
             fixture2.capture.prepareCandidate(secondBankLowerCap, secondBankLowerBill, "p23-after-restart-lower", requireReview = false)
                 .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
             db.txRepo.getById(saved1.summary.transactionId)!!.amountCents shouldBe 9_500L
+        }
+
+    @Test
+    fun `A04 three-source all 6 arrival orders survive restart without premature bank confirmation`() =
+        runBugProperty(
+            bugId = "A04",
+            testName = "three_source_all_six_orders_and_restart_and_fourth_charge",
+            iterations = 1,
+        ) { _ ->
+            val permutations = listOf(
+                listOf("SCREEN", "WALLET", "BANK"),
+                listOf("WALLET", "SCREEN", "BANK"),
+                listOf("SCREEN", "BANK", "WALLET"),
+                listOf("WALLET", "BANK", "SCREEN"),
+                listOf("BANK", "SCREEN", "WALLET"),
+                listOf("BANK", "WALLET", "SCREEN"),
+            )
+
+            suspend fun runScenario(order: List<String>, fourthIsSms: Boolean) {
+                val baseTs = 1_780_100_000_000L
+                val clock = TestClockPort(baseTs)
+                val db = FakeDomainDatabase()
+                db.seedBasicLedgerAndCategories()
+                val aliAcc = db.seedAccount("a_ali", "支付宝", AccountType.ASSET, 500_000L)
+                val icbcAcc = db.seedAccount("a_icbc", "工行储蓄卡(1234)", AccountType.ASSET, 500_000L)
+                db.channelDefaultRepo.setChannelDefault("alipay", aliAcc.id)
+
+                fun buildEvent(kind: String, ts: Long): Pair<Capture, ParsedBill> = when (kind) {
+                    "SCREEN" -> Capture(
+                        source = Source.OCR,
+                        origin = "payment_auto:${PaymentApps.ALIPAY}",
+                        text = "支付成功\n瑞幸咖啡\n¥28.50",
+                        receivedAt = ts,
+                    ) to ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "瑞幸咖啡",
+                        category = "餐饮美食",
+                        occurredAt = ts,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = false,
+                    )
+                    "WALLET" -> Capture(
+                        source = Source.NOTIFICATION,
+                        origin = "bank_notify:${PaymentApps.ALIPAY}",
+                        text = "支付宝支出28.50元",
+                        receivedAt = ts,
+                    ) to ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "支付宝支出",
+                        category = "其他",
+                        occurredAt = ts,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                    "BANK" -> Capture(
+                        source = Source.NOTIFICATION,
+                        origin = "bank_notify:com.icbc",
+                        text = "您尾号1234的工商银行储蓄卡于12月17日14:01消费28.50元。",
+                        receivedAt = ts,
+                    ) to ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "工商银行消费",
+                        category = "其他",
+                        occurredAt = ts,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                    else -> error("Unknown event kind: $kind")
+                }
+
+                val tag = "${order.joinToString("_")}_${if (fourthIsSms) "sms" else "app"}"
+                val fixtureBeforeRestart = db.useCases(clock)
+
+                // Arrival 1
+                val (cap1, bill1) = buildEvent(order[0], baseTs)
+                val ready1 = fixtureBeforeRestart.capture
+                    .prepareCandidate(cap1, bill1, "a04-$tag-1", requireReview = false)
+                    .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                val saved1 = fixtureBeforeRestart.capture
+                    .commitCandidate(ready1.candidate)
+                    .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                val tx1Id = saved1.summary.transactionId
+
+                // Arrival 2
+                val t2 = baseTs + 3_000L
+                clock.setNow(t2)
+                val (cap2, bill2) = buildEvent(order[1], t2)
+                val dup2 = fixtureBeforeRestart.capture
+                    .prepareCandidate(cap2, bill2, "a04-$tag-2", requireReview = false)
+                    .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                dup2.existing.transactionId shouldBe tx1Id
+
+                // (a) SCREEN_CAPTURE + WALLET_NOTIFY (either order) MUST NOT persist BANK_CONFIRMED_SCOPE
+                val hasBankConfirmedAfter2 = db.identityRepo.getByTransactionId(tx1Id)
+                    .any { it.scope == TransactionIdentities.BANK_CONFIRMED_SCOPE }
+                if ("BANK" !in order.take(2)) {
+                    hasBankConfirmedAfter2.shouldBeFalse()
+                } else {
+                    hasBankConfirmedAfter2.shouldBeTrue()
+                }
+
+                // Process restart between 2nd and 3rd arrival: fresh CaptureDedupResolver, same DB
+                val t3 = baseTs + 8_000L
+                clock.setNow(t3)
+                val fixtureAfterRestart = db.useCases(clock)
+
+                // Arrival 3
+                val (cap3, bill3) = buildEvent(order[2], t3)
+                val dup3 = fixtureAfterRestart.capture
+                    .prepareCandidate(cap3, bill3, "a04-$tag-3", requireReview = false)
+                    .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                dup3.existing.transactionId shouldBe tx1Id
+
+                // (b) Exactly 1 tx, upgraded to ICBC card, merchant "瑞幸咖啡", BANK_CONFIRMED_SCOPE persisted
+                db.txRepo.getAll().size shouldBe 1
+                val stored = db.txRepo.getById(tx1Id)!!
+                stored.accountId shouldBe icbcAcc.id
+                stored.merchant shouldBe "瑞幸咖啡"
+                stored.amountCents shouldBe 2_850L
+                db.accountRepo.getById(icbcAcc.id)!!.balanceCents shouldBe (500_000L - 2_850L)
+                db.accountRepo.getById(aliAcc.id)!!.balanceCents shouldBe 500_000L
+                db.identityRepo.getByTransactionId(tx1Id).any {
+                    it.scope == TransactionIdentities.BANK_CONFIRMED_SCOPE && TransactionIdentities.valid(it)
+                }.shouldBeTrue()
+
+                // (c) 4th independent same-amount real bank charge within 120s MUST NOT be swallowed
+                val t4 = baseTs + 25_000L
+                clock.setNow(t4)
+                val (cap4, bill4) = if (fourthIsSms) {
+                    Capture(
+                        source = Source.NOTIFICATION,
+                        origin = "bank_notify:com.oplus.mms",
+                        text = "【工商银行】您尾号1234的储蓄卡于12月17日14:02消费28.50元。",
+                        receivedAt = t4,
+                    ) to ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "工商银行消费",
+                        category = "其他",
+                        occurredAt = t4,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                } else {
+                    buildEvent("BANK", t4)
+                }
+                val ready4 = fixtureAfterRestart.capture
+                    .prepareCandidate(cap4, bill4, "a04-$tag-4", requireReview = false)
+                    .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                val saved4 = fixtureAfterRestart.capture
+                    .commitCandidate(ready4.candidate)
+                    .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                (saved4.summary.transactionId != tx1Id).shouldBeTrue()
+                db.txRepo.getAll().size shouldBe 2
+                db.accountRepo.getById(icbcAcc.id)!!.balanceCents shouldBe (500_000L - 2L * 2_850L)
+            }
+
+            for (order in permutations) {
+                runScenario(order, fourthIsSms = false)
+                if (order.first() == "BANK") {
+                    runScenario(order, fourthIsSms = true)
+                }
+            }
+        }
+
+    @Test
+    fun `A04 forward discount wallet notify does not block subsequent bank upgrade after restart`() =
+        runBugProperty(
+            bugId = "A04",
+            testName = "forward_discount_wallet_notify_then_restart_then_bank_app",
+            iterations = 1,
+        ) { _ ->
+            val baseTs = 1_780_200_000_000L
+            val clock = TestClockPort(baseTs)
+            val db = FakeDomainDatabase()
+            db.seedBasicLedgerAndCategories()
+            val aliAcc = db.seedAccount("a_ali", "支付宝", AccountType.ASSET, 500_000L)
+            val icbcAcc = db.seedAccount("a_icbc", "工行储蓄卡(1234)", AccountType.ASSET, 500_000L)
+            db.channelDefaultRepo.setChannelDefault("alipay", aliAcc.id)
+
+            val fixture1 = db.useCases(clock)
+
+            // 1. Alipay screenshot ¥15.00
+            val screenCap = Capture(
+                source = Source.OCR,
+                origin = "payment_auto:${PaymentApps.ALIPAY}",
+                text = "支付成功\n瑞幸咖啡\n¥15.00",
+                receivedAt = baseTs,
+            )
+            val screenBill = ParsedBill(
+                amountCents = 1_500L,
+                direction = Direction.EXPENSE,
+                merchant = "瑞幸咖啡",
+                category = "餐饮美食",
+                occurredAt = baseTs,
+                transactionId = null,
+                reliable = true,
+                reason = "ok",
+                timeExplicit = false,
+            )
+            val ready1 = fixture1.capture.prepareCandidate(screenCap, screenBill, "a04-disc-1", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+            val saved1 = fixture1.capture.commitCandidate(ready1.candidate)
+                .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+            val tx1Id = saved1.summary.transactionId
+
+            // 2. Same-wallet WALLET_NOTIFY ¥13.94 (discount ¥1.06) reconciles forward WITHOUT bank confirmation
+            val t2 = baseTs + 3_000L
+            clock.setNow(t2)
+            val walletCap = Capture(
+                source = Source.NOTIFICATION,
+                origin = "bank_notify:${PaymentApps.ALIPAY}",
+                text = "支付宝支出13.94元，已优惠1.06元",
+                receivedAt = t2,
+            )
+            val walletBill = ParsedBill(
+                amountCents = 1_394L,
+                direction = Direction.EXPENSE,
+                merchant = "支付宝支出",
+                category = "其他",
+                occurredAt = t2,
+                transactionId = null,
+                reliable = true,
+                reason = "ok",
+                timeExplicit = true,
+                discountCents = 106L,
+            )
+            val walletMerged = fixture1.capture.prepareCandidate(walletCap, walletBill, "a04-disc-2", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+            walletMerged.existing.transactionId shouldBe tx1Id
+            walletMerged.correctedAmountCents shouldBe 1_394L
+            db.identityRepo.getByTransactionId(tx1Id)
+                .any { it.scope == TransactionIdentities.BANK_CONFIRMED_SCOPE }
+                .shouldBeFalse()
+
+            // 3. Process restart -> BANK_APP ¥13.94 merges into the same 1 tx, upgrading account & setting BANK_CONFIRMED_SCOPE
+            val t3 = baseTs + 8_000L
+            clock.setNow(t3)
+            val fixture2 = db.useCases(clock)
+            val bankCap = Capture(
+                source = Source.NOTIFICATION,
+                origin = "bank_notify:com.icbc",
+                text = "您尾号1234的工商银行储蓄卡于12月17日14:01消费13.94元。",
+                receivedAt = t3,
+            )
+            val bankBill = ParsedBill(
+                amountCents = 1_394L,
+                direction = Direction.EXPENSE,
+                merchant = "工商银行消费",
+                category = "其他",
+                occurredAt = t3,
+                transactionId = null,
+                reliable = true,
+                reason = "ok",
+                timeExplicit = true,
+            )
+            val bankMerged = fixture2.capture.prepareCandidate(bankCap, bankBill, "a04-disc-3", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+            bankMerged.existing.transactionId shouldBe tx1Id
+
+            db.txRepo.getAll().size shouldBe 1
+            val stored = db.txRepo.getById(tx1Id)!!
+            stored.accountId shouldBe icbcAcc.id
+            stored.amountCents shouldBe 1_394L
+            stored.discountCents shouldBe 106L
+            stored.merchant shouldBe "瑞幸咖啡"
+            db.accountRepo.getById(icbcAcc.id)!!.balanceCents shouldBe (500_000L - 1_394L)
+            db.accountRepo.getById(aliAcc.id)!!.balanceCents shouldBe 500_000L
+            db.identityRepo.getByTransactionId(tx1Id).any {
+                it.scope == TransactionIdentities.BANK_CONFIRMED_SCOPE && TransactionIdentities.valid(it)
+            }.shouldBeTrue()
+
+            // 4. Subsequent real bank charge ¥13.94 within 120s commits as 2nd independent tx
+            val t4 = baseTs + 25_000L
+            clock.setNow(t4)
+            val bankCap4 = bankCap.copy(receivedAt = t4)
+            val bankBill4 = bankBill.copy(occurredAt = t4)
+            val ready4 = fixture2.capture.prepareCandidate(bankCap4, bankBill4, "a04-disc-4", requireReview = false)
+                .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+            fixture2.capture.commitCandidate(ready4.candidate).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+            db.txRepo.getAll().size shouldBe 2
+        }
+
+    @Test
+    fun `A07 bank booked in DB does not swallow explicit wallet balance or sub-channel screenshot within 120s`() =
+        runBugProperty(
+            bugId = "A07",
+            testName = "bank_booked_then_explicit_non_bank_screenshot_allows_new",
+            iterations = 1,
+        ) { _ ->
+            val baseTs = 1_780_300_000_000L
+            val variants = listOf(
+                Triple("alipay_balance", PaymentApps.ALIPAY, "支付成功\n星巴克\n¥28.50\n付款方式：余额"),
+                Triple("wechat_lingqian", PaymentApps.WECHAT, "支付成功\n星巴克\n¥28.50\n支付方式：零钱"),
+                Triple("alipay_huabei", PaymentApps.ALIPAY, "支付成功\n星巴克\n¥28.50\n付款方式：花呗"),
+            )
+            for ((label, pkg, screenText) in variants) {
+                for (deltaMs in listOf(119_000L, 121_000L)) {
+                    val clock = TestClockPort(baseTs)
+                    val db = FakeDomainDatabase()
+                    db.seedBasicLedgerAndCategories()
+                    val icbcAcc = db.seedAccount("a_icbc", "工行储蓄卡(1234)", AccountType.ASSET, 500_000L)
+                    val walletAcc = db.seedAccount("a_wallet", "钱包主账户", AccountType.ASSET, 500_000L)
+                    db.channelDefaultRepo.setChannelDefault("alipay", walletAcc.id)
+                    db.channelDefaultRepo.setChannelDefault("wechat", walletAcc.id)
+                    val fixture = db.useCases(clock)
+
+                    // 1. Bank notification booked in DB
+                    val bankCap = Capture(
+                        source = Source.NOTIFICATION,
+                        origin = "bank_notify:com.icbc",
+                        text = "您尾号1234的工商银行储蓄卡于12月17日14:00在星巴克消费28.50元。",
+                        receivedAt = baseTs,
+                    )
+                    val bankBill = ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "星巴克",
+                        category = "餐饮美食",
+                        occurredAt = baseTs,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                    val bankReady = fixture.capture
+                        .prepareCandidate(bankCap, bankBill, "a07-a-bank-$label-$deltaMs", requireReview = false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val bankSaved = fixture.capture.commitCandidate(bankReady.candidate)
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    db.txRepo.getById(bankSaved.summary.transactionId)!!.accountId shouldBe icbcAcc.id
+
+                    // 2. Explicit non-bank screenshot at 119s or 121s MUST NOT merge into the bank tx
+                    val t2 = baseTs + deltaMs
+                    clock.setNow(t2)
+                    val screenCap = Capture(
+                        source = Source.OCR,
+                        origin = "payment_auto:$pkg",
+                        text = screenText,
+                        receivedAt = t2,
+                    )
+                    val screenBill = ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "星巴克",
+                        category = "餐饮美食",
+                        occurredAt = t2,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                    val screenReady = fixture.capture
+                        .prepareCandidate(screenCap, screenBill, "a07-a-screen-$label-$deltaMs", requireReview = false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val screenSaved = fixture.capture.commitCandidate(screenReady.candidate)
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    (screenSaved.summary.transactionId != bankSaved.summary.transactionId).shouldBeTrue()
+                    db.txRepo.getAll().size shouldBe 2
+                }
+            }
+        }
+
+    @Test
+    fun `A07 reverse order bound-card regression and strong external ID preservation on DB booked path`() =
+        runBugProperty(
+            bugId = "A07",
+            testName = "reverse_order_bound_card_regression_and_strong_id_preservation",
+            iterations = 1,
+        ) { _ ->
+            val baseTs = 1_780_400_000_000L
+
+            // (b) Reverse order: explicit wallet balance or sub-channel screenshot booked in DB (without dedicated
+            // sub-channel account) -> 119s & 121s later bank notify -> Ready & 2 independent txs (tx1 account preserved)
+            val reverseVariants = listOf(
+                Triple("alipay_balance", PaymentApps.ALIPAY, "支付成功\n星巴克\n¥28.50\n付款方式：余额"),
+                Triple("wechat_lingqian", PaymentApps.WECHAT, "支付成功\n星巴克\n¥28.50\n支付方式：零钱"),
+                Triple("alipay_huabei_no_acc", PaymentApps.ALIPAY, "支付成功\n星巴克\n¥28.50\n付款方式：花呗"),
+            )
+            for ((label, pkg, screenText) in reverseVariants) {
+                for (deltaMs in listOf(119_000L, 121_000L)) {
+                    val clock = TestClockPort(baseTs)
+                    val db = FakeDomainDatabase()
+                    db.seedBasicLedgerAndCategories()
+                    val walletAcc = db.seedAccount("a_wallet", "支付宝", AccountType.ASSET, 500_000L)
+                    val icbcAcc = db.seedAccount("a_icbc", "工行储蓄卡(1234)", AccountType.ASSET, 500_000L)
+                    db.channelDefaultRepo.setChannelDefault("alipay", walletAcc.id)
+                    db.channelDefaultRepo.setChannelDefault("wechat", walletAcc.id)
+                    val fixture = db.useCases(clock)
+
+                    val screenCap = Capture(
+                        source = Source.OCR,
+                        origin = "payment_auto:$pkg",
+                        text = screenText,
+                        receivedAt = baseTs,
+                    )
+                    val screenBill = ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "星巴克",
+                        category = "餐饮美食",
+                        occurredAt = baseTs,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                    val ready1 = fixture.capture.prepareCandidate(screenCap, screenBill, "a07-b-1-$label-$deltaMs", requireReview = false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val saved1 = fixture.capture.commitCandidate(ready1.candidate).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    db.txRepo.getById(saved1.summary.transactionId)!!.accountId shouldBe walletAcc.id
+
+                    val t2 = baseTs + deltaMs
+                    clock.setNow(t2)
+                    val bankCap = Capture(
+                        source = Source.NOTIFICATION,
+                        origin = "bank_notify:com.icbc",
+                        text = "您尾号1234的工商银行储蓄卡于12月17日14:02在星巴克消费28.50元。",
+                        receivedAt = t2,
+                    )
+                    val bankBill = ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "星巴克",
+                        category = "餐饮美食",
+                        occurredAt = t2,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                    val ready2 = fixture.capture.prepareCandidate(bankCap, bankBill, "a07-b-2-$label-$deltaMs", requireReview = false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val saved2 = fixture.capture.commitCandidate(ready2.candidate).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                    (saved2.summary.transactionId != saved1.summary.transactionId).shouldBeTrue()
+                    db.txRepo.getAll().size shouldBe 2
+                    db.txRepo.getById(saved1.summary.transactionId)!!.accountId shouldBe walletAcc.id
+                    db.txRepo.getById(saved2.summary.transactionId)!!.accountId shouldBe icbcAcc.id
+                }
+            }
+
+            // (c) Bound-card regression: no explicit balance/sub-channel -> 119s DuplicateSkipped (1 tx), 121s Ready (2 txs)
+            val boundVariants = listOf(
+                "alipay_method_row" to "支付成功\n星巴克\n¥28.50\n付款方式：支付宝",
+                "no_method_row" to "支付成功\n星巴克\n¥28.50",
+            )
+            for ((label, screenText) in boundVariants) {
+                for (deltaMs in listOf(119_000L, 121_000L)) {
+                    val clock = TestClockPort(baseTs)
+                    val db = FakeDomainDatabase()
+                    db.seedBasicLedgerAndCategories()
+                    val aliAcc = db.seedAccount("a_ali", "支付宝", AccountType.ASSET, 500_000L)
+                    db.seedAccount("a_icbc", "工行储蓄卡(1234)", AccountType.ASSET, 500_000L)
+                    db.channelDefaultRepo.setChannelDefault("alipay", aliAcc.id)
+                    val fixture = db.useCases(clock)
+
+                    val bankCap = Capture(
+                        source = Source.NOTIFICATION,
+                        origin = "bank_notify:com.icbc",
+                        text = "您尾号1234的工商银行储蓄卡于12月17日14:00在星巴克消费28.50元。",
+                        receivedAt = baseTs,
+                    )
+                    val bankBill = ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "星巴克",
+                        category = "餐饮美食",
+                        occurredAt = baseTs,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                    val bankReady = fixture.capture
+                        .prepareCandidate(bankCap, bankBill, "a07-c-1-$label-$deltaMs", requireReview = false)
+                        .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                    val bankSaved = fixture.capture.commitCandidate(bankReady.candidate)
+                        .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+
+                    val t2 = baseTs + deltaMs
+                    clock.setNow(t2)
+                    val screenCap = Capture(
+                        source = Source.OCR,
+                        origin = "payment_auto:${PaymentApps.ALIPAY}",
+                        text = screenText,
+                        receivedAt = t2,
+                    )
+                    val screenBill = ParsedBill(
+                        amountCents = 2_850L,
+                        direction = Direction.EXPENSE,
+                        merchant = "星巴克",
+                        category = "餐饮美食",
+                        occurredAt = t2,
+                        transactionId = null,
+                        reliable = true,
+                        reason = "ok",
+                        timeExplicit = true,
+                    )
+                    val outcome = fixture.capture
+                        .prepareCandidate(screenCap, screenBill, "a07-c-2-$label-$deltaMs", requireReview = false)
+                    if (deltaMs <= 120_000L) {
+                        val dup = outcome.shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                        dup.existing.transactionId shouldBe bankSaved.summary.transactionId
+                        db.txRepo.getAll().size shouldBe 1
+                    } else {
+                        val ready2 = outcome.shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                        fixture.capture.commitCandidate(ready2.candidate).shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                        db.txRepo.getAll().size shouldBe 2
+                    }
+                }
+            }
+
+            // (d) Strong external order ID preservation: even with 付款方式：余额, matching scoped TransactionIdentity MUST return DuplicateSkipped
+            run {
+                val clock = TestClockPort(baseTs)
+                val db = FakeDomainDatabase()
+                db.seedBasicLedgerAndCategories()
+                val aliAcc = db.seedAccount("a_ali", "支付宝", AccountType.ASSET, 500_000L)
+                db.seedAccount("a_icbc", "工行储蓄卡(1234)", AccountType.ASSET, 500_000L)
+                db.channelDefaultRepo.setChannelDefault("alipay", aliAcc.id)
+                val fixture = db.useCases(clock)
+
+                val sharedOrderId = "202612172200148899001122"
+                val bankCap = Capture(
+                    source = Source.NOTIFICATION,
+                    origin = "bank_notify:com.icbc",
+                    text = "您尾号1234的工商银行储蓄卡于12月17日14:00在星巴克消费28.50元。\n支付宝交易号：$sharedOrderId",
+                    receivedAt = baseTs,
+                )
+                val bankBill = ParsedBill(
+                    amountCents = 2_850L,
+                    direction = Direction.EXPENSE,
+                    merchant = "星巴克",
+                    category = "餐饮美食",
+                    occurredAt = baseTs,
+                    transactionId = null,
+                    reliable = true,
+                    reason = "ok",
+                    timeExplicit = true,
+                )
+                val bankReady = fixture.capture.prepareCandidate(bankCap, bankBill, "a07-d-1", requireReview = false)
+                    .shouldBeInstanceOf<CapturePrepOutcome.Ready>()
+                val bankSaved = fixture.capture.commitCandidate(bankReady.candidate)
+                    .shouldBeInstanceOf<CaptureIngestResult.Saved>()
+                db.identityRepo.getByTransactionId(bankSaved.summary.transactionId)
+                    .contains(TransactionIdentity("alipay", sharedOrderId))
+                    .shouldBeTrue()
+
+                val t2 = baseTs + 119_000L
+                clock.setNow(t2)
+                val screenCap = Capture(
+                    source = Source.OCR,
+                    origin = "payment_auto:${PaymentApps.ALIPAY}",
+                    text = "支付成功\n星巴克\n¥28.50\n付款方式：余额\n支付宝交易号：$sharedOrderId",
+                    receivedAt = t2,
+                )
+                val screenBill = ParsedBill(
+                    amountCents = 2_850L,
+                    direction = Direction.EXPENSE,
+                    merchant = "星巴克",
+                    category = "餐饮美食",
+                    occurredAt = t2,
+                    transactionId = sharedOrderId,
+                    reliable = true,
+                    reason = "ok",
+                    timeExplicit = true,
+                )
+                val dup = fixture.capture.prepareCandidate(screenCap, screenBill, "a07-d-2", requireReview = false)
+                    .shouldBeInstanceOf<CapturePrepOutcome.DuplicateSkipped>()
+                dup.existing.transactionId shouldBe bankSaved.summary.transactionId
+                db.txRepo.getAll().size shouldBe 1
+            }
         }
 }

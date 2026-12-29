@@ -316,6 +316,7 @@ internal object DiscountReconciliationRules {
             enrichedMerchantIfBetter = enrichedMerchant,
             upgradeAccountFromIncoming = upgradeAccount,
             silent = false,
+            bankConfirmed = incomingIsBankTier || isBankTier(existingChannel),
             correctedAmountCents = incomingAmountCents,
             originalAmountCents = matched.amountCents,
             newDiscountCents = totalDiscount,

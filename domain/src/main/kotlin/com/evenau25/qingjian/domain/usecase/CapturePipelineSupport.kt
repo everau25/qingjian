@@ -18,9 +18,9 @@ import com.evenau25.qingjian.core.IncomingTransferLeg
 import com.evenau25.qingjian.core.InternalTransferMatcher
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.ParsedBill
-import com.evenau25.qingjian.core.PaymentSubChannel
 import com.evenau25.qingjian.core.RecentTransferLeg
 import com.evenau25.qingjian.core.RefundInfo
+import com.evenau25.qingjian.core.SubChannelResolver
 import com.evenau25.qingjian.core.TransactionIdentities
 import com.evenau25.qingjian.core.TransactionIdentity
 import com.evenau25.qingjian.core.TransferMatchDecision
@@ -193,6 +193,7 @@ internal object CapturePipelineSupport {
         val incomingBankId = incomingHint?.bankId
             ?: incomingPkg?.let(BankNotificationApp::byPackage)?.takeUnless { it.isSmsCarrier || it.isWalletNotify }?.id
         val incomingIsExplicitTransfer = InternalTransferMatcher.detectExplicitLabel("${bill.merchant} ${capture.text}") != null
+        val incomingHasExplicitNonBankMethod = SubChannelResolver.hasExplicitNonBankMethod(capture.text)
 
         val recentComparable = recentTxs
             .filter { tx ->
@@ -209,9 +210,7 @@ internal object CapturePipelineSupport {
                 val txBankId = txHint?.bankId
                     ?: txPkg?.let(BankNotificationApp::byPackage)?.takeUnless { it.isSmsCarrier || it.isWalletNotify }?.id
                 val explicitNonBankMethod = tx.id in explicitWalletBalanceTxIds ||
-                    PaymentSubChannel.entries.any { sub ->
-                        sub.aliases.any { alias -> accName.contains(alias) || accNote.contains(alias) }
-                    }
+                    SubChannelResolver.hasSubChannelAlias(accName, accNote)
                 val capturedAtMs = if (tx.timeExplicit) {
                     maxOf(tx.occurredAtMs, minOf(tx.createdAtMs, tx.occurredAtMs + 60_000L))
                 } else {
@@ -253,6 +252,7 @@ internal object CapturePipelineSupport {
             incomingReceivedAtMs = capture.receivedAt,
             incomingDiscountCents = if (direction == Direction.EXPENSE) bill.discountCents.coerceAtLeast(0L) else 0L,
             incomingIsExplicitTransfer = incomingIsExplicitTransfer,
+            incomingHasExplicitNonBankMethod = incomingHasExplicitNonBankMethod,
         )
     }
 

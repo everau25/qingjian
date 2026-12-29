@@ -19,7 +19,6 @@ import com.evenau25.qingjian.core.IncomingPostCashierDetection
 import com.evenau25.qingjian.core.IncomingTransferLeg
 import com.evenau25.qingjian.core.InternalTransferMatcher
 import com.evenau25.qingjian.core.ParsedBill
-import com.evenau25.qingjian.core.PaymentSubChannel
 import com.evenau25.qingjian.core.RecentTransferLeg
 import com.evenau25.qingjian.core.SubChannelResolver
 import com.evenau25.qingjian.core.TransactionIdentities
@@ -302,6 +301,7 @@ class PendingOverlayDedupCoordinator {
             incomingReceivedAtMs = incoming.capture.receivedAt,
             incomingDiscountCents = if (incomingDir == Direction.EXPENSE) incoming.discountCents.coerceAtLeast(0L) else 0L,
             incomingIsExplicitTransfer = incomingExplicitTransfer,
+            incomingHasExplicitNonBankMethod = hasExplicitNonBankMethod(incoming),
         )
         if (bankDecision is BankCrossSourceDecision.MergeIntoExisting) return MatchKind.SAME_PAYMENT
 
@@ -402,12 +402,7 @@ class PendingOverlayDedupCoordinator {
         val bankId = hint?.bankId
             ?: pkg?.let(BankNotificationApp::byPackage)
                 ?.takeUnless { it.isSmsCarrier || it.isWalletNotify }?.id
-        val explicitNonBank = SubChannelResolver.hasExplicitWalletBalanceMethod(existing.capture.text) ||
-            PaymentSubChannel.entries.any { sub ->
-                sub.aliases.any { alias ->
-                    existing.accountName.contains(alias) || existing.note.contains(alias)
-                }
-            }
+        val explicitNonBank = hasExplicitNonBankMethod(existing)
         val explicitTransfer = InternalTransferMatcher.detectExplicitLabel(
             "${existing.merchant} ${existing.note}",
         ) != null
@@ -426,6 +421,13 @@ class PendingOverlayDedupCoordinator {
             isExplicitTransfer = explicitTransfer,
         )
     }
+
+    private fun hasExplicitNonBankMethod(candidate: PendingCaptureCandidate): Boolean =
+        SubChannelResolver.hasExplicitNonBankMethod(
+            rawText = candidate.capture.text,
+            accountName = candidate.accountName,
+            accountNote = candidate.note,
+        )
 
     companion object {
         const val DISMISSED_TTL_MS: Long = CrossAppDedupCoordinator.CROSS_APP_DEDUP_WINDOW_MS

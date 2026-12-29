@@ -75,6 +75,7 @@ sealed class BankCrossSourceDecision {
         val enrichedMerchantIfBetter: String?,
         val upgradeAccountFromIncoming: Boolean,
         val silent: Boolean,
+        val bankConfirmed: Boolean,
         val correctedAmountCents: Long? = null,
         val originalAmountCents: Long? = null,
         val newDiscountCents: Long? = null,
@@ -175,7 +176,7 @@ object CrossAppDedupCoordinator {
      *   `SCREEN_CAPTURE`↔`SCREEN_CAPTURE`) never cross-source merge here.
      * - Distinct external wallets (`wechat` ↔ `alipay`) never cross-source merge across channels.
      * - Conflicting concrete merchants, already bank-confirmed txs (for incoming bank alerts), and
-     *   explicit non-bank wallet methods (`零钱`/`花呗`/`余额` etc. vs incoming bank alerts) never merge.
+     *   explicit non-bank wallet methods (`零钱`/`花呗`/`余额` etc. vs bank-tier alerts in either direction) never merge.
      * - Explicitly different 4-digit card tails or issuing banks never merge across any channel pair.
      * - Events outside [windowMs] (default 120s) never merge.
      */
@@ -194,6 +195,7 @@ object CrossAppDedupCoordinator {
         discountWindowMs: Long = DISCOUNT_RECONCILE_WINDOW_MS,
         incomingDiscountCents: Long = 0L,
         incomingIsExplicitTransfer: Boolean = false,
+        incomingHasExplicitNonBankMethod: Boolean = false,
     ): BankCrossSourceDecision {
         if (incomingAmountCents <= 0L) return BankCrossSourceDecision.AllowNew
         val effectiveWindow = windowMs.coerceAtLeast(0L)
@@ -218,8 +220,11 @@ object CrossAppDedupCoordinator {
                     return@filter false
                 }
                 if (isBankTier(incomingChannel) &&
-                    (existing.alreadyBankConfirmed || existing.hasExplicitNonBankMethod)
+                    (existing.alreadyBankConfirmed || (!isBankTier(existingChannel) && existing.hasExplicitNonBankMethod))
                 ) {
+                    return@filter false
+                }
+                if (isBankTier(existingChannel) && !isBankTier(incomingChannel) && incomingHasExplicitNonBankMethod) {
                     return@filter false
                 }
 
@@ -251,6 +256,7 @@ object CrossAppDedupCoordinator {
             val upgradeAccount = isBankTier(incomingChannel) &&
                 (!isBankTier(existingChannel) || (existingTail == null && normIncomingTail != null))
             val silent = incomingChannel != CrossSourceChannel.SCREEN_CAPTURE
+            val bankConfirmed = isBankTier(incomingChannel) || isBankTier(existingChannel)
             val enrichedDiscount = if (incomingDirection == Direction.EXPENSE &&
                 matched.discountCents == 0L &&
                 incomingDiscountCents > 0L &&
@@ -265,6 +271,7 @@ object CrossAppDedupCoordinator {
                 enrichedMerchantIfBetter = enrichedMerchant,
                 upgradeAccountFromIncoming = upgradeAccount,
                 silent = silent,
+                bankConfirmed = bankConfirmed,
                 newDiscountCents = enrichedDiscount,
             )
         }

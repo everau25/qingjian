@@ -1066,4 +1066,444 @@ class CrossAppDedupPropertyTest {
                 screenAfterReceipt.enrichedMerchantIfBetter shouldBe Normalizer.normalize(realStore, Normalizer.Form.NFKC)
             }
         }
+
+    @Test
+    fun `A04 bankConfirmed is true iff either side is bank tier across equal-amount and 30s forward discount merges`() =
+        runBugProperty(
+            bugId = "A04",
+            testName = "bank_confirmed_flag_equal_amount_and_forward_discount",
+        ) { config ->
+            val walletPkgArb = Arb.element(PaymentApps.ALIPAY, PaymentApps.WECHAT)
+            val bankSourceArb = Arb.element(
+                Triple("bank_notify:com.icbc", "bank_icbc", "工商银行消费"),
+                Triple("bank_notify:cmb.pb", "bank_cmb", "招商银行信用卡消费"),
+                Triple("bank_notify:com.oplus.mms", "bank_icbc", "中国工商银行消费"),
+            )
+            val origCentsArb = Arb.long(500L..100_000L).withEdgecases(1_500L, 2_850L)
+            val discountCentsArb = Arb.long(1L..250L).withEdgecases(106L)
+            val tailArb = Arb.int(1000..9999)
+
+            checkAll(
+                config,
+                walletPkgArb,
+                bankSourceArb,
+                origCentsArb,
+                discountCentsArb,
+                tailArb,
+                SyntheticArbs.syntheticBranchStore(),
+            ) { walletPkg, bankTriple, origCents, discountCents, tailNum, realStore ->
+                val (bankOrigin, bankId, bankMerchant) = bankTriple
+                val tail = tailNum.toString()
+                val actualCents = origCents - discountCents
+                val screenOrigin = "payment_auto:$walletPkg"
+                val walletNotifyOrigin = "bank_notify:$walletPkg"
+                val walletGenericMerchant = if (walletPkg == PaymentApps.ALIPAY) "支付宝支出" else "微信支出"
+
+                val screenExisting = ConfirmedExternalPayment(
+                    txId = 9801L,
+                    provider = screenOrigin,
+                    amountCents = origCents,
+                    occurredAtMs = baseTime,
+                    merchant = realStore,
+                    direction = Direction.EXPENSE,
+                    capturedAtMs = baseTime,
+                )
+                val walletNotifyExisting = ConfirmedExternalPayment(
+                    txId = 9802L,
+                    provider = walletNotifyOrigin,
+                    amountCents = origCents,
+                    occurredAtMs = baseTime,
+                    merchant = walletGenericMerchant,
+                    direction = Direction.EXPENSE,
+                    capturedAtMs = baseTime,
+                )
+                val bankExisting = ConfirmedExternalPayment(
+                    txId = 9803L,
+                    provider = bankOrigin,
+                    amountCents = origCents,
+                    occurredAtMs = baseTime,
+                    merchant = bankMerchant,
+                    direction = Direction.EXPENSE,
+                    cardTail = tail,
+                    bankId = bankId,
+                    capturedAtMs = baseTime,
+                )
+
+                // 1. SCREEN_CAPTURE <-> WALLET_NOTIFY (both orders) => bankConfirmed == false
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = walletNotifyOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = origCents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = walletGenericMerchant,
+                    recentTransactions = listOf(screenExisting),
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .bankConfirmed.shouldBeFalse()
+
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = false,
+                    incomingOrigin = screenOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = origCents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = realStore,
+                    recentTransactions = listOf(walletNotifyExisting),
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .bankConfirmed.shouldBeFalse()
+
+                // 2. 30s forward discount SCREEN_CAPTURE -> same-wallet WALLET_NOTIFY => bankConfirmed == false
+                val walletDiscountMerge = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = walletNotifyOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = actualCents,
+                    incomingOccurredAtMs = baseTime + 6_000L,
+                    incomingMerchant = walletGenericMerchant,
+                    recentTransactions = listOf(screenExisting),
+                    incomingReceivedAtMs = baseTime + 6_000L,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                walletDiscountMerge.correctedAmountCents shouldBe actualCents
+                walletDiscountMerge.bankConfirmed.shouldBeFalse()
+
+                // 3. Any equal-amount merge with BANK_APP or BANK_SMS on either side => bankConfirmed == true
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = bankOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = origCents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = bankMerchant,
+                    recentTransactions = listOf(screenExisting),
+                    incomingCardTail = tail,
+                    incomingBankId = bankId,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .bankConfirmed.shouldBeTrue()
+
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = false,
+                    incomingOrigin = screenOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = origCents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = realStore,
+                    recentTransactions = listOf(bankExisting),
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .bankConfirmed.shouldBeTrue()
+
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = bankOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = origCents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = bankMerchant,
+                    recentTransactions = listOf(walletNotifyExisting),
+                    incomingCardTail = tail,
+                    incomingBankId = bankId,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .bankConfirmed.shouldBeTrue()
+
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = walletNotifyOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = origCents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = walletGenericMerchant,
+                    recentTransactions = listOf(bankExisting),
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .bankConfirmed.shouldBeTrue()
+
+                // 4. BANK_APP <-> BANK_SMS (both orders) => bankConfirmed == true
+                val bankAppExisting = ConfirmedExternalPayment(
+                    txId = 9804L,
+                    provider = "bank_notify:com.icbc",
+                    amountCents = origCents,
+                    occurredAtMs = baseTime,
+                    merchant = "工商银行消费",
+                    direction = Direction.EXPENSE,
+                    cardTail = tail,
+                    bankId = "bank_icbc",
+                )
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.oplus.mms",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = origCents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = "中国工商银行消费",
+                    recentTransactions = listOf(bankAppExisting),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_icbc",
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .bankConfirmed.shouldBeTrue()
+
+                val bankSmsExisting = bankAppExisting.copy(txId = 9805L, provider = "bank_notify:com.oplus.mms")
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.icbc",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = origCents,
+                    incomingOccurredAtMs = baseTime + 5_000L,
+                    incomingMerchant = "工商银行消费",
+                    recentTransactions = listOf(bankSmsExisting),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_icbc",
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                    .bankConfirmed.shouldBeTrue()
+
+                // 5. 30s forward discount from BANK_APP or BANK_SMS onto anchored screen/wallet => bankConfirmed == true
+                val anchoredScreen = screenExisting.copy(cardTail = tail, bankId = bankId)
+                val bankDiscountScreen = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = bankOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = actualCents,
+                    incomingOccurredAtMs = baseTime + 6_000L,
+                    incomingMerchant = bankMerchant,
+                    recentTransactions = listOf(anchoredScreen),
+                    incomingCardTail = tail,
+                    incomingBankId = bankId,
+                    incomingReceivedAtMs = baseTime + 6_000L,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                bankDiscountScreen.correctedAmountCents shouldBe actualCents
+                bankDiscountScreen.bankConfirmed.shouldBeTrue()
+
+                val anchoredWallet = walletNotifyExisting.copy(cardTail = tail, bankId = bankId)
+                val bankDiscountWallet = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = bankOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = actualCents,
+                    incomingOccurredAtMs = baseTime + 6_000L,
+                    incomingMerchant = bankMerchant,
+                    recentTransactions = listOf(anchoredWallet),
+                    incomingCardTail = tail,
+                    incomingBankId = bankId,
+                    incomingReceivedAtMs = baseTime + 6_000L,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                bankDiscountWallet.correctedAmountCents shouldBe actualCents
+                bankDiscountWallet.bankConfirmed.shouldBeTrue()
+            }
+        }
+
+    @Test
+    fun `A07 incoming explicit non-bank method blocks bank-tier merges while preserving wallet-notify and bank-app-sms dedup`() =
+        runBugProperty(
+            bugId = "A07",
+            testName = "incoming_explicit_non_bank_method_guardrail",
+        ) { config ->
+            val walletPkgArb = Arb.element(PaymentApps.ALIPAY, PaymentApps.WECHAT)
+            val bankOriginArb = Arb.element("bank_notify:com.icbc", "bank_notify:com.oplus.mms")
+            val tailArb = Arb.int(1000..9999)
+
+            checkAll(
+                config,
+                walletPkgArb,
+                bankOriginArb,
+                SyntheticArbs.realisticBillCents(),
+                tailArb,
+                SyntheticArbs.syntheticBranchStore(),
+            ) { walletPkg, bankOrigin, amountCents, tailNum, realStore ->
+                val tail = tailNum.toString()
+                val screenOrigin = "payment_auto:$walletPkg"
+                val walletNotifyOrigin = "bank_notify:$walletPkg"
+                val walletGenericMerchant = if (walletPkg == PaymentApps.ALIPAY) "支付宝支出" else "微信支出"
+
+                val bankExisting = ConfirmedExternalPayment(
+                    txId = 9901L,
+                    provider = bankOrigin,
+                    amountCents = amountCents,
+                    occurredAtMs = baseTime,
+                    merchant = "工商银行消费",
+                    direction = Direction.EXPENSE,
+                    cardTail = tail,
+                    bankId = "bank_icbc",
+                )
+
+                // 1. Existing BANK_APP or BANK_SMS + incomingHasExplicitNonBankMethod = true => AllowNew at 0s, 119s, 121s
+                for (deltaMs in listOf(0L, 119_000L, 121_000L)) {
+                    CrossAppDedupCoordinator.evaluateBankCrossSource(
+                        incomingIsBankNotification = false,
+                        incomingOrigin = screenOrigin,
+                        incomingDirection = Direction.EXPENSE,
+                        incomingAmountCents = amountCents,
+                        incomingOccurredAtMs = baseTime + deltaMs,
+                        incomingMerchant = realStore,
+                        recentTransactions = listOf(bankExisting),
+                        incomingHasExplicitNonBankMethod = true,
+                    ) shouldBe BankCrossSourceDecision.AllowNew
+
+                    CrossAppDedupCoordinator.evaluateBankCrossSource(
+                        incomingIsBankNotification = true,
+                        incomingOrigin = walletNotifyOrigin,
+                        incomingDirection = Direction.EXPENSE,
+                        incomingAmountCents = amountCents,
+                        incomingOccurredAtMs = baseTime + deltaMs,
+                        incomingMerchant = walletGenericMerchant,
+                        recentTransactions = listOf(bankExisting),
+                        incomingHasExplicitNonBankMethod = true,
+                    ) shouldBe BankCrossSourceDecision.AllowNew
+                }
+
+                // 2. incomingHasExplicitNonBankMethod = false => MergeIntoExisting at 119s, AllowNew at 121s
+                val boundCardAt119s = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = false,
+                    incomingOrigin = screenOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = amountCents,
+                    incomingOccurredAtMs = baseTime + 119_000L,
+                    incomingMerchant = realStore,
+                    recentTransactions = listOf(bankExisting),
+                    incomingHasExplicitNonBankMethod = false,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                boundCardAt119s.existingTxId shouldBe 9901L
+                boundCardAt119s.bankConfirmed.shouldBeTrue()
+
+                CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = false,
+                    incomingOrigin = screenOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = amountCents,
+                    incomingOccurredAtMs = baseTime + 121_000L,
+                    incomingMerchant = realStore,
+                    recentTransactions = listOf(bankExisting),
+                    incomingHasExplicitNonBankMethod = false,
+                ) shouldBe BankCrossSourceDecision.AllowNew
+
+                // 3. Non-bank pair SCREEN_CAPTURE <-> WALLET_NOTIFY STILL merges even with explicit non-bank method
+                val walletExisting = ConfirmedExternalPayment(
+                    txId = 9902L,
+                    provider = walletNotifyOrigin,
+                    amountCents = amountCents,
+                    occurredAtMs = baseTime,
+                    merchant = walletGenericMerchant,
+                    direction = Direction.EXPENSE,
+                    hasExplicitNonBankMethod = true,
+                )
+                val screenAfterWallet = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = false,
+                    incomingOrigin = screenOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = amountCents,
+                    incomingOccurredAtMs = baseTime + 119_000L,
+                    incomingMerchant = realStore,
+                    recentTransactions = listOf(walletExisting),
+                    incomingHasExplicitNonBankMethod = true,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                screenAfterWallet.existingTxId shouldBe 9902L
+                screenAfterWallet.bankConfirmed.shouldBeFalse()
+
+                val screenExisting = ConfirmedExternalPayment(
+                    txId = 9903L,
+                    provider = screenOrigin,
+                    amountCents = amountCents,
+                    occurredAtMs = baseTime,
+                    merchant = realStore,
+                    direction = Direction.EXPENSE,
+                    hasExplicitNonBankMethod = true,
+                )
+                val walletAfterScreen = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = walletNotifyOrigin,
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = amountCents,
+                    incomingOccurredAtMs = baseTime + 119_000L,
+                    incomingMerchant = walletGenericMerchant,
+                    recentTransactions = listOf(screenExisting),
+                    incomingHasExplicitNonBankMethod = true,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                walletAfterScreen.existingTxId shouldBe 9903L
+                walletAfterScreen.bankConfirmed.shouldBeFalse()
+
+                // 4. BANK_APP <-> BANK_SMS STILL merges even if either or both carry hasExplicitNonBankMethod = true
+                val bankAppWithMention = ConfirmedExternalPayment(
+                    txId = 9904L,
+                    provider = "bank_notify:com.icbc",
+                    amountCents = amountCents,
+                    occurredAtMs = baseTime,
+                    merchant = "工商银行消费",
+                    direction = Direction.EXPENSE,
+                    cardTail = tail,
+                    bankId = "bank_icbc",
+                    hasExplicitNonBankMethod = true,
+                )
+                val smsAfterApp = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.oplus.mms",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = amountCents,
+                    incomingOccurredAtMs = baseTime + 119_000L,
+                    incomingMerchant = "中国工商银行消费",
+                    recentTransactions = listOf(bankAppWithMention),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_icbc",
+                    incomingHasExplicitNonBankMethod = true,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                smsAfterApp.existingTxId shouldBe 9904L
+                smsAfterApp.bankConfirmed.shouldBeTrue()
+
+                val bankSmsWithMention = bankAppWithMention.copy(txId = 9905L, provider = "bank_notify:com.oplus.mms")
+                val appAfterSms = CrossAppDedupCoordinator.evaluateBankCrossSource(
+                    incomingIsBankNotification = true,
+                    incomingOrigin = "bank_notify:com.icbc",
+                    incomingDirection = Direction.EXPENSE,
+                    incomingAmountCents = amountCents,
+                    incomingOccurredAtMs = baseTime + 119_000L,
+                    incomingMerchant = "工商银行消费",
+                    recentTransactions = listOf(bankSmsWithMention),
+                    incomingCardTail = tail,
+                    incomingBankId = "bank_icbc",
+                    incomingHasExplicitNonBankMethod = true,
+                ).shouldBeInstanceOf<BankCrossSourceDecision.MergeIntoExisting>()
+                appAfterSms.existingTxId shouldBe 9905L
+                appAfterSms.bankConfirmed.shouldBeTrue()
+            }
+        }
+
+    @Test
+    fun `A07 SubChannelResolver hasExplicitNonBankMethod detects balance and sub-channels while ignoring default wallets cards and promos`() =
+        runBugProperty(
+            bugId = "A07",
+            testName = "sub_channel_resolver_has_explicit_non_bank_method",
+        ) { config ->
+            val positiveRowArb = Arb.element(
+                "付款方式：余额",
+                "支付方式：零钱",
+                "付款方式：花呗",
+                "付款方式：余额宝",
+                "付款方式\n余额",
+                "支付方式\n零钱",
+                "支付方式：零钱通",
+                "付款方式：微信分付",
+                "付款方式：京东白条",
+                "付款方式：美团月付",
+                "付款方式：抖音月付",
+            )
+            val negativeRowArb = Arb.element(
+                "付款方式：支付宝",
+                "支付方式：微信支付",
+                "付款方式：建设银行储蓄卡(1234)",
+                "支付成功",
+                "花呗立减5元",
+                "余额不足请充值",
+                "账户余额：888.00元",
+            )
+
+            checkAll(config, positiveRowArb, negativeRowArb) { positiveRow, negativeRow ->
+                SubChannelResolver.hasExplicitNonBankMethod(positiveRow).shouldBeTrue()
+                SubChannelResolver.hasExplicitNonBankMethod("支付成功\n瑞幸咖啡\n¥20.00\n$positiveRow").shouldBeTrue()
+
+                SubChannelResolver.hasExplicitNonBankMethod(negativeRow).shouldBeFalse()
+                SubChannelResolver.hasExplicitNonBankMethod("支付成功\n瑞幸咖啡\n¥20.00\n$negativeRow").shouldBeFalse()
+
+                // Account metadata SSOT: sub-channel aliases trigger; default wallet names & bank cards do not.
+                SubChannelResolver.hasExplicitNonBankMethod("支付成功", accountName = "花呗").shouldBeTrue()
+                SubChannelResolver.hasExplicitNonBankMethod("支付成功", accountNote = "余额宝").shouldBeTrue()
+                SubChannelResolver.hasExplicitNonBankMethod("支付成功", accountName = "支付宝").shouldBeFalse()
+                SubChannelResolver.hasExplicitNonBankMethod("支付成功", accountName = "微信零钱").shouldBeFalse()
+                SubChannelResolver.hasExplicitNonBankMethod("支付成功", accountName = "建设银行储蓄卡(1234)").shouldBeFalse()
+            }
+        }
 }

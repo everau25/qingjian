@@ -375,7 +375,7 @@ class CapturePipelineUseCase(
             ),
         )
         if (!isRefund && finalType == TransactionKind.EXPENSE &&
-            SubChannelResolver.hasExplicitWalletBalanceMethod(candidate.capture.text)
+            SubChannelResolver.hasExplicitNonBankMethod(candidate.capture.text)
         ) {
             dedupResolver.markExplicitWalletBalanceTx(saved.id)
         }
