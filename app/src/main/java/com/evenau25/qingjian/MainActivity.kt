@@ -2,7 +2,7 @@
  * QingJian (青笺记) — Local-first Pure-Root Bookkeeping
  * Copyright (C) 2026 evenau25
  *
- * Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+ * Licensed under the GNU General Public License v3.0 only (GPL-3.0-only).
  */
 package com.evenau25.qingjian
 

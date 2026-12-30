@@ -195,4 +195,4 @@ python scripts/check-public-source.py
 
 Copyright (C) 2026 everau25
 
-本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 开源协议发布。你可以依照该协议的条款自由使用、修改与再分发本项目；完整许可正文见仓库根目录 [LICENSE](LICENSE)。
+本项目采用 **GNU General Public License v3.0 only (GPL-3.0-only)** 开源协议发布。你可以依照该协议的条款自由使用、修改与再分发本项目；完整许可正文见仓库根目录 [LICENSE](LICENSE)。

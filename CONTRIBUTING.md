@@ -34,4 +34,4 @@ python scripts/check-public-source.py
 
 ## 开源协议声明
 
-本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 开源协议（详见根目录 [LICENSE](LICENSE)）。向本仓库提交 Pull Request 即表示你同意所提交的贡献按本项目相同的 GPL-3.0 协议开源发布，且不得混入与 GPL-3.0 不兼容的闭源或未授权代码。
+本项目采用 **GNU General Public License v3.0 only (GPL-3.0-only)** 开源协议（详见根目录 [LICENSE](LICENSE)）。向本仓库提交 Pull Request 即表示你同意所提交的贡献按本项目相同的 GPL-3.0-only 协议开源发布，且不得混入与 GPL-3.0 不兼容的闭源或未授权代码。
