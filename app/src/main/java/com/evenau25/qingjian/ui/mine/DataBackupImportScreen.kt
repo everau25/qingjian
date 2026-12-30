@@ -34,6 +34,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -101,6 +102,13 @@ fun DataBackupImportScreen(
 
     fun showMessage(msg: String) {
         scope.launch { snackbar.showSnackbar(msg) }
+    }
+
+    LaunchedEffect(snackbar, viewModel) {
+        DataBackupRestoreSupport.partialCleanupNotices.collect { notice ->
+            viewModel.refresh()
+            snackbar.showSnackbar(notice)
+        }
     }
 
     val jsonExportLauncher = rememberLauncherForActivityResult(
@@ -390,24 +398,15 @@ fun DataBackupImportScreen(
         onDismissRestore = { pendingRestore = null },
         onConfirmRestore = { decoded ->
             pendingRestore = null
-            DataBackupImportActions.gate.runExclusive(
+            DataBackupRestoreSupport.runBackupRestoreExclusive(
                 appScope = app.applicationScope,
                 uiScope = scope,
-                work = {
-                    DataBackupImportActions.restoreBackup(
-                        data = data,
-                        decoded = decoded,
-                        restoreCoordinator = app.restoreCaptureCoordinator,
-                        onClearFilters = viewModel::clearFilters,
-                        onRefreshUi = viewModel::refresh,
-                    )
-                },
-                onUiResult = { res ->
-                    if (res.isFailure) {
-                        viewModel.refresh()
-                    }
-                    snackbar.showSnackbar(res.getOrElse { "恢复失败：${it.message}" })
-                },
+                data = data,
+                decoded = decoded,
+                restoreCoordinator = app.restoreCaptureCoordinator,
+                onClearFilters = viewModel::clearFilters,
+                onRefreshUi = viewModel::refresh,
+                onUiMessage = { msg -> snackbar.showSnackbar(msg) },
             )
         },
         onDismissImport = { pendingImport = null },

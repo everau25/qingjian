@@ -30,7 +30,6 @@ import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.toCoreSource
 import com.evenau25.qingjian.domain.port.LedgerRepositoryPort
 import com.evenau25.qingjian.domain.util.runSuspendCatching
-import com.evenau25.qingjian.formatSanitizedErrorJson
 import com.evenau25.qingjian.ui.add.AddDraftStore
 import com.evenau25.qingjian.ui.add.AddSheetDraftStorage
 import com.evenau25.qingjian.ui.components.DurableOperationGate
@@ -364,7 +363,7 @@ internal object DataBackupImportActions {
                             channel = "backup_restore",
                             stage = step,
                             outcome = "partial_cleanup_error",
-                            detailsJson = formatSanitizedErrorJson(error, step),
+                            detailsJson = formatBackupRestoreCleanupErrorJson(step, error),
                         ),
                     )
                 }
