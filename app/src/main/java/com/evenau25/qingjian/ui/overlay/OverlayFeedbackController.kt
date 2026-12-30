@@ -198,11 +198,11 @@ class OverlayFeedbackController(
     }
 
     /**
-     * Tears down any mounted overlay, cancels Live Update notifications, and drains all queued
-     * pre-restore overlay requests WITHOUT invoking `onCommit`, `onDismiss`, or `onProgrammaticDismiss`
-     * so full JSON restore never auto-commits stale bills (R05).
+     * Suspends any mounted/queued overlays before full backup restore WITHOUT invoking `onCommit`,
+     * `onDismiss`, or `onProgrammaticDismiss` (pauses countdown, zero DB writes). On true rollback,
+     * `RestoreCaptureCoordinator` re-dispatches verified stashed overlays via SSOT (F03).
      */
-    fun discardAllForRestore() {
+    fun suspendAllForRestore() {
         liveUpdate.cancel()
         if (Looper.myLooper() == Looper.getMainLooper()) {
             discardAllForRestoreOnMain()
@@ -220,6 +220,13 @@ class OverlayFeedbackController(
             runCatching { latch.await(400L, TimeUnit.MILLISECONDS) }
         }
     }
+
+    /**
+     * Tears down any mounted overlay, cancels Live Update notifications, and drains all queued
+     * pre-restore overlay requests WITHOUT invoking `onCommit`, `onDismiss`, or `onProgrammaticDismiss`
+     * so full JSON restore never auto-commits stale bills (R05).
+     */
+    fun discardAllForRestore() = suspendAllForRestore()
 
     private fun discardAllForRestoreOnMain() {
         val current = activeOverlay

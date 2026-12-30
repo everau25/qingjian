@@ -6,74 +6,12 @@
  */
 package com.evenau25.qingjian.capture
 
-import com.evenau25.qingjian.core.Capture
 import com.evenau25.qingjian.core.CrossAppDedupCoordinator
-import com.evenau25.qingjian.core.Direction
-import com.evenau25.qingjian.core.ParsedBill
-import com.evenau25.qingjian.domain.model.RecognitionTaskStatus
 import com.evenau25.qingjian.domain.port.CaptureFeedbackPort
-import com.evenau25.qingjian.domain.port.CaptureGenerationPort
-import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CaptureLedgerPort
-import com.evenau25.qingjian.domain.port.CapturePrepOutcome
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
 import java.time.ZoneId
-
-/** Attachment relationship between a deferred follow-up and its active overlay/full-edit reservation. */
-internal enum class FollowUpAttachmentKind {
-    SAME_PAYMENT,
-    TRANSFER_PAIR,
-    DEFERRED_REPLAY,
-}
-
-/** Incoming capture attached to an uncommitted overlay or full-edit candidate so it reconciles/replays on settlement. */
-internal data class DeferredOverlayFollowUp(
-    val taskId: Long?,
-    val capture: Capture,
-    val bill: ParsedBill,
-    val eventKey: String?,
-    val requireReview: Boolean,
-    val decisionMeta: String,
-    val attachmentKind: FollowUpAttachmentKind = FollowUpAttachmentKind.SAME_PAYMENT,
-    val captureGeneration: Long = 0L,
-) {
-    val samePayment: Boolean
-        get() = attachmentKind == FollowUpAttachmentKind.SAME_PAYMENT
-}
-
-/** Explicit lifecycle phase of a pending dedup reservation in [PendingOverlayDedupCoordinator]. */
-internal enum class PendingEntryPhase {
-    OVERLAY,
-    HANDING_OFF,
-    EDITING,
-    COMMITTING,
-}
-
-/** Snapshot of an expired full-edit handoff reservation whose attached follow-ups must replay cleanly. */
-internal data class ExpiredPendingHandoff(
-    val token: Long,
-    val candidate: PendingCaptureCandidate,
-    val followUps: List<DeferredOverlayFollowUp>,
-)
-
-/** Snapshot of a settled/abandoned reservation removed from [PendingOverlayDedupCoordinator]. */
-internal data class SettledPendingEntry(
-    val token: Long,
-    val candidate: PendingCaptureCandidate,
-    val followUps: List<DeferredOverlayFollowUp>,
-)
-
-/** Decision returned by [PendingOverlayDedupCoordinator.claimOrDefer]. */
-internal sealed class OverlayClaimDecision {
-    data class Claimed(val token: Long) : OverlayClaimDecision()
-    data class AttachedToPending(
-        val matchedCandidate: PendingCaptureCandidate,
-        val samePayment: Boolean,
-    ) : OverlayClaimDecision()
-    data class SuppressedByDismissed(val dismissedCandidate: PendingCaptureCandidate) : OverlayClaimDecision()
-    data object ReCheckCommitted : OverlayClaimDecision()
-}
 
 /**
  * Host-scoped thread-safe coordinator bridging the Phase-1 deferred-commit overlay & full-edit
@@ -92,6 +30,8 @@ class PendingOverlayDedupCoordinator {
         val createdAtMs: Long,
         var phase: PendingEntryPhase = PendingEntryPhase.OVERLAY,
         var expiresAtMs: Long? = null,
+        var display: OverlayDisplayMetadata? = null,
+        val participatesInDedup: Boolean = true,
         val followUps: ArrayDeque<DeferredOverlayFollowUp> = ArrayDeque(),
         val attachedSamePayments: MutableList<PendingCaptureCandidate> = mutableListOf(),
     )
@@ -111,12 +51,16 @@ class PendingOverlayDedupCoordinator {
     private val pendingEntries = LinkedHashMap<Long, PendingEntry>()
     private val dismissedEntries = ArrayDeque<DismissedEntry>()
     private val recentCommitted = ArrayDeque<RecentCommittedEntry>()
+    private var restoreStash: PendingOverlayRestoreStash? = null
+    private var stashedDismissed: List<DismissedEntry> = emptyList()
+    private var stashedRecentCommitted: List<RecentCommittedEntry> = emptyList()
 
     internal fun claimOrDefer(
         candidate: PendingCaptureCandidate,
         followUp: DeferredOverlayFollowUp,
         nowMs: Long,
         checkRecentCommitted: Boolean = true,
+        display: OverlayDisplayMetadata? = null,
         onExpiredHandoffs: (List<ExpiredPendingHandoff>) -> Unit = {},
     ): OverlayClaimDecision {
         var expired: List<ExpiredPendingHandoff> = emptyList()
@@ -124,6 +68,7 @@ class PendingOverlayDedupCoordinator {
             expired = drainExpiredHandoffsLocked(nowMs)
 
             for (entry in pendingEntries.values) {
+                if (!entry.participatesInDedup) continue
                 val match = PendingOverlayMatchSupport.matchCandidates(
                     existing = entry.candidate,
                     incoming = candidate,
@@ -149,7 +94,7 @@ class PendingOverlayDedupCoordinator {
 
             evictOldestIfFullLocked()
             val token = ++tokenSeq
-            pendingEntries[token] = PendingEntry(token = token, candidate = candidate, createdAtMs = nowMs)
+            pendingEntries[token] = PendingEntry(token = token, candidate = candidate, createdAtMs = nowMs, display = display)
             OverlayClaimDecision.Claimed(token)
         }
         if (expired.isNotEmpty()) onExpiredHandoffs(expired)
@@ -171,6 +116,7 @@ class PendingOverlayDedupCoordinator {
             if (pendingEntries.isEmpty()) return@synchronized null
             expired = drainExpiredHandoffsLocked(nowMs)
             for (entry in pendingEntries.values) {
+                if (!entry.participatesInDedup) continue
                 val match = PendingOverlayMatchSupport.matchCandidates(
                     existing = entry.candidate,
                     incoming = candidate,
@@ -291,16 +237,120 @@ class PendingOverlayDedupCoordinator {
 
     internal fun phaseOf(token: Long): PendingEntryPhase? = synchronized(lock) { pendingEntries[token]?.phase }
 
-    internal fun activePendingCount(): Int = synchronized(lock) { pendingEntries.size }
+    internal fun activePendingCount(): Int = synchronized(lock) {
+        pendingEntries.values.count { it.participatesInDedup }
+    }
 
-    /** Clears all in-memory overlay/handoff reservations & dedup history for full backup restore (R05). */
-    fun clearAll() {
+    internal fun isDedupParticipant(token: Long): Boolean = synchronized(lock) {
+        pendingEntries[token]?.participatesInDedup == true
+    }
+
+    /** Tracks an `allowPendingDedup = false` overlay in the same SSOT table for restore rollback stashing (F03). */
+    internal fun registerStandaloneOverlay(
+        candidate: PendingCaptureCandidate,
+        display: OverlayDisplayMetadata,
+        nowMs: Long,
+    ): Long = synchronized(lock) {
+        val token = ++tokenSeq
+        pendingEntries[token] = PendingEntry(
+            token = token,
+            candidate = candidate,
+            createdAtMs = nowMs,
+            display = display,
+            participatesInDedup = false,
+        )
+        token
+    }
+
+    /** Re-claims a rollback-verified overlay candidate along with its re-stamped follow-ups (F03). */
+    internal fun restoreStashedOverlay(
+        candidate: PendingCaptureCandidate,
+        display: OverlayDisplayMetadata,
+        participatesInDedup: Boolean,
+        followUps: List<DeferredOverlayFollowUp>,
+        attachedSamePayments: List<PendingCaptureCandidate>,
+        nowMs: Long,
+    ): Long = synchronized(lock) {
+        if (participatesInDedup) evictOldestIfFullLocked()
+        val token = ++tokenSeq
+        val entry = PendingEntry(
+            token = token,
+            candidate = candidate,
+            createdAtMs = nowMs,
+            display = display,
+            participatesInDedup = participatesInDedup,
+        )
+        entry.followUps.addAll(followUps)
+        entry.attachedSamePayments.addAll(attachedSamePayments)
+        pendingEntries[token] = entry
+        token
+    }
+
+    /**
+     * Snapshots live pending overlays, attached follow-ups, and dedup history before full restore
+     * without permanently destroying them; discarded on DB commit or re-verified on rollback (F03).
+     */
+    fun stashForRestore() {
         synchronized(lock) {
+            if (pendingEntries.isEmpty() && dismissedEntries.isEmpty() && recentCommitted.isEmpty() && restoreStash != null) {
+                return
+            }
+            val overlays = ArrayList<StashedPendingOverlayEntry>()
+            val orphanFollowUps = ArrayList<DeferredOverlayFollowUp>()
+            for (entry in pendingEntries.values) {
+                val meta = entry.display
+                if (entry.phase == PendingEntryPhase.OVERLAY && meta != null) {
+                    overlays += StashedPendingOverlayEntry(
+                        candidate = entry.candidate,
+                        display = meta,
+                        participatesInDedup = entry.participatesInDedup,
+                        followUps = entry.followUps.toList(),
+                        attachedSamePayments = entry.attachedSamePayments.toList(),
+                    )
+                } else {
+                    entry.followUps.filterNot { it.samePayment }.forEach(orphanFollowUps::add)
+                }
+            }
+            restoreStash = PendingOverlayRestoreStash(overlays, orphanFollowUps)
+            stashedDismissed = dismissedEntries.toList()
+            stashedRecentCommitted = recentCommitted.toList()
             pendingEntries.clear()
             dismissedEntries.clear()
             recentCommitted.clear()
         }
     }
+
+    /** Permanently discards stashed pre-restore overlay/dedup state once DB restore commits (F03). */
+    fun discardRestoreStash() {
+        synchronized(lock) {
+            restoreStash = null
+            stashedDismissed = emptyList()
+            stashedRecentCommitted = emptyList()
+            pendingEntries.clear()
+            dismissedEntries.clear()
+            recentCommitted.clear()
+        }
+    }
+
+    /** Consumes the restore stash on true rollback and restores unexpired dismissed/recent-committed metadata. */
+    internal fun takeRestoreStashForRollback(nowMs: Long): PendingOverlayRestoreStash? = synchronized(lock) {
+        val taken = restoreStash
+        restoreStash = null
+        for (d in stashedDismissed) {
+            if (nowMs - d.dismissedAtMs <= DISMISSED_TTL_MS) dismissedEntries.addLast(d)
+        }
+        while (dismissedEntries.size > MAX_DISMISSED_ENTRIES) dismissedEntries.removeFirst()
+        for (c in stashedRecentCommitted) {
+            if (nowMs - c.committedAtMs <= RECENT_COMMIT_RACE_TTL_MS) recentCommitted.addLast(c)
+        }
+        while (recentCommitted.size > MAX_RECENT_COMMITTED) recentCommitted.removeFirst()
+        stashedDismissed = emptyList()
+        stashedRecentCommitted = emptyList()
+        taken
+    }
+
+    /** Clears all in-memory overlay/handoff reservations & dedup history for full backup restore (R05). */
+    fun clearAll() = discardRestoreStash()
 
     internal fun finishCommitted(token: Long, nowMs: Long): List<DeferredOverlayFollowUp> =
         finishFullEditCommitted(token, nowMs)
@@ -334,43 +384,9 @@ class PendingOverlayDedupCoordinator {
         zone: ZoneId,
         parentSaved: Boolean,
         onReadyFallback: suspend (PendingCaptureCandidate) -> CaptureProcessOutcome,
-    ): CaptureProcessOutcome = when (
-        val prep = ledger.prepareCandidate(fu.capture, fu.bill, fu.eventKey, fu.requireReview, fu.captureGeneration)
-    ) {
-        CapturePrepOutcome.Ignored -> {
-            fu.taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.NO_BILL, CaptureNoticeFormatter.NO_BILL_MESSAGE, decisionJson = fu.decisionMeta) }
-            CaptureProcessOutcome.Ignored
-        }
-        is CapturePrepOutcome.Skipped -> {
-            if (prep.reason != CaptureGenerationPort.RESTORE_FENCE_MESSAGE) {
-                fu.taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.SKIPPED, prep.reason, decisionJson = fu.decisionMeta) }
-            }
-            CaptureProcessOutcome.Skipped(prep.reason)
-        }
-        is CapturePrepOutcome.DuplicateSkipped -> {
-            val msg = CaptureNoticeFormatter.formatPrepDuplicateMessage(prep, nowMs, zone)
-            CaptureNoticeFormatter.recordOrMarkTerminalTask(
-                tasks = tasks,
-                taskId = fu.taskId,
-                capture = fu.capture,
-                allowIncome = fu.bill.direction == Direction.INCOME,
-                paymentIdentity = fu.eventKey,
-                occurredAtMs = fu.bill.occurredAt,
-                status = RecognitionTaskStatus.DUPLICATE,
-                message = msg,
-                transactionId = prep.existing.transactionId,
-                decisionJson = fu.decisionMeta,
-            )
-            val enriched = prep.upgradedAccountName != null || prep.enrichedMerchant != null ||
-                prep.correctedAmountCents != null || prep.mergedAsTransfer
-            if (parentSaved && enriched) {
-                feedback.showSavedFeedback(CaptureIngestResult.Saved(prep.existing))
-            }
-            if (!prep.silentMerge) feedback.showTerminalNotice(msg)
-            CaptureProcessOutcome.Finalized(CaptureNoticeFormatter.toDuplicateIngestResult(prep))
-        }
-        is CapturePrepOutcome.Ready -> onReadyFallback(prep.candidate)
-    }
+    ): CaptureProcessOutcome = executeReplayDeferredFollowUp(
+        fu, ledger, tasks, feedback, nowMs, zone, parentSaved, onReadyFallback,
+    )
 
     internal suspend fun settleAfterDismissOrHandoff(
         followUps: List<DeferredOverlayFollowUp>,
@@ -378,17 +394,9 @@ class PendingOverlayDedupCoordinator {
         ledger: CaptureLedgerPort,
         tasks: RecognitionTaskPort,
         onReplayIndependent: suspend (DeferredOverlayFollowUp) -> Unit,
-    ) {
-        val label = if (dismissedByUser) "关联账单已忽略，未记账" else "已转入完整编辑"
-        for (fu in followUps) {
-            if (fu.samePayment) {
-                if (dismissedByUser) ledger.dismissCandidate(fu.eventKey, fu.capture.receivedAt, fu.captureGeneration)
-                fu.taskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, label, decisionJson = fu.decisionMeta) }
-            } else {
-                onReplayIndependent(fu)
-            }
-        }
-    }
+    ) = executeSettleFollowUpsAfterDismissOrHandoff(
+        followUps, dismissedByUser, ledger, tasks, onReplayIndependent,
+    )
 
     private fun attachToEntryLocked(
         entry: PendingEntry,

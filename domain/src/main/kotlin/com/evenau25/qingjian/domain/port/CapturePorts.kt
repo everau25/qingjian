@@ -208,6 +208,14 @@ interface RecognitionTaskPort {
     suspend fun readImage(taskId: Long): ByteArray?
 
     suspend fun recoverInterrupted(sessionMinTaskId: Long?)
+
+    /**
+     * Recovers non-terminal tasks (`RECOGNIZING`, `PENDING_OVERLAY`, `CAPTURING`, `QUEUED`) after
+     * a failed/rolled-back full backup restore without stranding zombies (R05/F03). Tasks whose
+     * IDs are in [activeRestoredTaskIds] remain `PENDING_OVERLAY` because their confirmation card
+     * or attached follow-up was actively restored.
+     */
+    suspend fun recoverInterruptedAfterRestoreRollback(activeRestoredTaskIds: Set<Long> = emptySet()) {}
 }
 
 /** Three-state outcome for temporarily hiding a floating confirmation overlay before `screencap` (R08). */

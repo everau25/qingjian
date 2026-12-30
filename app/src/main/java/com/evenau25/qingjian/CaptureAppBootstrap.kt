@@ -425,6 +425,8 @@ internal class LiveRecognitionTaskPort(
     override suspend fun readImage(taskId: Long): ByteArray? = delegateProvider().readImage(taskId)
     override suspend fun recoverInterrupted(sessionMinTaskId: Long?) =
         delegateProvider().recoverInterrupted(sessionMinTaskId)
+    override suspend fun recoverInterruptedAfterRestoreRollback(activeRestoredTaskIds: Set<Long>) =
+        delegateProvider().recoverInterruptedAfterRestoreRollback(activeRestoredTaskIds)
 }
 
 internal object DisabledCaptureLedgerPort : CaptureLedgerPort {

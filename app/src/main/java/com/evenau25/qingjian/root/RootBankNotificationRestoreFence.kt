@@ -16,12 +16,16 @@ import com.evenau25.qingjian.core.bank.BankNotificationParseResult
 import com.evenau25.qingjian.core.bank.ParsedBankNotification
 import com.evenau25.qingjian.diag.ManualDebugRecorder
 import com.evenau25.qingjian.domain.port.CaptureGenerationPort
+import com.evenau25.qingjian.domain.util.runSuspendCatching
 
 /**
  * Thread-safe restore-fencing state and debug-parse logging helpers for [RootBankNotificationWatcher] (R05).
- * Tracks packages whose notification events arrived while full JSON restore was in progress so:
- * - On restore success, pre-restore active notifications are baseline-seeded rather than replayed.
- * - On restore failure/rollback, paused package notifications are re-scheduled without loss.
+ * Tracks packages whose notification events arrived (or were cancelled mid-debounce/mid-scan) while
+ * full JSON restore was in progress so:
+ * - On restore success, ONLY confirmed pre-floor (`postTimeMs in 1L..restoreFloorMs`) notifications
+ *   are baseline-seeded; post-floor records and dirty events during seeding are drained and scanned
+ *   atomically once unpaused (F02).
+ * - On restore failure/rollback, paused AND interrupted packages are re-scheduled without loss (F03).
  */
 internal class RootBankNotificationRestoreFence {
     private val lock = Any()
@@ -42,7 +46,22 @@ internal class RootBankNotificationRestoreFence {
         true
     }
 
+    /** Preserves package names whose debouncing or in-flight workers were cancelled when pausing for restore (F03). */
+    fun recordInterruptedPackages(packages: Collection<String>) {
+        if (packages.isEmpty()) return
+        synchronized(lock) {
+            dirtyDuringRestore.addAll(packages)
+        }
+    }
+
     fun takeDirtyPackages(): Set<String> = synchronized(lock) {
+        if (dirtyDuringRestore.isEmpty()) return@synchronized emptySet()
+        LinkedHashSet(dirtyDuringRestore).also { dirtyDuringRestore.clear() }
+    }
+
+    /** Atomically clears local pause and drains every dirty package accumulated during seeding/pause (F02/F03). */
+    fun endPauseAndTakeDirtyPackages(): Set<String> = synchronized(lock) {
+        isPaused = false
         if (dirtyDuringRestore.isEmpty()) return@synchronized emptySet()
         LinkedHashSet(dirtyDuringRestore).also { dirtyDuringRestore.clear() }
     }
@@ -79,12 +98,20 @@ internal class RootBankNotificationRestoreFence {
             }
         }
 
+        /**
+         * Seeds ONLY records confirmed at or before [restoreFloorMs] (`postTimeMs in 1L..restoreFloorMs`)
+         * via scan-generation-fenced `seedStaleRecord` so concurrent cancellations and existing folded
+         * line histories are respected (F02). Returns `true` when the dump contains any record with
+         * `postTimeMs > restoreFloorMs`, missing timestamp (`postTimeMs <= 0L`), or a failed/degraded
+         * dump that requires normal post-unpause incremental scanning.
+         */
         suspend fun seedPackageBaselineOnly(
             packageName: String,
+            restoreFloorMs: Long,
             shell: ShellRunner,
             lineTracker: FoldedNotificationLineTracker,
             dumpTimeoutMs: Long,
-        ) {
+        ): Boolean {
             val isWechat = packageName == PaymentApps.WECHAT
             val isEcommerce = BankNotificationApp.byPackage(packageName)?.isEcommerceNotify == true
             val cmd = RootEventCommandBuilder.buildScopedNotificationDumpCommand(
@@ -92,10 +119,44 @@ internal class RootBankNotificationRestoreFence {
                 wechatPaymentKeywordFilter = isWechat,
                 ecommerceRefundKeywordFilter = isEcommerce,
             )
+            val scanGen = lineTracker.beginScan()
             val dumpRes = shell.run(command = cmd, timeoutMs = dumpTimeoutMs)
-            if (!dumpRes.ok || dumpRes.stdout.isBlank()) return
+            if (!dumpRes.ok) return true
+            if (dumpRes.stdout.isBlank()) return dumpRes.stderr.isNotBlank()
             val records = RootNotificationDumpParser.parseActiveNotifications(dumpRes.stdout, packageName)
-            if (records.isNotEmpty()) lineTracker.seedBaseline(records)
+            if (records.isEmpty()) {
+                return !RootNotificationDumpParser.hasValidDumpHeader(dumpRes.stdout)
+            }
+            var needsPostRestoreScan = false
+            for (record in records) {
+                val bodies = record.expandedBodies()
+                if (bodies.isEmpty()) continue
+                if (restoreFloorMs > 0L && record.postTimeMs in 1L..restoreFloorMs) {
+                    lineTracker.seedStaleRecord(record, bodies, scanGen)
+                } else {
+                    needsPostRestoreScan = true
+                }
+            }
+            return needsPostRestoreScan
+        }
+
+        /** Seeds pre-floor baselines for [dirtyPackages] and collects any packages needing post-unpause scan. */
+        suspend fun seedDirtyPackagesForRestoreSuccess(
+            dirtyPackages: Set<String>,
+            enabledPackages: Set<String>,
+            restoreFloorMs: Long,
+            shell: ShellRunner,
+            lineTracker: FoldedNotificationLineTracker,
+            dumpTimeoutMs: Long,
+            postFloorPackages: MutableSet<String>,
+        ) {
+            for (pkg in dirtyPackages) {
+                if (pkg !in enabledPackages) continue
+                val needsScan = runSuspendCatching {
+                    seedPackageBaselineOnly(pkg, restoreFloorMs, shell, lineTracker, dumpTimeoutMs)
+                }.getOrDefault(true)
+                if (needsScan) postFloorPackages.add(pkg)
+            }
         }
 
         /**

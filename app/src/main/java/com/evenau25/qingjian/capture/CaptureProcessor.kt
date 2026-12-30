@@ -294,11 +294,13 @@ class CaptureProcessor(
             return CaptureProcessOutcome.Finalized(commitAndFinalize(taskId, candidate, null, decisionMeta))
         }
         val countdown = settings.overlayCountdownSec.coerceAtLeast(0)
+        val display = OverlayDisplayMetadata(taskId, countdown, decisionMeta, requireReview)
         if (!allowPendingDedup) {
-            dispatchPendingOverlay(taskId, candidate, countdown, decisionMeta, pendingToken = null)
+            val standaloneToken = pendingOverlayDedup.registerStandaloneOverlay(candidate, display, nowMs())
+            dispatchPendingOverlay(taskId, candidate, countdown, decisionMeta, pendingToken = standaloneToken)
             return CaptureProcessOutcome.PendingOverlay(candidate)
         }
-        return when (val claim = pendingOverlayDedup.claimOrDefer(candidate, followUp, nowMs(), onExpiredHandoffs = ::handleExpiredHandoffsAsync)) {
+        return when (val claim = pendingOverlayDedup.claimOrDefer(candidate, followUp, nowMs(), display = display, onExpiredHandoffs = ::handleExpiredHandoffsAsync)) {
             is OverlayClaimDecision.Claimed -> {
                 dispatchPendingOverlay(taskId, candidate, countdown, decisionMeta, pendingToken = claim.token)
                 CaptureProcessOutcome.PendingOverlay(candidate)
@@ -364,9 +366,10 @@ class CaptureProcessor(
                 if (!settled.compareAndSet(false, true)) return@showPendingOverlayWithFullEdit
                 val coordinator = fullEditHandoff
                 if (coordinator != null) {
-                    if (pendingToken != null) {
+                    if (pendingToken != null && pendingOverlayDedup.isDedupParticipant(pendingToken)) {
                         coordinator.startHandoff(pendingToken, candidate, overrides, validTaskId, decisionMeta)
                     } else {
+                        pendingToken?.let(pendingOverlayDedup::finishHandedOff)
                         coordinator.startStandaloneHandoff(candidate, overrides, validTaskId, decisionMeta)
                     }
                 } else {
@@ -382,6 +385,12 @@ class CaptureProcessor(
     internal suspend fun replayDeferredFollowUp(
         fu: DeferredOverlayFollowUp, parentSaved: Boolean, allowAttach: Boolean,
     ): CaptureProcessOutcome = replayFollowUp(fu, parentSaved, allowAttach)
+
+    /** Re-verifies and re-displays stashed pre-restore pending overlays on true rollback (F03). */
+    internal suspend fun restoreStashedOverlaysAfterRollback(): Set<Long> = restoreStashedOverlaysAfterRollback(
+        pendingOverlayDedup, ledger, tasks, nowMs, captureGeneration(), isCapturePaused,
+        ::dispatchPendingOverlay, ::replayFollowUp,
+    )
 
     private fun handleExpiredHandoffsAsync(expired: List<ExpiredPendingHandoff>) {
         if (expired.isEmpty()) return

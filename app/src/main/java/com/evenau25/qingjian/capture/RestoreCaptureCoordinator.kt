@@ -13,6 +13,8 @@ import com.evenau25.qingjian.ocr.LocalOcrResultCache
 import com.evenau25.qingjian.root.RootCaptureService
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -29,8 +31,14 @@ import java.util.concurrent.atomic.AtomicLong
  * - Never holds a database transaction while awaiting or draining coroutines.
  * - Advances [currentGeneration] (starting at `1L`) and sets [isCapturePaused] BEFORE cancelling
  *   and draining in-flight capture work and BEFORE opening `BackupRestoreUseCase.restoreSnapshot`.
- * - Releases the restore fence unconditionally in `finally` on both success and failure/rollback
- *   so a failed restore leaves background capture 100% operational.
+ * - Separates DB commit (`dbCommitted` + `restoreFloorMs`, recorded atomically inside
+ *   `NonCancellable` so `withContext` resumption cancellation cannot drop the commit fact) from
+ *   post-commit cleanup: once DB commits, `finally` ALWAYS completes new-ledger notification
+ *   isolation and NEVER triggers rollback rescan of pre-restore notifications (F01).
+ * - Releases global [paused] BEFORE watcher unpause+drain so post-floor scans never drop in the
+ *   global-paused tail window (F02).
+ * - Stashes (suspends without destroying) pending overlays/dedup before DB restore; permanently
+ *   discards ONLY on DB commit, and restores/recovers cleanly on true rollback (F03).
  */
 class RestoreCaptureCoordinator(
     private val onGenerationBumped: () -> Unit = {},
@@ -43,6 +51,9 @@ class RestoreCaptureCoordinator(
     private val onFenceReleased: suspend (succeeded: Boolean) -> Unit = {},
     private val nowWallMs: () -> Long = System::currentTimeMillis,
     private val settlementDrainTimeoutMs: Long = DEFAULT_DRAIN_TIMEOUT_MS,
+    private val onSuspendOverlaysForRestore: suspend () -> Unit = { onDiscardOverlays() },
+    private val onCommitRestoreState: suspend () -> Unit = {},
+    private val onRollbackRestoreState: suspend () -> Unit = {},
 ) : CaptureGenerationPort {
 
     private val restoreMutex = Mutex()
@@ -80,31 +91,58 @@ class RestoreCaptureCoordinator(
         generation.incrementAndGet()
         onGenerationBumped()
 
-        var succeeded = false
+        var dbCommitted = false
+        var restoreFloorMs = 0L
+        var commitStateFinalized = false
         try {
-            // Strictly outside any DB transaction: pause producers and drain all in-flight work.
+            // Strictly outside any DB transaction: pause producers and stash (not destroy) overlays/dedup
+            // BEFORE cancelling settlement jobs so cancelled settlement cleanups cannot wipe the stash.
             onPauseAndDrainProducers()
-            onDiscardOverlays()
+            onSuspendOverlaysForRestore()
             onResetAndDrainHandoffs()
             cancelAndDrainSettlementJobs()
             onCancelAndDrainQueue()
             LocalOcrResultCache.clear()
 
-            val result = restoreDb()
+            currentCoroutineContext().ensureActive()
+            // Record dbCommitted + restoreFloorMs inside the same NonCancellable boundary as restoreDb
+            // so coroutine cancellation during Room `withTransaction` (`withContext`) return can never
+            // drop the commit fact and misroute to rollback rescan (F01).
+            val result = withContext(NonCancellable) {
+                val committed = restoreDb()
+                dbCommitted = true
+                restoreFloorMs = nowWallMs()
+                committed
+            }
 
-            // Still fenced: purge old images under lifecycleMutex, remap prefs, clear UI state.
+            // DB committed: permanently discard stashed pre-restore overlays/dedup now.
+            withContext(NonCancellable) {
+                onCommitRestoreState()
+                commitStateFinalized = true
+            }
+
+            // Still fenced: purge old images under lifecycleMutex, remap prefs, reschedule alarms, clear UI state.
             postRestoreInsideFence(result)
             LocalOcrResultCache.clear()
-            onRestoreSucceededNotifications(nowWallMs())
-            succeeded = true
             result
         } finally {
             withContext(NonCancellable) {
-                paused.set(false)
-                if (!succeeded) {
+                if (dbCommitted) {
+                    if (!commitStateFinalized) {
+                        runSuspendCatching { onCommitRestoreState() }
+                    }
+                    LocalOcrResultCache.clear()
+                    // Release global paused BEFORE watcher unpause+drain so post-floor scans scheduled
+                    // by resumeAfterRestoreSuccess never drop on isCapturePaused() == true (F02).
+                    paused.set(false)
+                    runSuspendCatching { onRestoreSucceededNotifications(restoreFloorMs) }
+                    runSuspendCatching { onFenceReleased(true) }
+                } else {
+                    paused.set(false)
+                    runSuspendCatching { onRollbackRestoreState() }
                     runSuspendCatching { onRestoreFailedNotifications() }
+                    runSuspendCatching { onFenceReleased(false) }
                 }
-                runSuspendCatching { onFenceReleased(succeeded) }
             }
         }
     }
@@ -131,12 +169,22 @@ internal fun createAppRestoreCaptureCoordinator(app: QingJianApp): RestoreCaptur
     RestoreCaptureCoordinator(
         onGenerationBumped = { app.bumpAutoGeneration() },
         onPauseAndDrainProducers = { RootCaptureService.pauseAndDrainForRestore() },
-        onDiscardOverlays = { app.overlayController.discardAllForRestore() },
+        onSuspendOverlaysForRestore = {
+            app.overlayController.suspendAllForRestore()
+            app.pendingOverlayDedup.stashForRestore()
+        },
         onResetAndDrainHandoffs = {
             app.fullEditHandoff.resetAndDrainForRestore()
-            app.pendingOverlayDedup.clearAll()
         },
         onCancelAndDrainQueue = { app.captureQueue.cancelAndDrainForRestore() },
+        onCommitRestoreState = {
+            app.pendingOverlayDedup.discardRestoreStash()
+            app.overlayController.discardAllForRestore()
+        },
+        onRollbackRestoreState = {
+            val restoredTaskIds = CaptureProcessor(app).restoreStashedOverlaysAfterRollback()
+            app.recognitionTasks.recoverInterruptedAfterRestoreRollback(restoredTaskIds)
+        },
         onRestoreSucceededNotifications = { floorMs ->
             RootCaptureService.finishRestoreFence(succeeded = true, floorMs = floorMs)
         },

@@ -15,7 +15,6 @@ import com.evenau25.qingjian.core.bank.BankNotificationParseResult
 import com.evenau25.qingjian.core.bank.BankNotificationParser
 import com.evenau25.qingjian.core.bank.ParsedBankNotification
 import com.evenau25.qingjian.diag.ManualDebugRecorder
-import com.evenau25.qingjian.domain.util.runSuspendCatching
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -105,6 +104,7 @@ internal class RootBankNotificationWatcher private constructor(
 
     private val stateLock = Any()
     private val packageStates = HashMap<String, PackageWorkerState>()
+    private val activeInspectPackages = ConcurrentHashMap.newKeySet<String>()
     private val inspectMutexByPkg = ConcurrentHashMap<String, Mutex>()
     private val lastInspectWallByPkg = ConcurrentHashMap<String, Long>()
     private val lineTracker = FoldedNotificationLineTracker(watcherStartedAtMs = nowWallMs())
@@ -143,62 +143,57 @@ internal class RootBankNotificationWatcher private constructor(
         schedulePackageScan(event.packageName)
     }
 
-    fun cancelAll() {
-        cancelAllAndCollectJobs()
-    }
+    fun cancelAll() { cancelAllAndCollectJobsWithPackages() }
 
-    /** Pauses new notification scans and cancels/drains all active package workers before full restore (R05). */
+    /** Pauses new notification scans, preserves interrupted package names, and cancels/drains active workers (R05/F03). */
     suspend fun pauseAndDrainForRestore(drainTimeoutMs: Long = RESTORE_DRAIN_TIMEOUT_MS) {
         restoreFence.beginPause()
         lineTracker.bumpGeneration()
-        val jobs = cancelAllAndCollectJobs()
+        val (cancelledPkgs, jobs) = cancelAllAndCollectJobsWithPackages()
+        restoreFence.recordInterruptedPackages(cancelledPkgs)
+        restoreFence.recordInterruptedPackages(activeInspectPackages)
         if (jobs.isNotEmpty()) {
             withTimeoutOrNull(drainTimeoutMs) { jobs.forEach { it.join() } }
         }
     }
 
-    /** Advances baseline floor after successful restore so pre-restore active notifications never replay (R05). */
+    /** Seeds pre-floor baselines only, then atomically unpauses & schedules post-floor/dirty scans (R05/F02). */
     suspend fun resumeAfterRestoreSuccess(restoreFloorMs: Long) {
         lineTracker.onRestoreBaselineReset(restoreFloorMs)
         val dirty = restoreFence.takeDirtyPackages()
+        val postFloorPackages = LinkedHashSet<String>()
         try {
             if (shouldStayActive()) {
-                for (pkg in dirty) {
-                    if (pkg in settingsProvider().enabledBankNotifyPackages()) {
-                        runSuspendCatching {
-                            RootBankNotificationRestoreFence.seedPackageBaselineOnly(pkg, shell, lineTracker, DUMP_TIMEOUT_MS)
-                        }
-                    }
-                }
+                RootBankNotificationRestoreFence.seedDirtyPackagesForRestoreSuccess(
+                    dirty, settingsProvider().enabledBankNotifyPackages(), restoreFloorMs,
+                    shell, lineTracker, DUMP_TIMEOUT_MS, postFloorPackages,
+                )
             }
         } finally {
-            restoreFence.endPause()
+            postFloorPackages.addAll(restoreFence.endPauseAndTakeDirtyPackages())
+            for (pkg in postFloorPackages) if (isPackageAllowed(pkg)) schedulePackageScan(pkg)
         }
     }
 
-    /** Releases restore pause after a failed/rolled-back restore and re-schedules any paused notification scans. */
+    /** Releases restore pause after a failed/rolled-back restore and re-schedules paused & interrupted scans (F03). */
     fun resumeAfterRestoreFailure() {
-        val dirty = restoreFence.takeDirtyPackages()
-        restoreFence.endPause()
-        for (pkg in dirty) {
-            if (isPackageAllowed(pkg)) schedulePackageScan(pkg)
-        }
+        val dirty = restoreFence.endPauseAndTakeDirtyPackages()
+        for (pkg in dirty) if (isPackageAllowed(pkg)) schedulePackageScan(pkg)
     }
 
-    private fun cancelAllAndCollectJobs(): List<Job> {
-        val jobsToCancel = synchronized(stateLock) {
+    private fun cancelAllAndCollectJobsWithPackages(): Pair<Set<String>, List<Job>> {
+        val (pkgs, jobsToCancel) = synchronized(stateLock) {
+            val pkgs = LinkedHashSet<String>(packageStates.keys)
             val jobs = ArrayList<Job>(packageStates.size)
             for (state in packageStates.values) {
-                state.dirty = false
-                state.debounceSignal = null
-                state.workerJob?.let(jobs::add)
-                state.workerJob = null
+                state.dirty = false; state.debounceSignal = null
+                state.workerJob?.let(jobs::add); state.workerJob = null
             }
             packageStates.clear()
-            jobs
+            pkgs to jobs
         }
         jobsToCancel.forEach { it.cancel() }
-        return jobsToCancel
+        return pkgs to jobsToCancel
     }
 
     private fun schedulePackageScan(packageName: String) {
@@ -287,10 +282,15 @@ internal class RootBankNotificationWatcher private constructor(
 
     internal suspend fun inspectPackageNotifications(packageName: String) {
         if (!isPackageAllowed(packageName)) return
-        val mutex = inspectMutexByPkg.computeIfAbsent(packageName) { Mutex() }
-        mutex.withLock {
-            if (!isPackageAllowed(packageName)) return
-            inspectPackageNotificationsLocked(packageName)
+        activeInspectPackages.add(packageName)
+        try {
+            val mutex = inspectMutexByPkg.computeIfAbsent(packageName) { Mutex() }
+            mutex.withLock {
+                if (!isPackageAllowed(packageName)) return
+                inspectPackageNotificationsLocked(packageName)
+            }
+        } finally {
+            activeInspectPackages.remove(packageName)
         }
     }
 

@@ -306,6 +306,93 @@ class RoomRecognitionTaskPort(
         withContext(ioDispatcher) { imageStorage.purgeExcept(keepIds) }
     }
 
+    /**
+     * Recovers screenshot tasks interrupted by a failed/rolled-back full restore under
+     * [lifecycleMutex] so `RECOGNIZING` / un-restored `PENDING_OVERLAY` / `CAPTURING` tasks never
+     * remain stranded as zombies when `PaymentRecognitionQueue.resume()` only polls `QUEUED` (F03).
+     */
+    override suspend fun recoverInterruptedAfterRestoreRollback(activeRestoredTaskIds: Set<Long>) =
+        lifecycleMutex.withLock {
+            val nowMs = clock.nowMillis()
+            val imagesToDelete = mutableListOf<Long>()
+            database.withTransaction {
+                val active = dao.getNonTerminal()
+                for (task in active) {
+                    val hasImage = imageStorage.exists(task.id)
+                    when (task.status) {
+                        RecognitionTaskStatus.QUEUED.name -> {
+                            if (!hasImage) {
+                                dao.markTerminal(
+                                    taskId = task.id,
+                                    status = RecognitionTaskStatus.FAILED.name,
+                                    message = "待识别图片已失效",
+                                    transactionId = null,
+                                    decisionJson = null,
+                                    updatedAtMs = nowMs,
+                                )
+                                imagesToDelete += task.id
+                            }
+                        }
+                        RecognitionTaskStatus.RECOGNIZING.name -> {
+                            if (hasImage) {
+                                dao.updateActiveStatus(
+                                    taskId = task.id,
+                                    status = RecognitionTaskStatus.QUEUED.name,
+                                    message = "恢复取消后等待重试",
+                                    updatedAtMs = nowMs,
+                                )
+                            } else {
+                                dao.markTerminal(
+                                    taskId = task.id,
+                                    status = RecognitionTaskStatus.FAILED.name,
+                                    message = "待识别图片已失效",
+                                    transactionId = null,
+                                    decisionJson = null,
+                                    updatedAtMs = nowMs,
+                                )
+                                imagesToDelete += task.id
+                            }
+                        }
+                        RecognitionTaskStatus.PENDING_OVERLAY.name -> {
+                            if (task.id in activeRestoredTaskIds) continue
+                            if (hasImage) {
+                                dao.updateActiveStatus(
+                                    taskId = task.id,
+                                    status = RecognitionTaskStatus.QUEUED.name,
+                                    message = "恢复取消后等待重试",
+                                    updatedAtMs = nowMs,
+                                )
+                            } else {
+                                dao.markTerminal(
+                                    taskId = task.id,
+                                    status = RecognitionTaskStatus.CANCELLED.name,
+                                    message = "恢复中断，请重新补录",
+                                    transactionId = null,
+                                    decisionJson = null,
+                                    updatedAtMs = nowMs,
+                                )
+                                imagesToDelete += task.id
+                            }
+                        }
+                        else -> {
+                            dao.markTerminal(
+                                taskId = task.id,
+                                status = RecognitionTaskStatus.CANCELLED.name,
+                                message = "恢复中断，未完成截屏",
+                                transactionId = null,
+                                decisionJson = null,
+                                updatedAtMs = nowMs,
+                            )
+                            imagesToDelete += task.id
+                        }
+                    }
+                }
+            }
+            if (imagesToDelete.isNotEmpty()) {
+                withContext(ioDispatcher) { imagesToDelete.forEach(imageStorage::delete) }
+            }
+        }
+
     /** Recent task stream for the Root Center diagnostics card. */
     fun observeRecent(limit: Int = 5): Flow<List<RecognitionTask>> =
         dao.observeRecent(limit.coerceAtLeast(0)).map { rows -> rows.map { it.toDomain() } }

@@ -22,16 +22,20 @@ import com.evenau25.qingjian.data.QingJianDataLayer
 import com.evenau25.qingjian.data.prefs.AppPreferencesRepository
 import com.evenau25.qingjian.domain.model.Account
 import com.evenau25.qingjian.domain.model.Category
+import com.evenau25.qingjian.domain.model.DiagnosticEvent
 import com.evenau25.qingjian.domain.model.ImportBatchFormat
 import com.evenau25.qingjian.domain.model.ImportPreview
 import com.evenau25.qingjian.domain.model.Ledger
 import com.evenau25.qingjian.domain.model.Transaction
 import com.evenau25.qingjian.domain.model.toCoreSource
 import com.evenau25.qingjian.domain.port.LedgerRepositoryPort
+import com.evenau25.qingjian.domain.util.runSuspendCatching
+import com.evenau25.qingjian.formatSanitizedErrorJson
 import com.evenau25.qingjian.ui.add.AddDraftStore
 import com.evenau25.qingjian.ui.add.AddSheetDraftStorage
 import com.evenau25.qingjian.ui.components.DurableOperationGate
 import com.evenau25.qingjian.ui.components.openTruncatingOutputStream
+import kotlinx.coroutines.CancellationException
 import java.io.OutputStreamWriter
 import java.time.ZoneId
 import java.util.Locale
@@ -102,6 +106,9 @@ internal sealed interface CsvExportAttemptResult {
  * inside `applicationScope` so back navigation / rotation never truncates files or leaks UI state.
  */
 internal object DataBackupImportActions {
+    const val RESTORE_PARTIAL_CLEANUP_MESSAGE: String =
+        "恢复已完成，但部分后续清理未完成（建议重试或检查配置）"
+
     val gate = DurableOperationGate()
 
     suspend fun exportJsonBackup(appContext: Context, data: QingJianDataLayer, uri: Uri): String {
@@ -326,50 +333,95 @@ internal object DataBackupImportActions {
         restoreCoordinator: RestoreCaptureCoordinator? = null,
         onClearFilters: () -> Unit = {},
         onRefreshUi: () -> Unit = {},
+        onPartialCleanupNotice: (String) -> Unit = {},
     ): String {
         val layer = data ?: error("数据库未就绪")
-        // Pre-validate strictly outside restore fence & DB transaction so malformed backups never interrupt capture.
+        // Pre-validate & capture prior ledger UIDs strictly outside restore fence & NonCancellable DB commit.
         PlainBackupCodec.validateSnapshot(decoded.snapshot)
+        val prefsBefore = layer.preferencesRepository.awaitLoaded()
+        val prevActiveUid = prefsBefore.activeLedgerId
+            .takeIf { it > 0L }
+            ?.let { layer.ledgerRepository.getById(it)?.uid }
+        val prevAutoCaptureUid = prefsBefore.autoCaptureLedgerId
+            .takeIf { it > 0L }
+            ?.let { layer.ledgerRepository.getById(it)?.uid }
 
-        suspend fun runRestoreBody(): Triple<com.evenau25.qingjian.domain.model.BackupRestoreSummary, String?, String?> {
-            val prefsBefore = layer.preferencesRepository.awaitLoaded()
-            val prevActiveUid = prefsBefore.activeLedgerId
-                .takeIf { it > 0L }
-                ?.let { layer.ledgerRepository.getById(it)?.uid }
-            val prevAutoCaptureUid = prefsBefore.autoCaptureLedgerId
-                .takeIf { it > 0L }
-                ?.let { layer.ledgerRepository.getById(it)?.uid }
-            val summary = layer.backupRestoreUseCase.restoreSnapshot(snapshot = decoded.snapshot)
-            return Triple(summary, prevActiveUid, prevAutoCaptureUid)
+        var dbCommitted = false
+        var postCleanupCompleted = false
+        val cleanupFailures = mutableListOf<String>()
+
+        suspend fun runCleanupStep(step: String, block: suspend () -> Unit) {
+            try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Exception) {
+                cleanupFailures += step
+                runSuspendCatching {
+                    layer.diagnosticRepository.append(
+                        DiagnosticEvent(
+                            atMs = layer.clock.nowMillis(),
+                            channel = "backup_restore",
+                            stage = step,
+                            outcome = "partial_cleanup_error",
+                            detailsJson = formatSanitizedErrorJson(error, step),
+                        ),
+                    )
+                }
+            }
         }
 
-        suspend fun runPostRestoreCleanup(result: Triple<com.evenau25.qingjian.domain.model.BackupRestoreSummary, String?, String?>) {
-            val (_, prevActiveUid, prevAutoCaptureUid) = result
+        suspend fun runPostRestoreCleanup() {
             layer.capturePipelineUseCase.clearInMemoryDedupCaches()
-            layer.recognitionTaskPort.purgeImagesAfterRestore()
-            remapLedgerPreferencesAfterRestore(
-                preferencesRepository = layer.preferencesRepository,
-                ledgerRepository = layer.ledgerRepository,
-                previousActiveLedgerUid = prevActiveUid,
-                previousAutoCaptureLedgerUid = prevAutoCaptureUid,
-            )
-            layer.rescheduleAllAlarms()
-            clearTransientStateAfterRestore(
-                draftStorage = draftStorage,
-                onClearFilters = onClearFilters,
-                onRefreshUi = onRefreshUi,
-            )
+            runCleanupStep("purge_images") { layer.recognitionTaskPort.purgeImagesAfterRestore() }
+            runCleanupStep("remap_prefs") {
+                remapLedgerPreferencesAfterRestore(
+                    preferencesRepository = layer.preferencesRepository,
+                    ledgerRepository = layer.ledgerRepository,
+                    previousActiveLedgerUid = prevActiveUid,
+                    previousAutoCaptureLedgerUid = prevAutoCaptureUid,
+                )
+            }
+            runCleanupStep("reschedule_alarms") { layer.rescheduleAllAlarms() }
+            runCleanupStep("clear_transient_ui") {
+                clearTransientStateAfterRestore(
+                    draftStorage = draftStorage,
+                    onClearFilters = onClearFilters,
+                    onRefreshUi = onRefreshUi,
+                )
+            }
+            postCleanupCompleted = true
         }
 
-        val (summary, _, _) = if (restoreCoordinator != null) {
-            restoreCoordinator.runFencedRestore(
-                restoreDb = { runRestoreBody() },
-                postRestoreInsideFence = { runPostRestoreCleanup(it) },
-            )
-        } else {
-            runRestoreBody().also { runPostRestoreCleanup(it) }
+        val summary = try {
+            if (restoreCoordinator != null) {
+                restoreCoordinator.runFencedRestore(
+                    restoreDb = {
+                        layer.backupRestoreUseCase.restoreSnapshot(snapshot = decoded.snapshot).also {
+                            dbCommitted = true
+                        }
+                    },
+                    postRestoreInsideFence = { runPostRestoreCleanup() },
+                )
+            } else {
+                layer.backupRestoreUseCase.restoreSnapshot(snapshot = decoded.snapshot).also {
+                    dbCommitted = true
+                    runPostRestoreCleanup()
+                }
+            }
+        } finally {
+            if (dbCommitted && !postCleanupCompleted) {
+                layer.capturePipelineUseCase.clearInMemoryDedupCaches()
+                runSuspendCatching { draftStorage.clear() }
+                runSuspendCatching { onPartialCleanupNotice(RESTORE_PARTIAL_CLEANUP_MESSAGE) }
+            }
         }
-        return "恢复完成：${summary.transactionCount} 笔账单、${summary.accountCount} 个账户"
+        return if (cleanupFailures.isNotEmpty()) {
+            onPartialCleanupNotice(RESTORE_PARTIAL_CLEANUP_MESSAGE)
+            RESTORE_PARTIAL_CLEANUP_MESSAGE
+        } else {
+            "恢复完成：${summary.transactionCount} 笔账单、${summary.accountCount} 个账户"
+        }
     }
 
     /** Clears stale in-memory entry draft and active Home filters once full restore commits. */
