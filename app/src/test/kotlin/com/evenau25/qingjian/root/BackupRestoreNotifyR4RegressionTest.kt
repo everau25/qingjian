@@ -152,11 +152,12 @@ class BackupRestoreNotifyR4RegressionTest {
         creationTime: Long,
         postTime: Long,
         lines: List<String>,
+        tag: String = "null",
     ): String {
         val formattedLines = lines.joinToString(", ") { "String ($it)" }
         return """
             Notification List:
-              NotificationRecord(0x0001: pkg=$ABC_PKG user=UserHandle{0} id=$id tag=null key=0|$ABC_PKG|$id|null|10001)
+              NotificationRecord(0x0001: pkg=$ABC_PKG user=UserHandle{0} id=$id tag=$tag key=0|$ABC_PKG|$id|$tag|10001)
                 mCreationTimeMs=$creationTime
                 postTime=$postTime
                 extras={
@@ -164,6 +165,45 @@ class BackupRestoreNotifyR4RegressionTest {
                   android.textLines=CharSequence[] ([$formattedLines])
                 }
         """.trimIndent()
+    }
+
+    private fun sameIdMixedAndReminderDump(
+        id: Int,
+        oldCreationTime: Long,
+        mixedPostTime: Long,
+        mixedLines: List<String>,
+        reminderTime: Long,
+        reminderFirst: Boolean,
+    ): String {
+        val formattedLines = mixedLines.joinToString(", ") { "String ($it)" }
+        val reminderBlock = """
+              NotificationRecord(0x0002: pkg=$ABC_PKG user=UserHandle{0} id=$id tag=repay_remind key=0|$ABC_PKG|$id|repay_remind|10001)
+                mCreationTimeMs=$reminderTime
+                postTime=$reminderTime
+                extras={
+                  android.title=String (中国农业银行)
+                  android.text=String (温馨提示：您的农行信用卡本期账单到期还款日临近，请按时还款)
+                }
+        """.trimIndent()
+        val mixedBlock = """
+              NotificationRecord(0x0001: pkg=$ABC_PKG user=UserHandle{0} id=$id tag=null key=0|$ABC_PKG|$id|null|10001)
+                mCreationTimeMs=$oldCreationTime
+                postTime=$mixedPostTime
+                extras={
+                  android.title=String (中国农业银行)
+                  android.textLines=CharSequence[] ([$formattedLines])
+                }
+        """.trimIndent()
+        return buildString {
+            appendLine("Notification List:")
+            if (reminderFirst) {
+                appendLine(reminderBlock)
+                appendLine(mixedBlock)
+            } else {
+                appendLine(mixedBlock)
+                appendLine(reminderBlock)
+            }
+        }.trimEnd()
     }
 
     private fun singleAbcDump(
@@ -953,5 +993,288 @@ class BackupRestoreNotifyR4RegressionTest {
             layer.transactionRepository.getAll() shouldHaveSize 3
             layer.accountRepository.getByUid("a-abc").shouldNotBeNull().balanceCents shouldBe 97_150L
         }
+    }
+
+    @Test
+    fun `P0-1 R5 partial-commit interruption before line B never auto-posts B while completed B control auto-posts only C`() {
+        val boundaryT = BASE_NOW_MS
+        val oldTs = boundaryT - 5_000L
+        val preRestoreTs = boundaryT - 200L
+        val postRestoreTs = boundaryT + 100L
+        val laterPostTs = boundaryT + 5_000L
+        val lineA = "您尾号4321借记卡支出15.00元"
+        val lineB = "您尾号4321借记卡支出19.25元"
+        val lineC = "您尾号4321借记卡支出28.50元"
+        val lineD = "您尾号4321借记卡支出12.00元"
+
+        fun runCase(interruptBeforeB: Boolean) {
+            val watcherRef = AtomicReference<RootBankNotificationWatcher?>(null)
+            val clock = StepClock(preRestoreTs)
+            val bReached = CompletableDeferred<Unit>()
+            val armInterruptBeforeB = AtomicBoolean(interruptBeforeB)
+            val seedingEntered = CompletableDeferred<Unit>()
+            val releaseSeeding = CompletableDeferred<Unit>()
+            val armSeedingBarrier = AtomicBoolean(false)
+
+            val dumpText = AtomicReference(foldedAbcDump(500, oldTs, preRestoreTs, listOf(lineA, lineB)))
+            val coordinator = RestoreCaptureCoordinator(
+                onPauseAndDrainProducers = {
+                    watcherRef.get()?.pauseAndDrainForRestore()
+                    if (!interruptBeforeB) {
+                        // Control case: same T-200ms event re-delivered after B already committed must not over-taint.
+                        watcherRef.get()?.onNotificationEvent(
+                            RootNotificationEvent(0, ABC_PKG, 500, eventEpochMs = preRestoreTs),
+                        )
+                    }
+                },
+                onRestoreSucceededNotifications = { floorMs ->
+                    armSeedingBarrier.set(true)
+                    watcherRef.get()?.resumeAfterRestoreSuccess(floorMs)
+                },
+                onRestoreFailedNotifications = { watcherRef.get()?.resumeAfterRestoreFailure() },
+                nowWallMs = { boundaryT },
+            )
+
+            withRealLayer(generationPort = coordinator, clock = clock) { scope, layer ->
+                val backup = seedTwoTxnLedgerAndExportBackup(layer)
+                val processor = buildProcessor(layer, scope, clock, coordinator)
+                val shell = object : ShellRunner {
+                    override suspend fun run(command: String, timeoutMs: Long): RootCommandResult {
+                        if (armSeedingBarrier.compareAndSet(true, false)) {
+                            seedingEntered.complete(Unit)
+                            releaseSeeding.await()
+                        }
+                        return RootCommandResult(0, dumpText.get(), "")
+                    }
+                }
+                val watcher = RootBankNotificationWatcher(
+                    settingsProvider = ::testSettings,
+                    diagnostics = CaptureDiagnosticSink.NoOp,
+                    manualDebugRecorderProvider = { null },
+                    scope = scope,
+                    shouldStayActive = { true },
+                    ingestNotification = { parsed, allowed ->
+                        if (parsed.amountCents == 1925L && armInterruptBeforeB.compareAndSet(true, false)) {
+                            bReached.complete(Unit)
+                            CompletableDeferred<Unit>().await()
+                        }
+                        processor.processBankNotification(parsed, allowed, coordinator.currentGeneration())
+                    },
+                    shell = shell,
+                    nowWallMs = clock::nowMillis,
+                    debounceMs = 0L,
+                    isDatabaseAvailable = { true },
+                    isCapturePaused = coordinator::isCapturePaused,
+                    captureGeneration = coordinator::currentGeneration,
+                )
+                watcherRef.set(watcher)
+
+                // At T-200ms, [A, B] arrives with eventEpochMs = postTime = T-200ms.
+                watcher.onNotificationEvent(RootNotificationEvent(0, ABC_PKG, 500, eventEpochMs = preRestoreTs))
+                if (interruptBeforeB) {
+                    // Wait until A has committed and B is suspended right before booking.
+                    withTimeout(3_000L) { bReached.await() }
+                    layer.transactionRepository.getAll() shouldHaveSize 3
+                } else {
+                    // Control case: let BOTH A and B finish committing before restore starts.
+                    withTimeout(3_000L) {
+                        while (layer.transactionRepository.getAll().size < 4) delay(20L)
+                    }
+                    delay(100L)
+                }
+
+                // Restore commits at T; pause interrupts B in the fault case.
+                clock.advanceMs(200L)
+                val restoreJob = scope.async(Dispatchers.IO) {
+                    DataBackupImportActions.restoreBackup(data = layer, decoded = backup, restoreCoordinator = coordinator)
+                }
+                withTimeout(3_000L) { seedingEntered.await() }
+
+                // At T+100ms, shade updates to [A, B, C] before seeding completes.
+                clock.advanceMs(100L)
+                dumpText.set(foldedAbcDump(500, oldTs, postRestoreTs, listOf(lineA, lineB, lineC)))
+                releaseSeeding.complete(Unit)
+                restoreJob.await()
+
+                // Wait for automatic post-restore rescan (NO manual inspect trigger!).
+                withTimeout(3_000L) {
+                    while (layer.transactionRepository.getAll().none { it.amountCents == 2850L }) delay(20L)
+                }
+                delay(150L)
+
+                val txsAfterRestore = layer.transactionRepository.getAll()
+                val balanceAfterRestore = layer.accountRepository.getByUid("a-abc").shouldNotBeNull().balanceCents
+                txsAfterRestore.none { it.amountCents == 1500L }.shouldBeTrue()
+                txsAfterRestore.none { it.amountCents == 1925L && it.reviewState == TransactionReviewState.POSTED }.shouldBeTrue()
+
+                if (interruptBeforeB) {
+                    balanceAfterRestore shouldBeGreaterThanOrEqual 97_150L
+                    (balanceAfterRestore == 95_225L).shouldBeFalse()
+                    txsAfterRestore.single { it.amountCents == 1925L }.reviewState shouldBe TransactionReviewState.REVIEW
+
+                    // Later post-T update [A, B, C, D=12.00] MUST still auto-post D once.
+                    clock.advanceMs(4_900L)
+                    dumpText.set(foldedAbcDump(500, oldTs, laterPostTs, listOf(lineA, lineB, lineC, lineD)))
+                    watcher.onNotificationEvent(RootNotificationEvent(0, ABC_PKG, 500, eventEpochMs = laterPostTs))
+                    withTimeout(3_000L) {
+                        while (layer.transactionRepository.getAll().none { it.amountCents == 1200L }) delay(20L)
+                    }
+                    val dTxs = layer.transactionRepository.getAll().filter { it.amountCents == 1200L }
+                    dTxs shouldHaveSize 1
+                    dTxs.single().reviewState shouldBe TransactionReviewState.POSTED
+                } else {
+                    txsAfterRestore shouldHaveSize 3
+                    txsAfterRestore.none { it.amountCents == 1925L }.shouldBeTrue()
+                    txsAfterRestore.single { it.amountCents == 2850L }.reviewState shouldBe TransactionReviewState.POSTED
+                    balanceAfterRestore shouldBe 97_150L
+                }
+            }
+        }
+
+        runCase(interruptBeforeB = true)
+        runCase(interruptBeforeB = false)
+    }
+
+    @Test
+    fun `P0-1 R5 same-id different-tag post-restore reminder never clears old-tag taint in either scan order`() {
+        val boundaryT = BASE_NOW_MS
+        val oldTs = boundaryT - 5_000L
+        val pausedPreRestoreTs = boundaryT - 200L
+        val reminderPostTs = boundaryT + 50L
+        val mixedPostTs = boundaryT + 100L
+        val laterPostTs = boundaryT + 5_000L
+        val lineA = "您尾号4321借记卡支出15.00元"
+        val lineB = "您尾号4321借记卡支出19.25元"
+        val lineC = "您尾号4321借记卡支出28.50元"
+        val lineD = "您尾号4321借记卡支出12.00元"
+
+        fun runOrder(reminderFirst: Boolean): Pair<Long, Map<Long, TransactionReviewState>> {
+            val watcherRef = AtomicReference<RootBankNotificationWatcher?>(null)
+            val clock = StepClock(boundaryT)
+            val seedingEntered = CompletableDeferred<Unit>()
+            val releaseSeeding = CompletableDeferred<Unit>()
+            val armSeedingBarrier = AtomicBoolean(false)
+
+            val dumpText = AtomicReference(foldedAbcDump(500, oldTs, oldTs, listOf(lineA)))
+            val coordinator = RestoreCaptureCoordinator(
+                onPauseAndDrainProducers = {
+                    watcherRef.get()?.pauseAndDrainForRestore()
+                    dumpText.set(foldedAbcDump(500, oldTs, pausedPreRestoreTs, listOf(lineA, lineB)))
+                    watcherRef.get()?.onNotificationEvent(
+                        RootNotificationEvent(0, ABC_PKG, 500, eventEpochMs = pausedPreRestoreTs),
+                    )
+                },
+                onRestoreSucceededNotifications = { floorMs ->
+                    armSeedingBarrier.set(true)
+                    watcherRef.get()?.resumeAfterRestoreSuccess(floorMs)
+                },
+                onRestoreFailedNotifications = { watcherRef.get()?.resumeAfterRestoreFailure() },
+                nowWallMs = clock::nowMillis,
+            )
+
+            var outcomeBalance = -1L
+            var outcomeStates: Map<Long, TransactionReviewState> = emptyMap()
+            withRealLayer(generationPort = coordinator, clock = clock) { scope, layer ->
+                val backup = seedTwoTxnLedgerAndExportBackup(layer)
+                val processor = buildProcessor(layer, scope, clock, coordinator)
+                val shell = object : ShellRunner {
+                    override suspend fun run(command: String, timeoutMs: Long): RootCommandResult {
+                        if (armSeedingBarrier.compareAndSet(true, false)) {
+                            seedingEntered.complete(Unit)
+                            releaseSeeding.await()
+                        }
+                        return RootCommandResult(0, dumpText.get(), "")
+                    }
+                }
+                val watcher = RootBankNotificationWatcher(
+                    settingsProvider = ::testSettings,
+                    diagnostics = CaptureDiagnosticSink.NoOp,
+                    manualDebugRecorderProvider = { null },
+                    scope = scope,
+                    shouldStayActive = { true },
+                    ingestNotification = { parsed, allowed ->
+                        processor.processBankNotification(parsed, allowed, coordinator.currentGeneration())
+                    },
+                    shell = shell,
+                    nowWallMs = clock::nowMillis,
+                    debounceMs = 0L,
+                    isDatabaseAvailable = { true },
+                    isCapturePaused = coordinator::isCapturePaused,
+                    captureGeneration = coordinator::currentGeneration,
+                )
+                watcherRef.set(watcher)
+
+                // Pre-restore: known [A=15.00] on id=500, tag=null.
+                watcher.inspectPackageNotifications(ABC_PKG)
+                layer.transactionRepository.getAll() shouldHaveSize 3
+
+                val restoreJob = scope.async(Dispatchers.IO) {
+                    DataBackupImportActions.restoreBackup(data = layer, decoded = backup, restoreCoordinator = coordinator)
+                }
+                withTimeout(3_000L) { seedingEntered.await() }
+
+                // Post-restore rescan delivers same-ID 500 different-tag newly created reminder + mixed [A, B, C].
+                clock.advanceMs(100L)
+                dumpText.set(
+                    sameIdMixedAndReminderDump(
+                        id = 500,
+                        oldCreationTime = oldTs,
+                        mixedPostTime = mixedPostTs,
+                        mixedLines = listOf(lineA, lineB, lineC),
+                        reminderTime = reminderPostTs,
+                        reminderFirst = reminderFirst,
+                    ),
+                )
+                releaseSeeding.complete(Unit)
+                restoreJob.await()
+
+                withTimeout(3_000L) {
+                    while (layer.transactionRepository.getAll().none { it.amountCents == 2850L }) delay(20L)
+                }
+                delay(150L)
+
+                val txsAfterRestore = layer.transactionRepository.getAll()
+                val balanceAfterRestore = layer.accountRepository.getByUid("a-abc").shouldNotBeNull().balanceCents
+                txsAfterRestore.none { it.amountCents == 1500L }.shouldBeTrue()
+                txsAfterRestore.none { it.amountCents == 1925L && it.reviewState == TransactionReviewState.POSTED }.shouldBeTrue()
+                balanceAfterRestore shouldBeGreaterThanOrEqual 97_150L
+                (balanceAfterRestore == 95_225L).shouldBeFalse()
+
+                outcomeBalance = balanceAfterRestore
+                outcomeStates = txsAfterRestore
+                    .filter { it.amountCents == 1925L || it.amountCents == 2850L }
+                    .associate { it.amountCents to it.reviewState }
+
+                // Subsequent post-T line D=12.00 on mixed record MUST still auto-post once as POSTED.
+                clock.advanceMs(4_900L)
+                dumpText.set(
+                    sameIdMixedAndReminderDump(
+                        id = 500,
+                        oldCreationTime = oldTs,
+                        mixedPostTime = laterPostTs,
+                        mixedLines = listOf(lineA, lineB, lineC, lineD),
+                        reminderTime = reminderPostTs,
+                        reminderFirst = reminderFirst,
+                    ),
+                )
+                watcher.onNotificationEvent(RootNotificationEvent(0, ABC_PKG, 500, eventEpochMs = laterPostTs))
+                withTimeout(3_000L) {
+                    while (layer.transactionRepository.getAll().none { it.amountCents == 1200L }) delay(20L)
+                }
+                val dTxs = layer.transactionRepository.getAll().filter { it.amountCents == 1200L }
+                dTxs shouldHaveSize 1
+                dTxs.single().reviewState shouldBe TransactionReviewState.POSTED
+            }
+            return outcomeBalance to outcomeStates
+        }
+
+        val reminderFirstResult = runOrder(reminderFirst = true)
+        val mixedFirstResult = runOrder(reminderFirst = false)
+        reminderFirstResult shouldBe mixedFirstResult
+        reminderFirstResult.first shouldBe 100_000L
+        reminderFirstResult.second shouldBe mapOf(
+            1925L to TransactionReviewState.REVIEW,
+            2850L to TransactionReviewState.REVIEW,
+        )
     }
 }

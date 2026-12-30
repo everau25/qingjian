@@ -142,14 +142,14 @@ class RestoreCaptureCoordinator(
                     runSuspendCatching { onRestoreSucceededNotifications(restoreFloorMs) }
                     runSuspendCatching { onFenceReleased(true) }
                 } else {
-                    if (preRestoreTaskIds == null) {
-                        preRestoreTaskIds = runSuspendCatching { onSnapshotInterruptedTaskIds() }.getOrNull()
-                    }
+                    val rollbackCandidates = preRestoreTaskIds
+                        ?: runSuspendCatching { onSnapshotInterruptedTaskIds() }.getOrNull()
+                        ?: emptySet()
                     paused.set(false)
                     runSuspendCatching {
                         val rollbackWithSnapshot = onRollbackRestoreStateWithSnapshot
                         if (rollbackWithSnapshot != null) {
-                            rollbackWithSnapshot(preRestoreTaskIds)
+                            rollbackWithSnapshot(rollbackCandidates)
                         } else {
                             onRollbackRestoreState()
                         }

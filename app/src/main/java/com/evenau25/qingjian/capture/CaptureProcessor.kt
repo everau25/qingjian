@@ -316,7 +316,7 @@ class CaptureProcessor(
                 onStateChanged()
                 CaptureProcessOutcome.Ignored
             }
-            OverlayClaimDecision.ReCheckCommitted -> replayFollowUp(followUp, parentSaved = false, allowAttach = false)
+            OverlayClaimDecision.ReCheckCommitted -> replayFollowUp(followUp, parentSaved = false, allowAttach = false, commitOnDisplayFailure = commitOnDisplayFailure)
         }
     }
 
@@ -334,7 +334,7 @@ class CaptureProcessor(
             taskId = taskId ?: 0L, candidate = candidate, countdownSec = countdownSec,
             onCommit = { overrides ->
                 if (!settled.compareAndSet(false, true)) return@showPendingOverlayWithFullEdit
-                launchOverlaySettlement(validTaskId, isCommit = true, decisionMeta = decisionMeta, pendingToken = pendingToken) {
+                launchOverlaySettlement(validTaskId, isCommit = true, decisionMeta = decisionMeta, pendingToken = pendingToken, commitOnDisplayFailure = commitOnDisplayFailure) {
                     val committed = commitAndFinalize(validTaskId, candidate, overrides, decisionMeta, notifyStateChanged = false)
                     val followUps = pendingToken?.let { tok ->
                         if (committed is CaptureIngestResult.Saved || committed is CaptureIngestResult.DuplicateSkipped) {
@@ -343,24 +343,24 @@ class CaptureProcessor(
                             pendingOverlayDedup.finishFailedCommit(tok)
                         }
                     }.orEmpty()
-                    followUps.forEach { replayFollowUp(it, parentSaved = committed is CaptureIngestResult.Saved, allowAttach = false) }
+                    followUps.forEach { replayFollowUp(it, parentSaved = committed is CaptureIngestResult.Saved, allowAttach = false, commitOnDisplayFailure = commitOnDisplayFailure) }
                 }
             },
             onDismiss = {
                 if (!settled.compareAndSet(false, true)) return@showPendingOverlayWithFullEdit
-                launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = pendingToken) {
+                launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = pendingToken, commitOnDisplayFailure = commitOnDisplayFailure) {
                     ledger.dismissCandidate(candidate.eventKey, candidate.capture.receivedAt, candidate.captureGeneration)
                     validTaskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, "已忽略，未记账", decisionJson = decisionMeta) }
                     feedback.showTerminalNotice("已忽略，未记账")
-                    settleFollowUps(pendingToken?.let { pendingOverlayDedup.finishDismissed(it, nowMs()) }, dismissedByUser = true)
+                    settleFollowUps(pendingToken?.let { pendingOverlayDedup.finishDismissed(it, nowMs()) }, dismissedByUser = true, commitOnDisplayFailure = commitOnDisplayFailure)
                 }
             },
             onProgrammaticDismiss = {
                 if (!settled.compareAndSet(false, true)) return@showPendingOverlayWithFullEdit
-                launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = pendingToken) {
+                launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = pendingToken, commitOnDisplayFailure = commitOnDisplayFailure) {
                     validTaskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, "已关闭悬浮确认卡", decisionJson = decisionMeta) }
                     val stranded = pendingToken?.let { pendingOverlayDedup.finishProgrammaticDismiss(it) }.orEmpty()
-                    stranded.forEach { replayFollowUp(it, parentSaved = false, allowAttach = false) }
+                    stranded.forEach { replayFollowUp(it, parentSaved = false, allowAttach = false, commitOnDisplayFailure = commitOnDisplayFailure) }
                 }
             },
             onRequestFullEdit = { overrides ->
@@ -369,7 +369,7 @@ class CaptureProcessor(
                     fullEditHandoff, pendingOverlayDedup, pendingToken, candidate, overrides,
                     validTaskId, decisionMeta, nowMs,
                 ) {
-                    launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = null) {
+                    launchOverlaySettlement(validTaskId, isCommit = false, decisionMeta = decisionMeta, pendingToken = null, commitOnDisplayFailure = commitOnDisplayFailure) {
                         validTaskId?.let { tasks.markTerminal(it, RecognitionTaskStatus.DISMISSED, "已转入完整编辑", decisionJson = decisionMeta) }
                     }
                 }
@@ -400,10 +400,12 @@ class CaptureProcessor(
         launchExpiredHandoffsFallback(runtimeScope, expired, ::replayDeferredFollowUp, onStateChanged)
     }
 
-    private suspend fun settleFollowUps(followUps: List<DeferredOverlayFollowUp>?, dismissedByUser: Boolean) {
+    private suspend fun settleFollowUps(
+        followUps: List<DeferredOverlayFollowUp>?, dismissedByUser: Boolean, commitOnDisplayFailure: Boolean = true,
+    ) {
         if (followUps.isNullOrEmpty()) return
         pendingOverlayDedup.settleAfterDismissOrHandoff(followUps, dismissedByUser, ledger, tasks) {
-            replayFollowUp(it, parentSaved = false, allowAttach = true)
+            replayFollowUp(it, parentSaved = false, allowAttach = true, commitOnDisplayFailure = commitOnDisplayFailure)
         }
     }
 
@@ -416,7 +418,8 @@ class CaptureProcessor(
     ) { cand -> handleReadyCandidate(fu.taskId, cand, fu.decisionMeta, fu.requireReview, allowPendingDedup = allowAttach, commitOnDisplayFailure = commitOnDisplayFailure) }
 
     private fun launchOverlaySettlement(
-        taskId: Long?, isCommit: Boolean, decisionMeta: String, pendingToken: Long? = null, action: suspend () -> Unit,
+        taskId: Long?, isCommit: Boolean, decisionMeta: String, pendingToken: Long? = null,
+        commitOnDisplayFailure: Boolean = true, action: suspend () -> Unit,
     ) {
         val job = runtimeScope.launch(Dispatchers.IO) {
             try {
@@ -436,7 +439,7 @@ class CaptureProcessor(
                             buildJsonObject { put("errorType", error.javaClass.simpleName) }.toString(),
                         )
                     }
-                    stranded.forEach { fu -> CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, parentSaved = false, allowAttach = false) } }
+                    stranded.forEach { fu -> CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, parentSaved = false, allowAttach = false, commitOnDisplayFailure = commitOnDisplayFailure) } }
                 }
             } finally {
                 try { onStateChanged() } catch (_: Exception) { }

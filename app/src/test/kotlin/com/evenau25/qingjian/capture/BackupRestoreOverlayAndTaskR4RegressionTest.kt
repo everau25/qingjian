@@ -10,6 +10,7 @@ import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Resources
+import android.database.sqlite.SQLiteDatabaseLockedException
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -397,6 +398,7 @@ class BackupRestoreOverlayAndTaskR4RegressionTest {
     private fun createProxyWindowManager(
         mountedViews: CopyOnWriteArrayList<View>,
         throwOnAddView: AtomicBoolean,
+        addViewFailureCount: AtomicInteger = AtomicInteger(0),
     ): WindowManager {
         val baseContext: Context = ApplicationProvider.getApplicationContext()
         val realWm = baseContext.getSystemService(WindowManager::class.java)
@@ -407,6 +409,7 @@ class BackupRestoreOverlayAndTaskR4RegressionTest {
         ) { _, method, args ->
             if (method.name == "addView") {
                 if (throwOnAddView.get()) {
+                    addViewFailureCount.incrementAndGet()
                     throw WindowManager.BadTokenException("synthetic rollback mount failure")
                 }
                 val added = args?.firstOrNull() as? View
@@ -935,6 +938,174 @@ class BackupRestoreOverlayAndTaskR4RegressionTest {
     }
 
     @Test
+    fun `P0-3 confirming re-shown primary card after rollback never auto-commits replayed standalone CMB debit on BadTokenException`() {
+        val clock = TestClock(BASE_NOW_MS)
+        val dedup = PendingOverlayDedupCoordinator()
+        val mountedViews = CopyOnWriteArrayList<View>()
+        val throwOnAddView = AtomicBoolean(false)
+        val addViewFailureCount = AtomicInteger(0)
+        val controllerRef = AtomicReference<OverlayFeedbackController?>(null)
+        val layerRef = AtomicReference<QingJianDataLayer?>(null)
+        val countingLedgerRef = AtomicReference<CountingCommitLedgerPort?>(null)
+        val scopeRef = AtomicReference<CoroutineScope?>(null)
+        val coordinatorRef = AtomicReference<RestoreCaptureCoordinator?>(null)
+
+        fun processorForController(): CaptureProcessor {
+            val layer = layerRef.get() ?: error("layer not bound")
+            val ledger = countingLedgerRef.get() ?: error("ledger not bound")
+            val scope = scopeRef.get() ?: error("scope not bound")
+            val coordinator = coordinatorRef.get() ?: error("coordinator not bound")
+            val controller = controllerRef.get() ?: error("controller not bound")
+            return buildProcessor(
+                ledger = ledger,
+                layer = layer,
+                scope = scope,
+                clock = clock,
+                coordinator = coordinator,
+                feedback = controller,
+                dedup = dedup,
+                settings = { testSettings(overlayEnabled = true, countdownSec = 0) },
+                ocrBackend = object : RecognitionBackend {
+                    override suspend fun recognize(
+                        image: ByteArray, onPrepared: (ByteArray) -> Unit, stillAllowed: () -> Boolean,
+                        livePaymentAt: Long?, expenseOnly: Boolean, origin: String,
+                    ): RecognitionResult = RecognitionResult(
+                        rawText = "微信支付\n支付成功\n¥28.50\n瑞幸咖啡",
+                        bill = ParsedBill(2850L, Direction.EXPENSE, "瑞幸咖啡", "餐饮美食", clock.nowMillis(), null, true, "ok", true),
+                    )
+                },
+            )
+        }
+
+        val coordinator = RestoreCaptureCoordinator(
+            onSuspendOverlaysForRestore = {
+                controllerRef.get()?.suspendAllForRestore()
+                dedup.stashForRestore()
+            },
+            onCommitRestoreState = {
+                dedup.discardRestoreStash()
+                controllerRef.get()?.discardAllForRestore()
+            },
+            onRollbackRestoreState = {
+                val restoredIds = processorForController().restoreStashedOverlaysAfterRollback()
+                layerRef.get()?.recognitionTaskPort?.recoverInterruptedAfterRestoreRollback(restoredIds)
+            },
+            nowWallMs = clock::nowMillis,
+        )
+        coordinatorRef.set(coordinator)
+
+        ShadowSettings.setCanDrawOverlays(true)
+        try {
+            withRealLayer(
+                generationPort = coordinator,
+                clock = clock,
+                runContext = EmptyCoroutineContext,
+            ) { scope, _, _, layer ->
+                layerRef.set(layer)
+                scopeRef.set(scope)
+                seedTwoTxnLedger(layer)
+                val countingLedger = CountingCommitLedgerPort(layer.capturePipelineUseCase)
+                countingLedgerRef.set(countingLedger)
+
+                val proxyWm = createProxyWindowManager(mountedViews, throwOnAddView, addViewFailureCount)
+                val overlayContext = createOverlayContext { proxyWm }
+                val controller = OverlayFeedbackController(
+                    context = overlayContext,
+                    scope = scope,
+                    liveUpdate = RecognitionLiveUpdate(overlayContext),
+                    themeModeProvider = { ThemeMode.LIGHT },
+                    feedbackStyleProvider = { FeedbackStyle.OVERLAY_ONLY },
+                    categoriesProvider = { emptyList() },
+                    accountsProvider = { emptyList() },
+                    onOpenFullEdit = { _, _ -> },
+                )
+                controllerRef.set(controller)
+
+                val processor = processorForController()
+
+                // 1. Mount 0s manual WeChat OCR main card (28.50).
+                val taskId = layer.recognitionTaskPort.create(Source.OCR, ORIGIN_WECHAT, false, "wx-p03-r5-main", clock.nowMillis())
+                layer.recognitionTaskPort.markQueued(taskId, byteArrayOf(1, 2, 3)).shouldBeTrue()
+                processor.processPrepared(
+                    image = byteArrayOf(1, 2, 3),
+                    task = QueuedTaskDescriptor(taskId, Source.OCR, ORIGIN_WECHAT, false, "wx-p03-r5-main", clock.nowMillis(), clock.nowMillis()),
+                    expectedGeneration = coordinator.currentGeneration(),
+                    allowed = { true },
+                ).shouldBeInstanceOf<CaptureProcessOutcome.PendingOverlay>()
+                awaitMainAndIoCondition { mountedViews.size == 1 }
+
+                // 2. Attach ABC 4321 same-payment evidence + CMB 1234 standalone 28.50 debit.
+                processor.processBankNotification(
+                    ParsedBankNotification(
+                        packageName = ABC_PKG, bankId = "bank_abc", bankName = "中国农业银行", channelKey = "abc",
+                        cardTail = "4321", cardKind = BankCardKind.DEBIT, direction = Direction.EXPENSE,
+                        amountCents = 2850L, merchant = "农业银行消费", occurredAtMs = clock.nowMillis(),
+                        timeExplicit = true, eventIdentity = "abc-p03-r5-same", rawTitle = "农业银行",
+                        rawBody = "您尾号4321借记卡支出28.50元",
+                    ),
+                    expectedGeneration = coordinator.currentGeneration(),
+                )
+                processor.processBankNotification(
+                    ParsedBankNotification(
+                        packageName = CMB_PKG, bankId = "bank_cmb", bankName = "招商银行", channelKey = "cmb",
+                        cardTail = "1234", cardKind = BankCardKind.DEBIT, direction = Direction.EXPENSE,
+                        amountCents = 2850L, merchant = "招商银行消费", occurredAtMs = clock.nowMillis(),
+                        timeExplicit = true, eventIdentity = "cmb-p03-r5-second", rawTitle = "招商银行",
+                        rawBody = "您尾号1234借记卡消费28.50元",
+                    ),
+                    expectedGeneration = coordinator.currentGeneration(),
+                )
+
+                // 3. Pre-commit rollback re-shows main card cleanly.
+                mountedViews.clear()
+                shouldThrow<IllegalStateException> {
+                    coordinator.runFencedRestore(
+                        restoreDb = { throw IllegalStateException("synthetic pre-commit rollback for P0-3 R5") },
+                    )
+                }
+                awaitMainAndIoCondition { mountedViews.size == 1 }
+
+                // 4. Inject BadTokenException for replayed CMB card and click ONLY main card "立即保存".
+                throwOnAddView.set(true)
+                val primarySaveBtn = findTextViewByText(mountedViews[0], "立即保存").shouldNotBeNull()
+                primarySaveBtn.performClick()
+
+                awaitMainAndIoCondition {
+                    layer.transactionRepository.getAll().size >= 3 && addViewFailureCount.get() >= 1
+                }
+                pumpMainAndIoFor(400L)
+
+                // 5. ONLY ABC is deducted by 28.50 (971.50); CMB stays 500.00 and remains pending!
+                mountedViews shouldHaveSize 1
+                countingLedger.commitCalls.get() shouldBe 1
+                layer.transactionRepository.getAll() shouldHaveSize 3
+                layer.accountRepository.getByUid("a-abc").shouldNotBeNull().balanceCents shouldBe 97_150L
+                layer.accountRepository.getByUid("a-cmb").shouldNotBeNull().balanceCents shouldBe 50_000L
+                layer.capturePipelineUseCase.hasCaptureEvent("cmb-p03-r5-second").shouldBeFalse()
+
+                // 6. Restoring WindowManager and re-showing proves the standalone CMB debit stayed pending.
+                throwOnAddView.set(false)
+                mountedViews.clear()
+                shouldThrow<IllegalStateException> {
+                    coordinator.runFencedRestore(
+                        restoreDb = { throw IllegalStateException("retry re-show pending standalone CMB card") },
+                    )
+                }
+                awaitMainAndIoCondition { mountedViews.size == 1 }
+                val cmbSaveBtn = findTextViewByText(mountedViews[0], "立即保存").shouldNotBeNull()
+                cmbSaveBtn.performClick()
+
+                awaitMainAndIoCondition { layer.transactionRepository.getAll().size == 4 }
+                layer.accountRepository.getByUid("a-abc").shouldNotBeNull().balanceCents shouldBe 97_150L
+                layer.accountRepository.getByUid("a-cmb").shouldNotBeNull().balanceCents shouldBe 47_150L
+                layer.capturePipelineUseCase.hasCaptureEvent("cmb-p03-r5-second").shouldBeTrue()
+            }
+        } finally {
+            ShadowSettings.setCanDrawOverlays(true)
+        }
+    }
+
+    @Test
     fun `P0-3 OverlayPresentationController respects canCommitOnDisplayFailure false on ShowFailed`() {
         data class Req(val id: String, val commitOnFail: Boolean)
         val controller = OverlayPresentationController<Req>(
@@ -1165,6 +1336,76 @@ class BackupRestoreOverlayAndTaskR4RegressionTest {
             markQueuedOk.shouldBeTrue()
             layer.recognitionTaskPort.getRecent(10).first { it.id == newTaskId }.status shouldBe RecognitionTaskStatus.QUEUED
             fileStorage.exists(newTaskId).shouldBeTrue()
+        }
+    }
+
+    @Test
+    fun `P1-1 double SQLiteDatabaseLockedException in snapshot fails safe to emptySet so post-unpause CAPTURING task survives`() {
+        val clock = TestClock(BASE_NOW_MS)
+        val layerRef = AtomicReference<QingJianDataLayer?>(null)
+        val coordinatorRef = AtomicReference<RestoreCaptureCoordinator?>(null)
+        val liveTasksPort = LiveRecognitionTaskPort {
+            layerRef.get()?.recognitionTaskPort ?: error("layer not bound")
+        }
+        val snapshotAttempts = AtomicInteger(0)
+        val observedCandidatesRef = AtomicReference<Set<Long>?>(null)
+        val rollbackObservedUnpaused = CompletableDeferred<Unit>()
+        val newTaskCreated = CompletableDeferred<Long>()
+        val rollbackSweepDone = CompletableDeferred<Unit>()
+
+        val coordinator = RestoreCaptureCoordinator(
+            onSnapshotInterruptedTaskIds = {
+                val attempt = snapshotAttempts.incrementAndGet()
+                throw SQLiteDatabaseLockedException("synthetic db lock on snapshot attempt #$attempt")
+            },
+            onRollbackRestoreStateWithSnapshot = { candidateTaskIds ->
+                try {
+                    coordinatorRef.get().shouldNotBeNull().isCapturePaused().shouldBeFalse()
+                    observedCandidatesRef.set(candidateTaskIds)
+                    rollbackObservedUnpaused.complete(Unit)
+                    withTimeout(3_000L) { newTaskCreated.await() }
+                    liveTasksPort.recoverInterruptedAfterRestoreRollback(
+                        activeRestoredTaskIds = emptySet(),
+                        candidateTaskIds = candidateTaskIds,
+                    )
+                } finally {
+                    rollbackObservedUnpaused.complete(Unit)
+                    rollbackSweepDone.complete(Unit)
+                }
+            },
+            nowWallMs = clock::nowMillis,
+        )
+        coordinatorRef.set(coordinator)
+
+        withRealLayer(generationPort = coordinator, clock = clock) { scope, _, fileStorage, layer ->
+            layerRef.set(layer)
+            seedTwoTxnLedger(layer)
+
+            val jpegBytes = byteArrayOf(7, 6, 5, 4)
+            val newProducer = scope.async(Dispatchers.IO) {
+                withTimeout(3_000L) { rollbackObservedUnpaused.await() }
+                val newTaskId = layer.recognitionTaskPort.create(
+                    Source.OCR, ORIGIN_WECHAT, false, "wx-p11-r5-double-lock-new", clock.nowMillis(),
+                )
+                newTaskCreated.complete(newTaskId)
+                withTimeout(3_000L) { rollbackSweepDone.await() }
+                val queued = layer.recognitionTaskPort.markQueued(newTaskId, jpegBytes)
+                newTaskId to queued
+            }
+
+            shouldThrow<SQLiteDatabaseLockedException> {
+                coordinator.runFencedRestore(
+                    restoreDb = { error("should never reach restoreDb") },
+                )
+            }
+
+            snapshotAttempts.get() shouldBe 2
+            val (newTaskId, markQueuedOk) = withTimeout(3_000L) { newProducer.await() }
+            markQueuedOk.shouldBeTrue()
+            observedCandidatesRef.get() shouldBe emptySet()
+            layer.recognitionTaskPort.getRecent(10).first { it.id == newTaskId }.status shouldBe RecognitionTaskStatus.QUEUED
+            fileStorage.exists(newTaskId).shouldBeTrue()
+            fileStorage.read(newTaskId)?.contentEquals(jpegBytes).shouldBe(true)
         }
     }
 }

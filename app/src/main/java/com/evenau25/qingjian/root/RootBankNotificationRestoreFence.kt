@@ -39,8 +39,13 @@ internal data class DrainedRestoreFence(
  * pause so mixed post-restore snapshots never auto-post unproven lines.
  */
 internal class PreRestoreNotificationTaintTracker(private val maxEntries: Int) {
-    private val tainted = object : LinkedHashMap<Triple<Int, String, Int>, Long>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<Int, String, Int>, Long>?): Boolean =
+    private data class TaintEntry(
+        var latestEventMs: Long,
+        val clearedRecordKeys: MutableSet<String> = HashSet(),
+    )
+
+    private val tainted = object : LinkedHashMap<Triple<Int, String, Int>, TaintEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<Int, String, Int>, TaintEntry>?): Boolean =
             size > maxEntries
     }
 
@@ -56,25 +61,38 @@ internal class PreRestoreNotificationTaintTracker(private val maxEntries: Int) {
             val newerThanTracked = prevLastPostTime == null || ev.eventTimeMs <= 0L || ev.eventTimeMs > prevLastPostTime
             if (preOrUnknown && newerThanTracked) {
                 val existing = tainted[notifKey]
-                tainted[notifKey] = if (existing == null) ev.eventTimeMs else maxOf(existing, ev.eventTimeMs)
+                if (existing == null) {
+                    tainted[notifKey] = TaintEntry(ev.eventTimeMs)
+                } else {
+                    existing.latestEventMs = maxOf(existing.latestEventMs, ev.eventTimeMs)
+                    existing.clearedRecordKeys.clear()
+                }
             }
         }
     }
 
     fun isTainted(key: ActiveNotificationKey, notificationId: Int?): Boolean =
-        tainted.keys.any { matches(key, notificationId, it) }
+        tainted.entries.any { (taintKey, entry) ->
+            matches(key, notificationId, taintKey) && key.recordKey !in entry.clearedRecordKeys
+        }
 
     fun clearForRecord(key: ActiveNotificationKey, notificationId: Int?) {
-        if (tainted.isNotEmpty()) tainted.keys.removeAll { matches(key, notificationId, it) }
+        if (tainted.isEmpty()) return
+        for ((taintKey, entry) in tainted) {
+            if (matches(key, notificationId, taintKey) && entry.clearedRecordKeys.size < MAX_CLEARED_KEYS_PER_ENTRY) {
+                entry.clearedRecordKeys.add(key.recordKey)
+            }
+        }
     }
 
     fun clearIfCovered(key: ActiveNotificationKey, notificationId: Int?, postTimeMs: Long) {
         if (tainted.isEmpty()) return
-        val it = tainted.entries.iterator()
-        while (it.hasNext()) {
-            val (taintKey, taintedEventMs) = it.next()
-            if (matches(key, notificationId, taintKey) && (taintedEventMs <= 0L || postTimeMs >= taintedEventMs)) {
-                it.remove()
+        for ((taintKey, entry) in tainted) {
+            if (matches(key, notificationId, taintKey) &&
+                (entry.latestEventMs <= 0L || postTimeMs >= entry.latestEventMs) &&
+                entry.clearedRecordKeys.size < MAX_CLEARED_KEYS_PER_ENTRY
+            ) {
+                entry.clearedRecordKeys.add(key.recordKey)
             }
         }
     }
@@ -99,6 +117,8 @@ internal class PreRestoreNotificationTaintTracker(private val maxEntries: Int) {
     }
 
     companion object {
+        private const val MAX_CLEARED_KEYS_PER_ENTRY = 64
+
         fun matches(key: ActiveNotificationKey, notificationId: Int?, taintKey: Triple<Int, String, Int>): Boolean {
             if (key.userId != taintKey.first || key.packageName != taintKey.second) return false
             if (notificationId != null) return notificationId == taintKey.third
