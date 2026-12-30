@@ -38,8 +38,8 @@ val ledgerAbi = providers.gradleProperty("ledgerAbi").getOrElse("arm64-v8a")
 require(ledgerAbi == "arm64-v8a") { "Unsupported ledger ABI: $ledgerAbi" }
 
 val appId = providers.gradleProperty("ledgerAppId").getOrElse("com.evenau25.qingjian")
-val appVersionCode = providers.gradleProperty("qingjianVersionCode").map(String::toInt).getOrElse(8)
-val appVersionName = providers.gradleProperty("qingjianVersionName").getOrElse("1.3.0")
+val appVersionCode = providers.gradleProperty("qingjianVersionCode").map(String::toInt).getOrElse(9)
+val appVersionName = providers.gradleProperty("qingjianVersionName").getOrElse("1.3.1")
 
 abstract class PrepareV6Assets : DefaultTask() {
     @get:Inject
