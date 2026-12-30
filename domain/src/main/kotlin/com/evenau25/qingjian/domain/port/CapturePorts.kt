@@ -210,12 +210,24 @@ interface RecognitionTaskPort {
     suspend fun recoverInterrupted(sessionMinTaskId: Long?)
 
     /**
+     * Snapshots all currently non-terminal task IDs under the implementation's lifecycle lock
+     * before a fenced backup restore opens DB replacement, so a subsequent rollback sweep never
+     * touches brand-new tasks created after global capture unpauses (P1-1).
+     */
+    suspend fun snapshotNonTerminalTaskIdsForRestore(): Set<Long> = emptySet()
+
+    /**
      * Recovers non-terminal tasks (`RECOGNIZING`, `PENDING_OVERLAY`, `CAPTURING`, `QUEUED`) after
      * a failed/rolled-back full backup restore without stranding zombies (R05/F03). Tasks whose
      * IDs are in [activeRestoredTaskIds] remain `PENDING_OVERLAY` because their confirmation card
-     * or attached follow-up was actively restored.
+     * or attached follow-up was actively restored. When [candidateTaskIds] is non-null, ONLY tasks
+     * present in that pre-restore snapshot are swept so newly created post-unpause tasks are never
+     * cancelled or image-deleted (P1-1).
      */
-    suspend fun recoverInterruptedAfterRestoreRollback(activeRestoredTaskIds: Set<Long> = emptySet()) {}
+    suspend fun recoverInterruptedAfterRestoreRollback(
+        activeRestoredTaskIds: Set<Long> = emptySet(),
+        candidateTaskIds: Set<Long>? = null,
+    ) {}
 }
 
 /** Three-state outcome for temporarily hiding a floating confirmation overlay before `screencap` (R08). */
@@ -312,6 +324,33 @@ interface CaptureFeedbackPort {
         onCommit = onCommit,
         onDismiss = onDismiss,
         onHandoffToFullEdit = { onRequestFullEdit(null) },
+    )
+
+    /**
+     * Policy-aware overload allowing callers (such as restore-rollback re-display) to opt out of
+     * display-failure auto-commit ([commitOnDisplayFailure] = `false`) and receive [onDisplayFailed]
+     * instead so unconfirmed manual cards remain pending without unintended DB writes (P0-3).
+     * Default implementation delegates to the 7-parameter overload so existing test fakes stay
+     * 100% source-compatible.
+     */
+    fun showPendingOverlayWithFullEdit(
+        taskId: Long,
+        candidate: PendingCaptureCandidate,
+        countdownSec: Int,
+        onCommit: (CaptureUserOverrides?) -> Unit,
+        onDismiss: () -> Unit,
+        onProgrammaticDismiss: () -> Unit,
+        onRequestFullEdit: (CaptureUserOverrides?) -> Unit,
+        commitOnDisplayFailure: Boolean,
+        onDisplayFailed: () -> Unit = {},
+    ) = showPendingOverlayWithFullEdit(
+        taskId = taskId,
+        candidate = candidate,
+        countdownSec = countdownSec,
+        onCommit = onCommit,
+        onDismiss = onDismiss,
+        onProgrammaticDismiss = onProgrammaticDismiss,
+        onRequestFullEdit = onRequestFullEdit,
     )
 
     fun showSavedFeedback(saved: CaptureIngestResult.Saved)

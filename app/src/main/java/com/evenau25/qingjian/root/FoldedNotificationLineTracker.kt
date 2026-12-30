@@ -45,6 +45,11 @@ internal data class NotificationDeltaLine(
      * explicit body timestamp should be routed to `REVIEW` rather than auto-posted blindly.
      */
     val uncertainColdHistory: Boolean,
+    /**
+     * True when an unsampled pre-restore update tainted this notification across a restore boundary,
+     * so unmatched lines lacking explicit post-restore body timestamps must never auto-post (P0-1).
+     */
+    val uncertainRestoreBoundary: Boolean = false,
 )
 
 /**
@@ -56,6 +61,7 @@ internal class NotificationDeltaPlan internal constructor(
     val key: ActiveNotificationKey,
     private val notificationId: Int?,
     private val creationTimeMs: Long,
+    private val lastPostTimeMs: Long,
     private val scanGen: Long,
     private val currentLines: List<String>,
     private val committedMask: BooleanArray,
@@ -65,7 +71,10 @@ internal class NotificationDeltaPlan internal constructor(
 ) {
     fun commitNoDeltaIfNeeded() {
         if (shouldCommitOnEmptyDelta) {
-            tracker.commitSnapshot(key, notificationId, creationTimeMs, scanGen, currentLines, committedCounts)
+            tracker.commitSnapshot(
+                key, notificationId, creationTimeMs, lastPostTimeMs, scanGen,
+                currentLines, committedCounts, clearTaint = true,
+            )
         }
     }
 
@@ -77,8 +86,14 @@ internal class NotificationDeltaPlan internal constructor(
             committedCounts[line.body] = prevCount + 1
         }
         val snapshotLines = ArrayList<String>(currentLines.size)
-        for (i in currentLines.indices) if (committedMask[i]) snapshotLines.add(currentLines[i])
-        tracker.commitSnapshot(key, notificationId, creationTimeMs, scanGen, snapshotLines, committedCounts)
+        var allCommitted = true
+        for (i in currentLines.indices) {
+            if (committedMask[i]) snapshotLines.add(currentLines[i]) else allCommitted = false
+        }
+        tracker.commitSnapshot(
+            key, notificationId, creationTimeMs, lastPostTimeMs, scanGen,
+            snapshotLines, committedCounts, clearTaint = allCommitted,
+        )
     }
 }
 
@@ -104,6 +119,7 @@ internal class FoldedNotificationLineTracker(
     private data class TrackedState(
         val notificationId: Int?,
         val creationTimeMs: Long,
+        val lastPostTimeMs: Long,
         val lines: List<String>,
         val committedCounts: Map<String, Int>,
     )
@@ -131,6 +147,7 @@ internal class FoldedNotificationLineTracker(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Int, String>, Long>?): Boolean =
             size > MAX_CANCEL_FENCES
     }
+    private val preRestoreTaints = PreRestoreNotificationTaintTracker(MAX_CANCEL_FENCES)
 
     fun beginScan(): Long = synchronized(lock) { ++generation }
 
@@ -152,6 +169,16 @@ internal class FoldedNotificationLineTracker(
         }
     }
 
+    fun markPausedPreRestoreUpdates(events: List<PausedNotificationEvent>, restoreFloorMs: Long) {
+        if (events.isEmpty()) return
+        synchronized(lock) {
+            preRestoreTaints.markPausedUpdates(events, restoreFloorMs) { notifKey ->
+                active.entries.firstOrNull { (k, st) -> PreRestoreNotificationTaintTracker.matches(k, st.notificationId, notifKey) }
+                    ?.value?.lastPostTimeMs
+            }
+        }
+    }
+
     fun trackedCount(): Int = synchronized(lock) { active.size }
 
     fun seedBaseline(records: List<ActiveNotificationRecord>) {
@@ -164,6 +191,7 @@ internal class FoldedNotificationLineTracker(
                 active[key] = TrackedState(
                     notificationId = record.notificationId,
                     creationTimeMs = record.creationTimeMs,
+                    lastPostTimeMs = record.postTimeMs,
                     lines = bounded,
                     committedCounts = buildCountMap(bounded),
                 )
@@ -183,6 +211,7 @@ internal class FoldedNotificationLineTracker(
                 active[key] = TrackedState(
                     notificationId = record.notificationId,
                     creationTimeMs = record.creationTimeMs,
+                    lastPostTimeMs = record.postTimeMs,
                     lines = bounded,
                     committedCounts = buildCountMap(bounded),
                 )
@@ -196,9 +225,13 @@ internal class FoldedNotificationLineTracker(
                 active[key] = TrackedState(
                     notificationId = record.notificationId ?: existing.notificationId,
                     creationTimeMs = record.creationTimeMs.takeIf { it > 0L } ?: existing.creationTimeMs,
+                    lastPostTimeMs = maxOf(existing.lastPostTimeMs, record.postTimeMs),
                     lines = bounded,
                     committedCounts = mergedCounts,
                 )
+            }
+            if (restoreBaselineFloorMs > 0L && record.postTimeMs in 1L..restoreBaselineFloorMs) {
+                preRestoreTaints.clearIfCovered(key, record.notificationId ?: existing?.notificationId, record.postTimeMs)
             }
         }
     }
@@ -210,15 +243,25 @@ internal class FoldedNotificationLineTracker(
     ): NotificationDeltaPlan {
         val bounded = bodies.takeLast(MAX_LINES_PER_RECORD)
         val key = ActiveNotificationKey.from(record)
-        val prev = synchronized(lock) {
+        val (prev, tainted) = synchronized(lock) {
             val existing = active[key]
-            if (existing != null && isRecreated(existing.creationTimeMs, record.creationTimeMs)) {
+            val resolvedPrev = if (existing != null && isRecreated(existing.creationTimeMs, record.creationTimeMs)) {
                 active.remove(key)
                 null
             } else {
                 existing
             }
+            val resolvedId = record.notificationId ?: resolvedPrev?.notificationId
+            val createdPostRestore = restoreBaselineFloorMs > 0L && record.creationTimeMs > restoreBaselineFloorMs
+            val isTainted = if (createdPostRestore) {
+                preRestoreTaints.clearForRecord(key, resolvedId)
+                false
+            } else {
+                preRestoreTaints.isTainted(key, resolvedId)
+            }
+            resolvedPrev to isTainted
         }
+        val effectiveLastPostTimeMs = maxOf(prev?.lastPostTimeMs ?: 0L, record.postTimeMs)
 
         if (prev == null) {
             val uncertainColdHistory = isUncertainColdFoldedRecord(record, bounded.size)
@@ -229,12 +272,7 @@ internal class FoldedNotificationLineTracker(
                 val occ = (plannedCounts[body] ?: 0) + 1
                 plannedCounts[body] = occ
                 deltas.add(
-                    NotificationDeltaLine(
-                        body = body,
-                        lineIndex = idx,
-                        occurrenceInNotification = occ,
-                        uncertainColdHistory = uncertainColdHistory,
-                    ),
+                    NotificationDeltaLine(body, idx, occ, uncertainColdHistory, tainted),
                 )
             }
             return NotificationDeltaPlan(
@@ -242,6 +280,7 @@ internal class FoldedNotificationLineTracker(
                 key = key,
                 notificationId = record.notificationId,
                 creationTimeMs = record.creationTimeMs,
+                lastPostTimeMs = effectiveLastPostTimeMs,
                 scanGen = scanGen,
                 currentLines = bounded,
                 committedMask = BooleanArray(bounded.size),
@@ -253,12 +292,14 @@ internal class FoldedNotificationLineTracker(
 
         if (bounded == prev.lines) {
             val needMetaUpdate = (record.creationTimeMs > 0L && prev.creationTimeMs == 0L) ||
-                (record.notificationId != null && prev.notificationId == null)
+                (record.notificationId != null && prev.notificationId == null) ||
+                record.postTimeMs > prev.lastPostTimeMs || tainted
             return NotificationDeltaPlan(
                 tracker = this,
                 key = key,
                 notificationId = record.notificationId ?: prev.notificationId,
                 creationTimeMs = record.creationTimeMs.takeIf { it > 0L } ?: prev.creationTimeMs,
+                lastPostTimeMs = effectiveLastPostTimeMs,
                 scanGen = scanGen,
                 currentLines = bounded,
                 committedMask = BooleanArray(bounded.size) { true },
@@ -277,12 +318,7 @@ internal class FoldedNotificationLineTracker(
                 val occ = (plannedCounts[body] ?: 0) + 1
                 plannedCounts[body] = occ
                 deltas.add(
-                    NotificationDeltaLine(
-                        body = body,
-                        lineIndex = idx,
-                        occurrenceInNotification = occ,
-                        uncertainColdHistory = false,
-                    ),
+                    NotificationDeltaLine(body, idx, occ, false, tainted),
                 )
             }
         }
@@ -291,6 +327,7 @@ internal class FoldedNotificationLineTracker(
             key = key,
             notificationId = record.notificationId ?: prev.notificationId,
             creationTimeMs = record.creationTimeMs.takeIf { it > 0L } ?: prev.creationTimeMs,
+            lastPostTimeMs = effectiveLastPostTimeMs,
             scanGen = scanGen,
             currentLines = bounded,
             committedMask = matchedMask,
@@ -304,18 +341,28 @@ internal class FoldedNotificationLineTracker(
         key: ActiveNotificationKey,
         notificationId: Int?,
         creationTimeMs: Long,
+        lastPostTimeMs: Long,
         scanGen: Long,
         committedLines: List<String>,
         committedCounts: Map<String, Int>,
+        clearTaint: Boolean = false,
     ) {
         synchronized(lock) {
             if (isFencedOutLocked(key, notificationId, scanGen)) return
+            val existing = active[key]
+            val mergedPostTime = if (existing != null && !isRecreated(existing.creationTimeMs, creationTimeMs)) {
+                maxOf(existing.lastPostTimeMs, lastPostTimeMs)
+            } else {
+                lastPostTimeMs
+            }
             active[key] = TrackedState(
                 notificationId = notificationId,
                 creationTimeMs = creationTimeMs,
+                lastPostTimeMs = mergedPostTime,
                 lines = committedLines,
                 committedCounts = LinkedHashMap(committedCounts),
             )
+            if (clearTaint) preRestoreTaints.clearForRecord(key, notificationId)
         }
     }
 
@@ -325,9 +372,11 @@ internal class FoldedNotificationLineTracker(
             while (it.hasNext()) {
                 val entry = it.next()
                 if (entry.key.packageName == packageName && entry.key !in activeKeysInDump) {
+                    preRestoreTaints.clearForRecord(entry.key, entry.value.notificationId)
                     it.remove()
                 }
             }
+            if (activeKeysInDump.isEmpty()) preRestoreTaints.clearPackage(packageName)
         }
     }
 
@@ -335,6 +384,7 @@ internal class FoldedNotificationLineTracker(
         synchronized(lock) {
             val gen = ++generation
             cancelledPkgNotifGen[Triple(userId, packageName, notificationId)] = gen
+            preRestoreTaints.onCancel(userId, packageName, notificationId)
             val idToken = "|$packageName|$notificationId|"
             val it = active.entries.iterator()
             while (it.hasNext()) {
@@ -355,6 +405,7 @@ internal class FoldedNotificationLineTracker(
             val gen = ++generation
             val allUsers = userId == null || userId < 0
             val allPkgs = packageName.isNullOrBlank()
+            preRestoreTaints.onCancelAll(userId, packageName)
             if (allUsers && allPkgs) {
                 lastCancelAllGen = gen
                 active.clear()
@@ -362,20 +413,14 @@ internal class FoldedNotificationLineTracker(
             }
             if (!allPkgs) {
                 val pkg = packageName.orEmpty()
-                if (allUsers) {
-                    cancelledPkgAllGen[Pair(-1, pkg)] = gen
-                } else {
-                    cancelledPkgAllGen[Pair(userId ?: 0, pkg)] = gen
-                }
+                cancelledPkgAllGen[Pair(if (allUsers) -1 else (userId ?: 0), pkg)] = gen
             } else {
                 cancelledPkgAllGen[Pair(userId ?: 0, "*")] = gen
             }
             val it = active.entries.iterator()
             while (it.hasNext()) {
                 val key = it.next().key
-                val userMatch = allUsers || key.userId == userId
-                val pkgMatch = allPkgs || key.packageName == packageName
-                if (userMatch && pkgMatch) {
+                if ((allUsers || key.userId == userId) && (allPkgs || key.packageName == packageName)) {
                     cancelledKeyGen[key] = gen
                     it.remove()
                 }

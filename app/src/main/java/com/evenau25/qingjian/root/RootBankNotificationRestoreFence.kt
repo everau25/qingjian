@@ -17,53 +17,283 @@ import com.evenau25.qingjian.core.bank.ParsedBankNotification
 import com.evenau25.qingjian.diag.ManualDebugRecorder
 import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.util.runSuspendCatching
+import java.util.LinkedHashMap
+
+/** Snapshot of a bank notification event that arrived while restore capture fencing was active (P0-1). */
+internal data class PausedNotificationEvent(
+    val userId: Int,
+    val packageName: String,
+    val notificationId: Int,
+    val eventTimeMs: Long,
+)
+
+/** Atomically drained dirty packages and paused notification event metadata from [RootBankNotificationRestoreFence]. */
+internal data class DrainedRestoreFence(
+    val packages: Set<String>,
+    val pausedEvents: List<PausedNotificationEvent>,
+)
+
+/**
+ * Bounded per-notification pre-restore taint index used under [FoldedNotificationLineTracker]'s lock (P0-1).
+ * Tracks notifications that received unsampled pre-restore (or unknown-time) updates during restore
+ * pause so mixed post-restore snapshots never auto-post unproven lines.
+ */
+internal class PreRestoreNotificationTaintTracker(private val maxEntries: Int) {
+    private val tainted = object : LinkedHashMap<Triple<Int, String, Int>, Long>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<Int, String, Int>, Long>?): Boolean =
+            size > maxEntries
+    }
+
+    fun markPausedUpdates(
+        events: List<PausedNotificationEvent>,
+        restoreFloorMs: Long,
+        findLastPostTime: (Triple<Int, String, Int>) -> Long?,
+    ) {
+        for (ev in events) {
+            val notifKey = Triple(ev.userId, ev.packageName, ev.notificationId)
+            val prevLastPostTime = findLastPostTime(notifKey)
+            val preOrUnknown = ev.eventTimeMs <= 0L || (restoreFloorMs > 0L && ev.eventTimeMs in 1L..restoreFloorMs)
+            val newerThanTracked = prevLastPostTime == null || ev.eventTimeMs <= 0L || ev.eventTimeMs > prevLastPostTime
+            if (preOrUnknown && newerThanTracked) {
+                val existing = tainted[notifKey]
+                tainted[notifKey] = if (existing == null) ev.eventTimeMs else maxOf(existing, ev.eventTimeMs)
+            }
+        }
+    }
+
+    fun isTainted(key: ActiveNotificationKey, notificationId: Int?): Boolean =
+        tainted.keys.any { matches(key, notificationId, it) }
+
+    fun clearForRecord(key: ActiveNotificationKey, notificationId: Int?) {
+        if (tainted.isNotEmpty()) tainted.keys.removeAll { matches(key, notificationId, it) }
+    }
+
+    fun clearIfCovered(key: ActiveNotificationKey, notificationId: Int?, postTimeMs: Long) {
+        if (tainted.isEmpty()) return
+        val it = tainted.entries.iterator()
+        while (it.hasNext()) {
+            val (taintKey, taintedEventMs) = it.next()
+            if (matches(key, notificationId, taintKey) && (taintedEventMs <= 0L || postTimeMs >= taintedEventMs)) {
+                it.remove()
+            }
+        }
+    }
+
+    fun clearPackage(packageName: String) {
+        if (tainted.isNotEmpty()) tainted.keys.removeAll { it.second == packageName }
+    }
+
+    fun onCancel(userId: Int, packageName: String, notificationId: Int) {
+        tainted.remove(Triple(userId, packageName, notificationId))
+    }
+
+    fun onCancelAll(userId: Int?, packageName: String?) {
+        if (tainted.isEmpty()) return
+        val allUsers = userId == null || userId < 0
+        val allPkgs = packageName.isNullOrBlank()
+        if (allUsers && allPkgs) {
+            tainted.clear()
+        } else {
+            tainted.keys.removeAll { (u, p, _) -> (allUsers || u == userId) && (allPkgs || p == packageName) }
+        }
+    }
+
+    companion object {
+        fun matches(key: ActiveNotificationKey, notificationId: Int?, taintKey: Triple<Int, String, Int>): Boolean {
+            if (key.userId != taintKey.first || key.packageName != taintKey.second) return false
+            if (notificationId != null) return notificationId == taintKey.third
+            return key.recordKey.contains("|${taintKey.second}|${taintKey.third}|") ||
+                key.recordKey.contains("|id=${taintKey.third}|")
+        }
+    }
+}
+
+/**
+ * Freezes [bankWatcher] synchronously BEFORE waiting on [cancelAndDrainProbe] so debouncing bank
+ * notification workers can never wake during probe drain, exit on global pause, and lose events
+ * across a rolled-back restore (R05/F03/P0-2).
+ */
+internal suspend fun pauseAndDrainRootProducersForRestore(
+    bankWatcher: RootBankNotificationWatcher?,
+    cancelAndDrainProbe: suspend () -> Unit,
+    resetClaims: () -> Unit,
+) {
+    val watcherJobs = bankWatcher?.beginPauseAndCollectJobsForRestore().orEmpty()
+    cancelAndDrainProbe()
+    resetClaims()
+    bankWatcher?.awaitRestoreDrain(watcherJobs)
+}
 
 /**
  * Thread-safe restore-fencing state and debug-parse logging helpers for [RootBankNotificationWatcher] (R05).
- * Tracks packages whose notification events arrived (or were cancelled mid-debounce/mid-scan) while
+ * Tracks packages and paused event timestamps arriving (or cancelled mid-debounce/mid-scan) while
  * full JSON restore was in progress so:
- * - On restore success, ONLY confirmed pre-floor (`postTimeMs in 1L..restoreFloorMs`) notifications
- *   are baseline-seeded; post-floor records and dirty events during seeding are drained and scanned
- *   atomically once unpaused (F02).
- * - On restore failure/rollback, paused AND interrupted packages are re-scheduled without loss (F03).
+ * - On restore success, pre-floor (`postTimeMs <= restoreFloorMs`, including missing timestamps)
+ *   notifications are baseline-seeded; post-floor records and dirty events during seeding are
+ *   drained and scanned atomically once unpaused, with unsampled pre-restore updates taint-fenced (F02/P0-1).
+ * - On restore failure/rollback, paused AND interrupted packages are re-scheduled without loss (F03/P0-2).
  */
 internal class RootBankNotificationRestoreFence {
+    private data class PendingEventEntry(
+        val seq: Long,
+        val event: PausedNotificationEvent,
+    )
+
     private val lock = Any()
     @Volatile
     var isPaused: Boolean = false
         private set
+    private var pendingSeq: Long = 0L
     private val dirtyDuringRestore = LinkedHashSet<String>()
+    private val pausedEvents = ArrayList<PausedNotificationEvent>()
+    private val pendingByPackage = HashMap<String, ArrayList<PendingEventEntry>>()
 
     fun beginPause() {
         synchronized(lock) {
             isPaused = true
+            harvestAllPendingLocked()
         }
+    }
+
+    fun currentPendingSeq(): Long = synchronized(lock) { pendingSeq }
+
+    fun recordPendingEvent(event: RootNotificationEvent, nowWallMs: Long) = synchronized(lock) {
+        val pausedEvent = PausedNotificationEvent(
+            userId = event.userId,
+            packageName = event.packageName,
+            notificationId = event.notificationId,
+            eventTimeMs = event.eventEpochMs ?: nowWallMs,
+        )
+        if (isPaused) {
+            dirtyDuringRestore.add(event.packageName)
+            appendPausedEventLocked(pausedEvent)
+            return@synchronized
+        }
+        val list = pendingByPackage.getOrPut(event.packageName) { ArrayList() }
+        if (list.size >= MAX_PENDING_PER_PACKAGE) list.removeAt(0)
+        list.add(PendingEventEntry(++pendingSeq, pausedEvent))
+    }
+
+    fun clearPendingEventsUpTo(packageName: String, maxSeq: Long) = synchronized(lock) {
+        val list = pendingByPackage[packageName] ?: return@synchronized
+        list.removeAll { it.seq <= maxSeq }
+        if (list.isEmpty()) pendingByPackage.remove(packageName)
+    }
+
+    fun clearAllPendingEvents() = synchronized(lock) {
+        pendingByPackage.clear()
     }
 
     fun recordIfPaused(packageName: String, externallyPaused: Boolean = false): Boolean = synchronized(lock) {
         if (!isPaused && !externallyPaused) return@synchronized false
         dirtyDuringRestore.add(packageName)
+        harvestPendingForPackageLocked(packageName)
         true
     }
 
-    /** Preserves package names whose debouncing or in-flight workers were cancelled when pausing for restore (F03). */
+    fun recordIfPaused(
+        event: RootNotificationEvent,
+        externallyPaused: Boolean = false,
+        nowWallMs: Long = System.currentTimeMillis(),
+    ): Boolean = synchronized(lock) {
+        if (!isPaused && !externallyPaused) return@synchronized false
+        dirtyDuringRestore.add(event.packageName)
+        harvestPendingForPackageLocked(event.packageName)
+        appendPausedEventLocked(
+            PausedNotificationEvent(
+                userId = event.userId,
+                packageName = event.packageName,
+                notificationId = event.notificationId,
+                eventTimeMs = event.eventEpochMs ?: nowWallMs,
+            ),
+        )
+        true
+    }
+
+    fun onCancel(userId: Int, packageName: String, notificationId: Int) = synchronized(lock) {
+        if (pausedEvents.isNotEmpty()) {
+            pausedEvents.removeAll { it.userId == userId && it.packageName == packageName && it.notificationId == notificationId }
+        }
+        val pending = pendingByPackage[packageName]
+        if (pending != null) {
+            pending.removeAll { it.event.userId == userId && it.event.notificationId == notificationId }
+            if (pending.isEmpty()) pendingByPackage.remove(packageName)
+        }
+    }
+
+    fun onCancelAll(userId: Int?, packageName: String?) = synchronized(lock) {
+        val allUsers = userId == null || userId < 0
+        val allPkgs = packageName.isNullOrBlank()
+        if (pausedEvents.isNotEmpty()) {
+            if (allUsers && allPkgs) {
+                pausedEvents.clear()
+            } else {
+                pausedEvents.removeAll { ev -> (allUsers || ev.userId == userId) && (allPkgs || ev.packageName == packageName) }
+            }
+        }
+        if (pendingByPackage.isNotEmpty()) {
+            if (allUsers && allPkgs) {
+                pendingByPackage.clear()
+            } else {
+                val it = pendingByPackage.entries.iterator()
+                while (it.hasNext()) {
+                    val (pkg, list) = it.next()
+                    if (allPkgs || pkg == packageName) {
+                        if (allUsers) {
+                            it.remove()
+                        } else {
+                            list.removeAll { entry -> entry.event.userId == userId }
+                            if (list.isEmpty()) it.remove()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Preserves package names and unfinished events whose workers were cancelled when pausing for restore (F03/P0-1). */
     fun recordInterruptedPackages(packages: Collection<String>) {
         if (packages.isEmpty()) return
         synchronized(lock) {
             dirtyDuringRestore.addAll(packages)
+            for (pkg in packages) harvestPendingForPackageLocked(pkg)
         }
     }
 
-    fun takeDirtyPackages(): Set<String> = synchronized(lock) {
-        if (dirtyDuringRestore.isEmpty()) return@synchronized emptySet()
-        LinkedHashSet(dirtyDuringRestore).also { dirtyDuringRestore.clear() }
+    private fun appendPausedEventLocked(event: PausedNotificationEvent) {
+        if (pausedEvents.size < MAX_PAUSED_EVENTS) pausedEvents.add(event)
+    }
+
+    private fun harvestPendingForPackageLocked(packageName: String) {
+        val entries = pendingByPackage.remove(packageName) ?: return
+        for (entry in entries) appendPausedEventLocked(entry.event)
+    }
+
+    private fun harvestAllPendingLocked() {
+        if (pendingByPackage.isEmpty()) return
+        for ((pkg, entries) in pendingByPackage) {
+            dirtyDuringRestore.add(pkg)
+            for (entry in entries) appendPausedEventLocked(entry.event)
+        }
+        pendingByPackage.clear()
+    }
+
+    fun takeDirtyPackages(): Set<String> = takeDirtyAndPausedEvents().packages
+
+    fun takeDirtyAndPausedEvents(): DrainedRestoreFence = synchronized(lock) {
+        val pkgs = if (dirtyDuringRestore.isEmpty()) emptySet() else LinkedHashSet(dirtyDuringRestore).also { dirtyDuringRestore.clear() }
+        val evs = if (pausedEvents.isEmpty()) emptyList() else ArrayList(pausedEvents).also { pausedEvents.clear() }
+        DrainedRestoreFence(pkgs, evs)
     }
 
     /** Atomically clears local pause and drains every dirty package accumulated during seeding/pause (F02/F03). */
-    fun endPauseAndTakeDirtyPackages(): Set<String> = synchronized(lock) {
+    fun endPauseAndTakeDirtyPackages(): Set<String> = endPauseAndTakeDirtyAndPausedEvents().packages
+
+    fun endPauseAndTakeDirtyAndPausedEvents(): DrainedRestoreFence = synchronized(lock) {
         isPaused = false
-        if (dirtyDuringRestore.isEmpty()) return@synchronized emptySet()
-        LinkedHashSet(dirtyDuringRestore).also { dirtyDuringRestore.clear() }
+        val pkgs = if (dirtyDuringRestore.isEmpty()) emptySet() else LinkedHashSet(dirtyDuringRestore).also { dirtyDuringRestore.clear() }
+        val evs = if (pausedEvents.isEmpty()) emptyList() else ArrayList(pausedEvents).also { pausedEvents.clear() }
+        DrainedRestoreFence(pkgs, evs)
     }
 
     fun endPause() {
@@ -73,6 +303,8 @@ internal class RootBankNotificationRestoreFence {
     }
 
     companion object {
+        private const val MAX_PAUSED_EVENTS = 256
+        private const val MAX_PENDING_PER_PACKAGE = 64
         fun defaultIngestWithAck(
             host: CaptureRuntimeHost,
         ): suspend (ParsedBankNotification, Long, () -> Boolean) -> Boolean {
@@ -99,11 +331,12 @@ internal class RootBankNotificationRestoreFence {
         }
 
         /**
-         * Seeds ONLY records confirmed at or before [restoreFloorMs] (`postTimeMs in 1L..restoreFloorMs`)
-         * via scan-generation-fenced `seedStaleRecord` so concurrent cancellations and existing folded
-         * line histories are respected (F02). Returns `true` when the dump contains any record with
-         * `postTimeMs > restoreFloorMs`, missing timestamp (`postTimeMs <= 0L`), or a failed/degraded
-         * dump that requires normal post-unpause incremental scanning.
+         * Seeds pre-floor records (`postTimeMs <= restoreFloorMs`, treating missing-timestamp
+         * `postTimeMs <= 0L` records under an active floor as pre-restore baseline) via
+         * scan-generation-fenced `seedStaleRecord` so concurrent cancellations and existing folded
+         * line histories are respected (F02/P0-1). Returns `true` only when the dump contains a
+         * strictly post-floor record (`postTimeMs > restoreFloorMs`) or failed/degraded dump output
+         * requiring normal post-unpause incremental scanning.
          */
         suspend fun seedPackageBaselineOnly(
             packageName: String,
@@ -131,13 +364,40 @@ internal class RootBankNotificationRestoreFence {
             for (record in records) {
                 val bodies = record.expandedBodies()
                 if (bodies.isEmpty()) continue
-                if (restoreFloorMs > 0L && record.postTimeMs in 1L..restoreFloorMs) {
+                if (restoreFloorMs > 0L && record.postTimeMs <= restoreFloorMs) {
                     lineTracker.seedStaleRecord(record, bodies, scanGen)
                 } else {
                     needsPostRestoreScan = true
                 }
             }
             return needsPostRestoreScan
+        }
+
+        /**
+         * Applies folded occurrence disambiguation and restore-boundary / missing-timestamp /
+         * cold-history guardrails (P0-1). Returns `null` when an explicit body timestamp proves
+         * the line predates [restoreFloorMs] (caller commits and skips); forces `requireReview = true`
+         * whenever provenance across the restore boundary is unproven and body time is implicit.
+         */
+        fun resolveRestoreFencedNotification(
+            baseParsed: ParsedBankNotification,
+            delta: NotificationDeltaLine,
+            recordPostTimeMs: Long,
+            restoreFloorMs: Long,
+        ): ParsedBankNotification? {
+            val disambiguated = baseParsed.disambiguateFoldedOccurrence(delta.occurrenceInNotification)
+            val missingTimestampUnderFloor = restoreFloorMs > 0L && recordPostTimeMs <= 0L
+            if (delta.uncertainRestoreBoundary || missingTimestampUnderFloor) {
+                if (disambiguated.timeExplicit && disambiguated.occurredAtMs <= restoreFloorMs) return null
+                return if (!disambiguated.timeExplicit) disambiguated.copy(requireReview = true) else disambiguated
+            }
+            if (delta.uncertainColdHistory) {
+                if (restoreFloorMs > 0L && disambiguated.timeExplicit && disambiguated.occurredAtMs <= restoreFloorMs) {
+                    return null
+                }
+                return if (!disambiguated.timeExplicit) disambiguated.copy(requireReview = true) else disambiguated
+            }
+            return disambiguated
         }
 
         /** Seeds pre-floor baselines for [dirtyPackages] and collects any packages needing post-unpause scan. */

@@ -118,59 +118,73 @@ internal class RootBankNotificationWatcher private constructor(
 
     fun onNotificationEvent(event: RootNotificationEvent) {
         if (event.isCancelAll) {
-            lineTracker.onCancelAll(event.userId.takeIf { it >= 0 }, event.packageName.takeIf { it.isNotBlank() })
+            val uid = event.userId.takeIf { it >= 0 }
+            val pkg = event.packageName.takeIf { it.isNotBlank() }
+            lineTracker.onCancelAll(uid, pkg)
+            restoreFence.onCancelAll(uid, pkg)
             return
         }
         if (event.isCancel) {
             lineTracker.onCancel(event.userId, event.packageName, event.notificationId)
+            restoreFence.onCancel(event.userId, event.packageName, event.notificationId)
             return
         }
-        if (restoreFence.recordIfPaused(event.packageName, isCapturePaused())) return
+        if (restoreFence.recordIfPaused(event, isCapturePaused(), nowWallMs())) return
         if (!isPackageAllowed(event.packageName)) return
 
         val isWechat = event.packageName == PaymentApps.WECHAT
         val isEcommerce = BankNotificationApp.byPackage(event.packageName)?.isEcommerceNotify == true
         if (!isWechat && !isEcommerce) {
             manualDebugRecorderProvider()?.record(
-                kind = "bank_notify_event",
-                pkg = event.packageName,
-                outcome = "queued",
+                kind = "bank_notify_event", pkg = event.packageName, outcome = "queued",
                 extra = mapOf("userId" to event.userId.toString(), "notifId" to event.notificationId.toString()),
                 liveHint = "收到动账通知 · ${event.packageName.substringAfterLast('.')}",
             )
         }
-
+        restoreFence.recordPendingEvent(event, nowWallMs())
         schedulePackageScan(event.packageName)
     }
 
-    fun cancelAll() { cancelAllAndCollectJobsWithPackages() }
+    fun cancelAll() {
+        cancelAllAndCollectJobsWithPackages()
+        restoreFence.clearAllPendingEvents()
+    }
 
-    /** Pauses new notification scans, preserves interrupted package names, and cancels/drains active workers (R05/F03). */
-    suspend fun pauseAndDrainForRestore(drainTimeoutMs: Long = RESTORE_DRAIN_TIMEOUT_MS) {
+    /** Synchronously freezes the watcher, preserves all in-flight/debouncing packages, and returns jobs to drain (P0-2). */
+    internal fun beginPauseAndCollectJobsForRestore(): List<Job> {
         restoreFence.beginPause()
         lineTracker.bumpGeneration()
         val (cancelledPkgs, jobs) = cancelAllAndCollectJobsWithPackages()
         restoreFence.recordInterruptedPackages(cancelledPkgs)
         restoreFence.recordInterruptedPackages(activeInspectPackages)
-        if (jobs.isNotEmpty()) {
-            withTimeoutOrNull(drainTimeoutMs) { jobs.forEach { it.join() } }
-        }
+        return jobs
     }
 
-    /** Seeds pre-floor baselines only, then atomically unpauses & schedules post-floor/dirty scans (R05/F02). */
+    internal suspend fun awaitRestoreDrain(jobs: List<Job>, drainTimeoutMs: Long = RESTORE_DRAIN_TIMEOUT_MS) {
+        if (jobs.isNotEmpty()) withTimeoutOrNull(drainTimeoutMs) { jobs.forEach { it.join() } }
+    }
+
+    /** Pauses new notification scans, preserves interrupted package names, and cancels/drains active workers (R05/F03). */
+    suspend fun pauseAndDrainForRestore(drainTimeoutMs: Long = RESTORE_DRAIN_TIMEOUT_MS) =
+        awaitRestoreDrain(beginPauseAndCollectJobsForRestore(), drainTimeoutMs)
+
+    /** Seeds pre-floor baselines only, taint-fences unsampled paused updates, then atomically unpauses & scans (F02/P0-1). */
     suspend fun resumeAfterRestoreSuccess(restoreFloorMs: Long) {
         lineTracker.onRestoreBaselineReset(restoreFloorMs)
-        val dirty = restoreFence.takeDirtyPackages()
+        val drained = restoreFence.takeDirtyAndPausedEvents()
+        lineTracker.markPausedPreRestoreUpdates(drained.pausedEvents, restoreFloorMs)
         val postFloorPackages = LinkedHashSet<String>()
         try {
             if (shouldStayActive()) {
                 RootBankNotificationRestoreFence.seedDirtyPackagesForRestoreSuccess(
-                    dirty, settingsProvider().enabledBankNotifyPackages(), restoreFloorMs,
+                    drained.packages, settingsProvider().enabledBankNotifyPackages(), restoreFloorMs,
                     shell, lineTracker, DUMP_TIMEOUT_MS, postFloorPackages,
                 )
             }
         } finally {
-            postFloorPackages.addAll(restoreFence.endPauseAndTakeDirtyPackages())
+            val tail = restoreFence.endPauseAndTakeDirtyAndPausedEvents()
+            lineTracker.markPausedPreRestoreUpdates(tail.pausedEvents, restoreFloorMs)
+            postFloorPackages.addAll(tail.packages)
             for (pkg in postFloorPackages) if (isPackageAllowed(pkg)) schedulePackageScan(pkg)
         }
     }
@@ -197,6 +211,7 @@ internal class RootBankNotificationWatcher private constructor(
     }
 
     private fun schedulePackageScan(packageName: String) {
+        if (handBackIfPaused(packageName)) return
         var signalToWake: CompletableDeferred<Unit>? = null
         var jobToStart: Job? = null
         synchronized(stateLock) {
@@ -268,6 +283,9 @@ internal class RootBankNotificationWatcher private constructor(
 
                 inspectPackageNotifications(packageName)
             }
+        } catch (ce: CancellationException) {
+            handBackIfPaused(packageName)
+            throw ce
         } finally {
             synchronized(stateLock) {
                 if (state.workerJob === currentJob) {
@@ -281,12 +299,12 @@ internal class RootBankNotificationWatcher private constructor(
     }
 
     internal suspend fun inspectPackageNotifications(packageName: String) {
-        if (!isPackageAllowed(packageName)) return
+        if (handBackIfPaused(packageName) || !isPackageAllowed(packageName)) return
         activeInspectPackages.add(packageName)
         try {
             val mutex = inspectMutexByPkg.computeIfAbsent(packageName) { Mutex() }
             mutex.withLock {
-                if (!isPackageAllowed(packageName)) return
+                if (handBackIfPaused(packageName) || !isPackageAllowed(packageName)) return
                 inspectPackageNotificationsLocked(packageName)
             }
         } finally {
@@ -295,7 +313,7 @@ internal class RootBankNotificationWatcher private constructor(
     }
 
     private suspend fun inspectPackageNotificationsLocked(packageName: String) {
-        if (!isPackageAllowed(packageName)) return
+        if (handBackIfPaused(packageName) || !isPackageAllowed(packageName)) return
         val captureGen = captureGeneration()
         val isWechat = packageName == PaymentApps.WECHAT
         val isEcommerce = BankNotificationApp.byPackage(packageName)?.isEcommerceNotify == true
@@ -307,27 +325,20 @@ internal class RootBankNotificationWatcher private constructor(
             wechatPaymentKeywordFilter = isWechat,
             ecommerceRefundKeywordFilter = isEcommerce,
         )
+        val pendingSeqBeforeDump = restoreFence.currentPendingSeq()
         val scanGen = lineTracker.beginScan()
         val dumpRes = shell.run(command = cmd, timeoutMs = DUMP_TIMEOUT_MS)
         currentCoroutineContext().ensureActive()
+        if (handBackIfPaused(packageName) || captureGeneration() != captureGen) return
         val elapsedMs = (nowWallMs() - startMs).coerceAtLeast(0L)
         if (!dumpRes.ok) {
             diagnostics.recordEvent(
-                category = "bank_notify",
-                stage = "dumpsys",
-                outcome = "failed",
-                detailJson = buildJsonObject {
-                    put("pkg", packageName)
-                    put("exitCode", dumpRes.exitCode)
-                    put("timedOut", dumpRes.timedOut)
-                }.toString(),
+                "bank_notify", "dumpsys", "failed",
+                buildJsonObject { put("pkg", packageName); put("exitCode", dumpRes.exitCode); put("timedOut", dumpRes.timedOut) }.toString(),
             )
             manualDebugRecorderProvider()?.record(
-                kind = "bank_notify_dump",
-                pkg = packageName,
-                outcome = "failed",
-                reason = dumpRes.stderr.ifBlank { "exit_${dumpRes.exitCode}" },
-                durationMs = elapsedMs,
+                kind = "bank_notify_dump", pkg = packageName, outcome = "failed",
+                reason = dumpRes.stderr.ifBlank { "exit_${dumpRes.exitCode}" }, durationMs = elapsedMs,
             )
             return
         }
@@ -337,6 +348,7 @@ internal class RootBankNotificationWatcher private constructor(
             // Blank stdout with stderr indicates a degraded command; never clear tracked state.
             if (dumpRes.stderr.isBlank()) {
                 lineTracker.reconcilePackage(packageName, emptySet())
+                restoreFence.clearPendingEventsUpTo(packageName, pendingSeqBeforeDump)
             }
             return
         }
@@ -344,17 +356,17 @@ internal class RootBankNotificationWatcher private constructor(
         if (records.isEmpty()) {
             if (RootNotificationDumpParser.hasValidDumpHeader(dumpText)) {
                 lineTracker.reconcilePackage(packageName, emptySet())
+                restoreFence.clearPendingEventsUpTo(packageName, pendingSeqBeforeDump)
             }
             return
         }
 
         val activeKeys = HashSet<ActiveNotificationKey>(records.size)
-        for (record in records) {
-            activeKeys.add(ActiveNotificationKey.from(record))
-        }
+        for (record in records) activeKeys.add(ActiveNotificationKey.from(record))
         lineTracker.reconcilePackage(packageName, activeKeys)
         val now = nowWallMs()
         val restoreFloorMs = lineTracker.restoreBaselineFloorMs()
+        var allRecordsCompleted = true
 
         for (record in records) {
             val bodies = record.expandedBodies()
@@ -371,54 +383,38 @@ internal class RootBankNotificationWatcher private constructor(
             }
             for (delta in plan.deltaLines) {
                 currentCoroutineContext().ensureActive()
-                if (!isPackageAllowed(packageName) || captureGeneration() != captureGen) return
+                if (handBackIfPaused(packageName) || !isPackageAllowed(packageName) || captureGeneration() != captureGen) return
 
                 val body = delta.body
                 val result = BankNotificationParser.parse(
-                    packageName = record.packageName,
-                    title = record.title,
-                    body = body,
+                    packageName = record.packageName, title = record.title, body = body,
                     postedAtMs = record.postTimeMs.takeIf { it > 0L } ?: now,
                 )
                 val baseParsed = result.parsed
                 if (baseParsed == null) {
                     if (!isWechat && !isEcommerce) {
-                        recordDebugNotificationParse(
-                            recorder = manualDebugRecorderProvider(),
-                            packageName = record.packageName,
-                            title = record.title,
-                            body = body,
-                            result = result,
-                            durationMs = elapsedMs,
-                        )
+                        recordDebugNotificationParse(manualDebugRecorderProvider(), record.packageName, record.title, body, result, elapsedMs)
                     }
                     plan.commitLine(delta)
                     continue
                 }
 
-                val parsed = baseParsed.disambiguateFoldedOccurrence(delta.occurrenceInNotification).let { c ->
-                    if (delta.uncertainColdHistory && !c.timeExplicit) c.copy(requireReview = true) else c
+                val parsed = RootBankNotificationRestoreFence.resolveRestoreFencedNotification(
+                    baseParsed, delta, record.postTimeMs, restoreFloorMs,
+                )
+                if (parsed == null) {
+                    plan.commitLine(delta)
+                    continue
                 }
 
                 diagnostics.recordEvent(
-                    category = "bank_notify",
-                    stage = "parse",
-                    outcome = "matched",
-                    detailJson = buildJsonObject {
-                        put("pkg", record.packageName)
-                        put("bankId", parsed.bankId)
-                        put("direction", parsed.direction.name)
-                        put("hasTail", parsed.cardTail != null)
+                    "bank_notify", "parse", "matched",
+                    buildJsonObject {
+                        put("pkg", record.packageName); put("bankId", parsed.bankId)
+                        put("direction", parsed.direction.name); put("hasTail", parsed.cardTail != null)
                     }.toString(),
                 )
-                recordDebugNotificationParse(
-                    recorder = manualDebugRecorderProvider(),
-                    packageName = record.packageName,
-                    title = record.title,
-                    body = body,
-                    result = result,
-                    durationMs = elapsedMs,
-                )
+                recordDebugNotificationParse(manualDebugRecorderProvider(), record.packageName, record.title, body, result, elapsedMs)
 
                 val ingested = try {
                     ingestNotificationWithAck(parsed, captureGen) {
@@ -428,21 +424,27 @@ internal class RootBankNotificationWatcher private constructor(
                     throw ce
                 } catch (error: Exception) {
                     diagnostics.recordEvent(
-                        category = "bank_notify",
-                        stage = "ingest",
-                        outcome = "error",
-                        detailJson = buildJsonObject {
-                            put("errorType", error.javaClass.simpleName)
-                        }.toString(),
+                        "bank_notify", "ingest", "error",
+                        buildJsonObject { put("errorType", error.javaClass.simpleName) }.toString(),
                     )
                     false
                 }
-                if (ingested && isDatabaseAvailable() && !restoreFence.isPaused && captureGeneration() == captureGen) {
+                if (ingested && isDatabaseAvailable() && !restoreFence.isPaused && !isCapturePaused() && captureGeneration() == captureGen) {
                     plan.commitLine(delta)
+                } else if (handBackIfPaused(packageName)) {
+                    return
+                } else {
+                    allRecordsCompleted = false
                 }
             }
         }
+        if (allRecordsCompleted && !restoreFence.isPaused && !isCapturePaused() && captureGeneration() == captureGen) {
+            restoreFence.clearPendingEventsUpTo(packageName, pendingSeqBeforeDump)
+        }
     }
+
+    private fun handBackIfPaused(packageName: String): Boolean =
+        restoreFence.recordIfPaused(packageName, isCapturePaused())
 
     private fun isPackageAllowed(packageName: String): Boolean =
         !restoreFence.isPaused && !isCapturePaused() && isDatabaseAvailable() &&

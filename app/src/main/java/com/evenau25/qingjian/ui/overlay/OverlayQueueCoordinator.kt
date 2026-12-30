@@ -343,6 +343,7 @@ internal class OverlayPresentationController<T>(
     private val isDryRun: (T) -> Boolean,
     private val isManualMode: (T) -> Boolean,
     maxQueued: Int = OverlayQueueCoordinator.MAX_QUEUED_OVERLAYS,
+    private val canCommitOnDisplayFailure: (T) -> Boolean = { true },
 ) {
     sealed class PresentPlan<out T> {
         data object IgnoreDryRun : PresentPlan<Nothing>()
@@ -423,7 +424,7 @@ internal class OverlayPresentationController<T>(
         val next = coordinator.onActiveSettled(item)
         val nextToken = next?.let(::allocateLoad)
         return LoadCompleteAction.ShowFailed(
-            commitFallback = !isDryRun(item),
+            commitFallback = !isDryRun(item) && canCommitOnDisplayFailure(item),
             nextToLoad = next,
             nextLoadToken = nextToken,
         )

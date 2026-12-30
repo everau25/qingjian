@@ -435,7 +435,7 @@ class RootCaptureService : Service() {
     }
 
     internal suspend fun pauseAndDrainForRestoreInternal() {
-        probeRunner?.cancelAndDrainForRestore(); claims.reset(); bankWatcher?.pauseAndDrainForRestore()
+        pauseAndDrainRootProducersForRestore(bankWatcher, { probeRunner?.cancelAndDrainForRestore() }, claims::reset)
     }
     internal suspend fun finishRestoreFenceInternal(succeeded: Boolean, floorMs: Long) {
         if (succeeded) bankWatcher?.resumeAfterRestoreSuccess(floorMs) else bankWatcher?.resumeAfterRestoreFailure()

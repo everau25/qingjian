@@ -54,6 +54,8 @@ class RestoreCaptureCoordinator(
     private val onSuspendOverlaysForRestore: suspend () -> Unit = { onDiscardOverlays() },
     private val onCommitRestoreState: suspend () -> Unit = {},
     private val onRollbackRestoreState: suspend () -> Unit = {},
+    private val onSnapshotInterruptedTaskIds: suspend () -> Set<Long>? = { null },
+    private val onRollbackRestoreStateWithSnapshot: (suspend (Set<Long>?) -> Unit)? = null,
 ) : CaptureGenerationPort {
 
     private val restoreMutex = Mutex()
@@ -94,6 +96,7 @@ class RestoreCaptureCoordinator(
         var dbCommitted = false
         var restoreFloorMs = 0L
         var commitStateFinalized = false
+        var preRestoreTaskIds: Set<Long>? = null
         try {
             // Strictly outside any DB transaction: pause producers and stash (not destroy) overlays/dedup
             // BEFORE cancelling settlement jobs so cancelled settlement cleanups cannot wipe the stash.
@@ -103,6 +106,7 @@ class RestoreCaptureCoordinator(
             cancelAndDrainSettlementJobs()
             onCancelAndDrainQueue()
             LocalOcrResultCache.clear()
+            preRestoreTaskIds = onSnapshotInterruptedTaskIds()
 
             currentCoroutineContext().ensureActive()
             // Record dbCommitted + restoreFloorMs inside the same NonCancellable boundary as restoreDb
@@ -138,8 +142,18 @@ class RestoreCaptureCoordinator(
                     runSuspendCatching { onRestoreSucceededNotifications(restoreFloorMs) }
                     runSuspendCatching { onFenceReleased(true) }
                 } else {
+                    if (preRestoreTaskIds == null) {
+                        preRestoreTaskIds = runSuspendCatching { onSnapshotInterruptedTaskIds() }.getOrNull()
+                    }
                     paused.set(false)
-                    runSuspendCatching { onRollbackRestoreState() }
+                    runSuspendCatching {
+                        val rollbackWithSnapshot = onRollbackRestoreStateWithSnapshot
+                        if (rollbackWithSnapshot != null) {
+                            rollbackWithSnapshot(preRestoreTaskIds)
+                        } else {
+                            onRollbackRestoreState()
+                        }
+                    }
                     runSuspendCatching { onRestoreFailedNotifications() }
                     runSuspendCatching { onFenceReleased(false) }
                 }
@@ -181,9 +195,15 @@ internal fun createAppRestoreCaptureCoordinator(app: QingJianApp): RestoreCaptur
             app.pendingOverlayDedup.discardRestoreStash()
             app.overlayController.discardAllForRestore()
         },
-        onRollbackRestoreState = {
+        onSnapshotInterruptedTaskIds = {
+            app.recognitionTasks.snapshotNonTerminalTaskIdsForRestore()
+        },
+        onRollbackRestoreStateWithSnapshot = { candidateTaskIds ->
             val restoredTaskIds = CaptureProcessor(app).restoreStashedOverlaysAfterRollback()
-            app.recognitionTasks.recoverInterruptedAfterRestoreRollback(restoredTaskIds)
+            app.recognitionTasks.recoverInterruptedAfterRestoreRollback(
+                activeRestoredTaskIds = restoredTaskIds,
+                candidateTaskIds = candidateTaskIds,
+            )
         },
         onRestoreSucceededNotifications = { floorMs ->
             RootCaptureService.finishRestoreFence(succeeded = true, floorMs = floorMs)

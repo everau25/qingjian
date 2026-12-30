@@ -187,8 +187,10 @@ class PendingOverlayDedupCoordinator {
     internal fun finishFullEditCommitted(token: Long, nowMs: Long): List<DeferredOverlayFollowUp> = synchronized(lock) {
         pruneExpiredMetaLocked(nowMs)
         val entry = pendingEntries.remove(token) ?: return@synchronized emptyList()
-        recentCommitted.addLast(RecentCommittedEntry(entry.candidate, nowMs))
-        while (recentCommitted.size > MAX_RECENT_COMMITTED) recentCommitted.removeFirst()
+        if (entry.participatesInDedup) {
+            recentCommitted.addLast(RecentCommittedEntry(entry.candidate, nowMs))
+            while (recentCommitted.size > MAX_RECENT_COMMITTED) recentCommitted.removeFirst()
+        }
         entry.followUps.toList()
     }
 
@@ -363,9 +365,11 @@ class PendingOverlayDedupCoordinator {
     internal fun finishDismissed(token: Long, nowMs: Long): List<DeferredOverlayFollowUp> = synchronized(lock) {
         pruneExpiredMetaLocked(nowMs)
         val entry = pendingEntries.remove(token) ?: return@synchronized emptyList()
-        dismissedEntries.addLast(DismissedEntry(entry.candidate, nowMs))
-        while (dismissedEntries.size > MAX_DISMISSED_ENTRIES) {
-            dismissedEntries.removeFirst()
+        if (entry.participatesInDedup) {
+            dismissedEntries.addLast(DismissedEntry(entry.candidate, nowMs))
+            while (dismissedEntries.size > MAX_DISMISSED_ENTRIES) {
+                dismissedEntries.removeFirst()
+            }
         }
         entry.followUps.toList()
     }
@@ -447,9 +451,10 @@ class PendingOverlayDedupCoordinator {
     }
 
     private fun evictOldestIfFullLocked() {
-        while (pendingEntries.size >= MAX_PENDING_ENTRIES) {
-            val victim = pendingEntries.values.firstOrNull { it.phase != PendingEntryPhase.COMMITTING }
-                ?: pendingEntries.values.firstOrNull()
+        while (pendingEntries.values.count { it.participatesInDedup } >= MAX_PENDING_ENTRIES) {
+            val victim = pendingEntries.values.firstOrNull {
+                it.participatesInDedup && it.phase != PendingEntryPhase.COMMITTING
+            } ?: pendingEntries.values.firstOrNull { it.participatesInDedup }
                 ?: break
             pendingEntries.remove(victim.token)
         }

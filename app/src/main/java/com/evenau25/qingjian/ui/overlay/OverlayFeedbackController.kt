@@ -73,11 +73,14 @@ class OverlayFeedbackController(
         val onDismiss: () -> Unit,
         val onProgrammaticDismiss: () -> Unit,
         val onFullEdit: (PendingCaptureCandidate, CaptureUserOverrides?) -> Unit,
+        val commitOnDisplayFailure: Boolean = true,
+        val onDisplayFailed: () -> Unit = {},
     )
 
     private val presentation = OverlayPresentationController<OverlayRequest>(
         isDryRun = { it.isDryRun },
         isManualMode = { it.countdownSec <= 0 },
+        canCommitOnDisplayFailure = { it.commitOnDisplayFailure },
     )
 
     private val screenshotHide = OverlayScreenshotHideCoordinator(
@@ -134,12 +137,34 @@ class OverlayFeedbackController(
         onDismiss: () -> Unit,
         onProgrammaticDismiss: () -> Unit,
         onRequestFullEdit: (CaptureUserOverrides?) -> Unit,
+    ) = showPendingOverlayWithFullEdit(
+        taskId = taskId,
+        candidate = candidate,
+        countdownSec = countdownSec,
+        onCommit = onCommit,
+        onDismiss = onDismiss,
+        onProgrammaticDismiss = onProgrammaticDismiss,
+        onRequestFullEdit = onRequestFullEdit,
+        commitOnDisplayFailure = true,
+        onDisplayFailed = {},
+    )
+
+    override fun showPendingOverlayWithFullEdit(
+        taskId: Long,
+        candidate: PendingCaptureCandidate,
+        countdownSec: Int,
+        onCommit: (CaptureUserOverrides?) -> Unit,
+        onDismiss: () -> Unit,
+        onProgrammaticDismiss: () -> Unit,
+        onRequestFullEdit: (CaptureUserOverrides?) -> Unit,
+        commitOnDisplayFailure: Boolean,
+        onDisplayFailed: () -> Unit,
     ) {
         val style = feedbackStyleProvider()
         val wm = windowManager
         val canDraw = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
         if (style == FeedbackStyle.LIVE_ONLY || wm == null || !canDraw) {
-            onCommit(null)
+            if (commitOnDisplayFailure) onCommit(null) else onDisplayFailed()
             return
         }
         presentOverlay(
@@ -154,6 +179,8 @@ class OverlayFeedbackController(
                 liveUpdate.cancel()
                 onRequestFullEdit(overrides)
             },
+            commitOnDisplayFailure = commitOnDisplayFailure,
+            onDisplayFailed = onDisplayFailed,
         )
     }
 
@@ -299,8 +326,21 @@ class OverlayFeedbackController(
         onDismiss: () -> Unit,
         onProgrammaticDismiss: () -> Unit,
         onFullEdit: (PendingCaptureCandidate, CaptureUserOverrides?) -> Unit,
+        commitOnDisplayFailure: Boolean = true,
+        onDisplayFailed: () -> Unit = {},
     ) {
-        val request = OverlayRequest(wm, candidate, countdownSec.coerceAtLeast(0), isDryRun, onCommit, onDismiss, onProgrammaticDismiss, onFullEdit)
+        val request = OverlayRequest(
+            wm = wm,
+            candidate = candidate,
+            countdownSec = countdownSec.coerceAtLeast(0),
+            isDryRun = isDryRun,
+            onCommit = onCommit,
+            onDismiss = onDismiss,
+            onProgrammaticDismiss = onProgrammaticDismiss,
+            onFullEdit = onFullEdit,
+            commitOnDisplayFailure = commitOnDisplayFailure,
+            onDisplayFailed = onDisplayFailed,
+        )
         mainHandler.post {
             when (
                 val plan = presentation.onPresent(
@@ -318,19 +358,26 @@ class OverlayFeedbackController(
                     if (plan.toCommitWasDryRun) {
                         prev?.dismissImmediate(notifyDismiss = false)
                     } else if (prev != null && !prev.commitImmediate()) {
-                        plan.toCommit.onCommit(null)
+                        handleFallbackWithoutDisplay(plan.toCommit)
                     } else if (prev == null) {
-                        plan.toCommit.onCommit(null)
+                        handleFallbackWithoutDisplay(plan.toCommit)
                     }
                     launchOverlayView(plan.toShow, plan.loadToken)
                 }
                 OverlayPresentationController.PresentPlan.Enqueued -> Unit
                 is OverlayPresentationController.PresentPlan.CommitEvictedAndEnqueue -> {
-                    if (!plan.evictedToCommit.isDryRun) {
-                        plan.evictedToCommit.onCommit(null)
-                    }
+                    handleFallbackWithoutDisplay(plan.evictedToCommit)
                 }
             }
+        }
+    }
+
+    private fun handleFallbackWithoutDisplay(request: OverlayRequest) {
+        if (request.isDryRun) return
+        if (request.commitOnDisplayFailure) {
+            request.onCommit(null)
+        } else {
+            request.onDisplayFailed()
         }
     }
 
@@ -368,7 +415,7 @@ class OverlayFeedbackController(
                         showNextQueuedIfAny(request)
                     },
                 )
-                val shown = overlay.show()
+                val shown = runCatching { overlay.show() }.getOrDefault(false)
                 when (val outcome = presentation.onLoadFinished(request, loadToken, showSucceeded = shown)) {
                     OverlayPresentationController.LoadCompleteAction.StaleIgnored -> {
                         if (shown) overlay.dismissImmediate(notifyDismiss = false)
@@ -382,7 +429,11 @@ class OverlayFeedbackController(
                         }
                     }
                     is OverlayPresentationController.LoadCompleteAction.ShowFailed -> {
-                        if (outcome.commitFallback) request.onCommit(null)
+                        if (outcome.commitFallback) {
+                            request.onCommit(null)
+                        } else if (!request.isDryRun) {
+                            request.onDisplayFailed()
+                        }
                         if (outcome.nextToLoad != null && outcome.nextLoadToken != null) {
                             launchOverlayView(outcome.nextToLoad, outcome.nextLoadToken)
                         }
@@ -415,10 +466,10 @@ class OverlayFeedbackController(
                     liveUpdate.cancel()
                     first.onProgrammaticDismiss()
                 }
-                plan.drained.drop(1).filterNot { it.isDryRun }.forEach { it.onCommit(null) }
+                plan.drained.drop(1).forEach(::handleFallbackWithoutDisplay)
                 return true
             }
-            plan.drained.filterNot { it.isDryRun }.forEach { it.onCommit(null) }
+            plan.drained.forEach(::handleFallbackWithoutDisplay)
             return false
         }
         val wasVisible = current.dismissImmediate(notifyDismiss = false)
@@ -426,7 +477,7 @@ class OverlayFeedbackController(
             liveUpdate.cancel()
             first.onProgrammaticDismiss()
         }
-        plan.drained.drop(1).filterNot { it.isDryRun }.forEach { it.onCommit(null) }
+        plan.drained.drop(1).forEach(::handleFallbackWithoutDisplay)
         return wasVisible
     }
 

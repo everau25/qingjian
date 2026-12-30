@@ -15,8 +15,13 @@ import com.evenau25.qingjian.domain.port.CaptureGenerationPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CaptureLedgerPort
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
+import com.evenau25.qingjian.domain.port.CaptureUserOverrides
 import com.evenau25.qingjian.domain.port.PendingCaptureCandidate
 import com.evenau25.qingjian.domain.port.RecognitionTaskPort
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.time.ZoneId
 
 /** Attachment relationship between a deferred follow-up and its active overlay/full-edit reservation. */
@@ -329,5 +334,47 @@ internal suspend fun executeSettleFollowUpsAfterDismissOrHandoff(
         } else {
             onReplayIndependent(fu)
         }
+    }
+}
+
+/** Routes overlay "完整编辑" requests through [FullEditHandoffCoordinator] or legacy fallback (keeps CaptureProcessor <= 500L). */
+internal fun routeOverlayFullEditRequest(
+    coordinator: FullEditHandoffCoordinator?,
+    pendingOverlayDedup: PendingOverlayDedupCoordinator,
+    pendingToken: Long?,
+    candidate: PendingCaptureCandidate,
+    overrides: CaptureUserOverrides?,
+    validTaskId: Long?,
+    decisionMeta: String,
+    nowMs: () -> Long,
+    onFallbackMarkDismissed: () -> Unit,
+) {
+    if (coordinator != null) {
+        if (pendingToken != null && pendingOverlayDedup.isDedupParticipant(pendingToken)) {
+            coordinator.startHandoff(pendingToken, candidate, overrides, validTaskId, decisionMeta)
+        } else {
+            pendingToken?.let(pendingOverlayDedup::finishHandedOff)
+            coordinator.startStandaloneHandoff(candidate, overrides, validTaskId, decisionMeta)
+        }
+    } else {
+        if (pendingToken != null) pendingOverlayDedup.beginFullEditHandoff(pendingToken, nowMs())
+        onFallbackMarkDismissed()
+    }
+}
+
+/** Replays expired full-edit handoff follow-ups when no [FullEditHandoffCoordinator] is attached. */
+internal fun launchExpiredHandoffsFallback(
+    runtimeScope: CoroutineScope,
+    expired: List<ExpiredPendingHandoff>,
+    replayFollowUp: suspend (DeferredOverlayFollowUp, Boolean, Boolean) -> CaptureProcessOutcome,
+    onStateChanged: () -> Unit,
+) {
+    runtimeScope.launch(Dispatchers.IO) {
+        for (exp in expired) {
+            for (fu in exp.followUps) {
+                CaptureNoticeFormatter.guardOverlayRecovery { replayFollowUp(fu, false, !fu.samePayment) }
+            }
+        }
+        try { onStateChanged() } catch (ce: CancellationException) { throw ce } catch (_: Exception) { }
     }
 }
