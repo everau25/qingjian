@@ -36,6 +36,15 @@ import com.evenau25.qingjian.domain.usecase.saveAccountValidated as domainSaveAc
 import com.evenau25.qingjian.domain.usecase.saveMerchantRuleValidated as domainSaveMerchantRuleValidated
 import com.evenau25.qingjian.domain.usecase.saveTransactionWithLearning as domainSaveTransactionWithLearning
 import com.evenau25.qingjian.domain.usecase.shouldLearnMerchantCategoryOnSave as domainShouldLearnMerchantCategoryOnSave
+import com.evenau25.qingjian.ui.add.ClaimedDraftHandle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Thin Android-layer IO mutation bridge invoked by [LedgerViewModel]:
@@ -246,3 +255,93 @@ internal suspend fun saveMerchantRuleValidated(
     merchantRuleRepository = merchantRuleRepository,
     nowMs = nowMs,
 )
+
+/**
+ * Executes a transaction save together with its claimed standalone draft settlement (F04).
+ * Binds DB commit outcome and [ClaimedDraftHandle] settlement to the same non-UI IO execution
+ * block so cancelling the ViewModel/UI coroutine before `onResult` reaches Main never strands
+ * a claimed draft or resurrects an already-committed draft:
+ * - Normal completion calls [ClaimedDraftHandle.commit] synchronously BEFORE exiting IO.
+ * - Non-cancellation error calls [ClaimedDraftHandle.release] (when `!dbCommitted`) before rethrow.
+ * - [CancellationException] runs [NonCancellable] on [ioDispatcher] and ONLY calls
+ *   [ClaimedDraftHandle.release] when DB write is confirmed NOT committed (`!enteredSave` or
+ *   `isCommittedInDb(draft.uid) == false`); committed or unconfirmed saves call `commit()`.
+ */
+internal suspend fun executeSaveTransactionWithDraftSettlement(
+    draft: TransactionDraft,
+    editTransactionId: Long?,
+    claimedDraft: ClaimedDraftHandle?,
+    enteredSave: AtomicBoolean,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    saveBlock: suspend () -> Transaction,
+    isCommittedInDb: suspend (String) -> Boolean,
+): Transaction {
+    var dbCommitted = false
+    var settled = false
+    try {
+        if (claimedDraft != null) {
+            currentCoroutineContext().ensureActive()
+        }
+        enteredSave.set(true)
+        val saved = saveBlock()
+        dbCommitted = true
+        claimedDraft?.commit()
+        settled = true
+        return saved
+    } catch (cancel: CancellationException) {
+        if (claimedDraft != null && !settled) {
+            withContext(NonCancellable + ioDispatcher) {
+                settleClaimAfterCancellation(
+                    claimedDraft = claimedDraft,
+                    dbCommitted = dbCommitted,
+                    enteredSave = enteredSave.get(),
+                    editTransactionId = editTransactionId,
+                    draftUid = draft.uid,
+                    isCommittedInDb = isCommittedInDb,
+                )
+            }
+            settled = true
+        }
+        throw cancel
+    } catch (error: Throwable) {
+        if (claimedDraft != null && !settled) {
+            if (dbCommitted) claimedDraft.commit() else claimedDraft.release()
+            settled = true
+        }
+        throw error
+    } finally {
+        if (claimedDraft != null && !settled && !enteredSave.get()) {
+            claimedDraft.release()
+            settled = true
+        }
+    }
+}
+
+private suspend fun settleClaimAfterCancellation(
+    claimedDraft: ClaimedDraftHandle,
+    dbCommitted: Boolean,
+    enteredSave: Boolean,
+    editTransactionId: Long?,
+    draftUid: String,
+    isCommittedInDb: suspend (String) -> Boolean,
+) {
+    when {
+        dbCommitted -> claimedDraft.commit()
+        !enteredSave -> claimedDraft.release()
+        editTransactionId == null && draftUid.isNotBlank() -> {
+            val committed = try {
+                isCommittedInDb(draftUid)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+            if (committed == false) {
+                claimedDraft.release()
+            } else {
+                claimedDraft.commit()
+            }
+        }
+        else -> claimedDraft.commit()
+    }
+}

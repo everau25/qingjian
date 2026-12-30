@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.time.ZoneId
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** Request payload opening [AddTransactionSheet]. */
@@ -53,6 +54,27 @@ data class VersionedAddDraft(
     val draft: SavedAddDraft,
 )
 
+/**
+ * Single-use, thread-safe settlement handle for a claimed standalone manual draft (F04).
+ * Allows the non-UI save execution block and UI result callback to settle the exact claimed
+ * version idempotently at most once.
+ */
+class ClaimedDraftHandle internal constructor(
+    val version: Long,
+    private val storage: AddSheetDraftStorage,
+) {
+    private val settled = AtomicBoolean(false)
+
+    fun commit(): Boolean =
+        if (settled.compareAndSet(false, true)) storage.commitClaim(version) else false
+
+    fun release(): Boolean =
+        if (settled.compareAndSet(false, true)) storage.releaseClaim(version) else false
+
+    val isSettled: Boolean
+        get() = settled.get()
+}
+
 /** Storage seam for transient standalone manual drafts with monotonic version tokens. */
 interface AddSheetDraftStorage {
     fun peek(): SavedAddDraft? = peekVersioned()?.draft
@@ -62,6 +84,9 @@ interface AddSheetDraftStorage {
     fun clearIfVersion(expectedVersion: Long): Boolean
     /** Atomically claims [expectedVersion] for an in-flight commit so new sheets cannot restore it. */
     fun claimForCommit(expectedVersion: Long): Boolean = false
+    /** Atomically claims [expectedVersion] and returns a single-use [ClaimedDraftHandle], or `null`. */
+    fun claimHandleForCommit(expectedVersion: Long): ClaimedDraftHandle? =
+        if (claimForCommit(expectedVersion)) ClaimedDraftHandle(expectedVersion, this) else null
     /** Permanently consumes a previously claimed [expectedVersion] once its commit succeeds. */
     fun commitClaim(expectedVersion: Long): Boolean = clearIfVersion(expectedVersion)
     /** Returns a claimed [expectedVersion] back to storage on failure if not superseded or cleared. */

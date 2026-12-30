@@ -394,7 +394,7 @@ class ShortWindowReachabilityR2Test {
                                 request = AddSheetRequest(key = 1L, editTxId = existingTx.id),
                                 state = state,
                                 zoneId = zone,
-                                onSave = { draft, editTxId, _, onDone ->
+                                onSave = { draft, editTxId, _, _, onDone ->
                                     savedDraft = draft
                                     savedEditId = editTxId
                                     onDone(Result.success(existingTx.copy(amountCents = draft.amountCents)))
@@ -454,7 +454,7 @@ class ShortWindowReachabilityR2Test {
                                 request = AddSheetRequest(key = 2L, editTxId = existingTx.id),
                                 state = state,
                                 zoneId = zone,
-                                onSave = { _, _, _, _ -> throw AssertionError("Save should not fire on cancel") },
+                                onSave = { _, _, _, _, _ -> throw AssertionError("Save should not fire on cancel") },
                                 onManageCategories = {},
                                 onDismiss = { _, reason ->
                                     cancelReasons += reason
@@ -499,7 +499,7 @@ class ShortWindowReachabilityR2Test {
                                 request = AddSheetRequest(key = 10L),
                                 state = state,
                                 zoneId = zone,
-                                onSave = { draft, editTxId, _, onDone ->
+                                onSave = { draft, editTxId, _, _, onDone ->
                                     editTxId shouldBe null
                                     savedAmounts += draft.amountCents
                                     onDone(Result.success(sampleTx(id = 100L + savedAmounts.size, amountCents = draft.amountCents)))
@@ -584,7 +584,7 @@ class ShortWindowReachabilityR2Test {
                             request = AddSheetRequest(key = 20L, editTxId = existingTx.id),
                             state = sampleState(listOf(existingTx)),
                             zoneId = zone,
-                            onSave = { draft, editTxId, _, onDone ->
+                            onSave = { draft, editTxId, _, _, onDone ->
                                 savedId = editTxId
                                 onDone(Result.success(existingTx.copy(amountCents = draft.amountCents)))
                             },

@@ -39,6 +39,7 @@ import com.evenau25.qingjian.domain.usecase.TrashRestoreResult
 import com.evenau25.qingjian.ui.add.AddSheetDismissReason
 import com.evenau25.qingjian.ui.add.AddSheetHostCoordinator
 import com.evenau25.qingjian.ui.add.AddSheetRequest
+import com.evenau25.qingjian.ui.add.ClaimedDraftHandle
 import com.evenau25.qingjian.ui.add.LoadedEditTransaction
 import com.evenau25.qingjian.ui.add.LoadedRefundOriginal
 import com.evenau25.qingjian.ui.add.loadEditTransactionFromRepo
@@ -48,6 +49,7 @@ import com.evenau25.qingjian.ui.assets.AccountDetailTransactions
 import com.evenau25.qingjian.ui.assets.observeAccountDetailTransactionsFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -334,9 +336,25 @@ class LedgerViewModel(
         draft: TransactionDraft,
         editTransactionId: Long? = null,
         fullEditSave: CaptureFullEditSaveRequest? = null,
+        claimedDraft: ClaimedDraftHandle? = null,
         isSheetStillActive: () -> Boolean = { true },
         onResult: (Result<Transaction>) -> Unit = {},
-    ) = runMutation(onResult) { mutations.saveTransaction(draft, editTransactionId, fullEditSave, isSheetStillActive) }
+    ) {
+        val enteredSave = AtomicBoolean(false)
+        val job = launchMutation(onResult) {
+            executeSaveTransactionWithDraftSettlement(
+                draft = draft,
+                editTransactionId = editTransactionId,
+                claimedDraft = claimedDraft,
+                enteredSave = enteredSave,
+                saveBlock = { mutations.saveTransaction(draft, editTransactionId, fullEditSave, isSheetStillActive) },
+                isCommittedInDb = { uid -> data.transactionRepository.getByUid(uid) != null },
+            )
+        }
+        if (claimedDraft != null) {
+            job.invokeOnCompletion { if (!enteredSave.get()) claimedDraft.release() }
+        }
+    }
 
     fun deleteTransactionWithUndo(
         txId: Long,
@@ -425,26 +443,30 @@ class LedgerViewModel(
         onResult: (Result<T>) -> Unit,
         surfaceGlobalError: Boolean = true,
         block: suspend () -> T,
-    ) {
-        viewModelScope.launch {
-            val outcome = try {
-                val value = withContext(Dispatchers.IO) { block() }
-                revision.update { it + 1L }
-                errorMessage.value = null
-                if (upstreamFailed.compareAndSet(true, false)) {
-                    streamEpoch.update { it + 1L }
-                }
-                Result.success(value)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (error: Throwable) {
-                if (surfaceGlobalError) {
-                    errorMessage.value = mutations.friendlyErrorMessage(error)
-                }
-                Result.failure(error)
+    ) { launchMutation(onResult, surfaceGlobalError, block) }
+
+    private fun <T> launchMutation(
+        onResult: (Result<T>) -> Unit,
+        surfaceGlobalError: Boolean = true,
+        block: suspend () -> T,
+    ): Job = viewModelScope.launch {
+        val outcome = try {
+            val value = withContext(Dispatchers.IO) { block() }
+            revision.update { it + 1L }
+            errorMessage.value = null
+            if (upstreamFailed.compareAndSet(true, false)) {
+                streamEpoch.update { it + 1L }
             }
-            onResult(outcome)
+            Result.success(value)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Throwable) {
+            if (surfaceGlobalError) {
+                errorMessage.value = mutations.friendlyErrorMessage(error)
+            }
+            Result.failure(error)
         }
+        onResult(outcome)
     }
 
     override fun onCleared() { addSheetHost.clearOnHostCleared(); super.onCleared() }

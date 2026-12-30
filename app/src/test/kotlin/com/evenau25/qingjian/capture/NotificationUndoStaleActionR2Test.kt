@@ -9,6 +9,7 @@ package com.evenau25.qingjian.capture
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Intent
+import android.service.notification.StatusBarNotification
 import androidx.test.core.app.ApplicationProvider
 import com.evenau25.qingjian.QingJianApp
 import com.evenau25.qingjian.core.Capture
@@ -22,6 +23,7 @@ import com.evenau25.qingjian.domain.model.AppLockStorageFailureKind
 import com.evenau25.qingjian.domain.port.AppLockRepositoryPort
 import com.evenau25.qingjian.domain.port.CaptureIngestResult
 import com.evenau25.qingjian.domain.port.CapturePrepOutcome
+import com.evenau25.qingjian.domain.port.CapturedTxSummary
 import com.evenau25.qingjian.domain.usecase.AppLockUseCase
 import com.evenau25.qingjian.domain.usecase.PinVerifyResult
 import io.kotest.matchers.booleans.shouldBeFalse
@@ -40,10 +42,18 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.annotation.SQLiteMode
 import org.robolectric.shadows.ShadowLooper
 import org.robolectric.shadows.ShadowNotificationManager
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 
 /**
  * Red -> Green regression suite for R13 (stale notification 4701 "撤销" action cleanup):
@@ -378,4 +388,229 @@ class NotificationUndoStaleActionR2Test {
             actionTitlesOf(shadowNm.getNotification(RecognitionLiveUpdate.SAVED_NOTIFICATION_ID)) shouldContainExactly
                 listOf("撤销", "修改")
         }
+
+    @Implements(NotificationManager::class)
+    class FaultyActiveNotificationsShadow : ShadowNotificationManager() {
+        @Implementation
+        override fun getActiveNotifications(): Array<StatusBarNotification> {
+            if (throwOnActiveNotifications.get()) {
+                throw RuntimeException("simulated NotificationManager.getActiveNotifications IPC failure")
+            }
+            return super.getActiveNotifications()
+        }
+
+        companion object {
+            val throwOnActiveNotifications = AtomicBoolean(false)
+        }
+    }
+
+    @Test
+    @Config(shadows = [FaultyActiveNotificationsShadow::class])
+    fun `F05 activeNotifications exception on relock never resurrects dismissed 4701, blocks old undo, and preserves next-gen 4701`() =
+        withBootedApp { app, shadowNm ->
+            FaultyActiveNotificationsShadow.throwOnActiveNotifications.set(false)
+            try {
+                val data = app.dataLayer.shouldNotBeNull()
+                val wechat = data.accountRepository.getAll().first { it.uid == "acc_wechat" }
+
+                data.appLockRepository.setPin("1234", enableLock = true)
+                app.preferencesRepository.refreshFromStorage().shouldBeTrue()
+                data.appLockUseCase.verifyPin("1234").shouldBeInstanceOf<PinVerifyResult.Unlocked>()
+
+                val tx1 = commitSampleBill(app, seq = 6, amountCents = 2_600L)
+                val expectedBalanceAfterTx1 = INITIAL_BALANCE_CENTS - 2_600L
+
+                // 1. Publish 4701 while unlocked and capture old undo PendingIntent.
+                app.liveUpdate.showSaved(tx1.summary).shouldBeTrue()
+                val gen1 = app.liveUpdate.currentSavedNotificationGeneration()
+                actionTitlesOf(shadowNm.getNotification(RecognitionLiveUpdate.SAVED_NOTIFICATION_ID)) shouldContainExactly
+                    listOf("撤销", "修改")
+                val staleUndoIntent = captureUndoIntentFrom4701(shadowNm)
+
+                // 2. User dismisses 4701 before the watchdog polls again.
+                val nm = app.getSystemService(NotificationManager::class.java).shouldNotBeNull()
+                nm.cancel(RecognitionLiveUpdate.SAVED_NOTIFICATION_ID)
+                shadowNm.getNotification(RecognitionLiveUpdate.SAVED_NOTIFICATION_ID) shouldBe null
+
+                // 3. Inject activeNotifications query exception and trigger screen-off relock within 8s TTL.
+                FaultyActiveNotificationsShadow.throwOnActiveNotifications.set(true)
+                app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+                ShadowLooper.idleMainLooper()
+                data.appLockUseCase.currentState().isLocked.shouldBeTrue()
+
+                // Dismissed 4701 MUST NEVER be resurrected as a ghost notification!
+                shadowNm.getNotification(RecognitionLiveUpdate.SAVED_NOTIFICATION_ID) shouldBe null
+
+                // Old undo PendingIntent MUST remain blocked with zero DB writes.
+                val staleTxId = staleUndoIntent.getLongExtra(CaptureNotificationActionReceiver.EXTRA_TX_ID, -1L)
+                val staleTxUid = staleUndoIntent.getStringExtra(CaptureNotificationActionReceiver.EXTRA_TX_UID).orEmpty()
+                CaptureNotificationActionReceiver.executeUndo(app, staleTxId, staleTxUid).shouldBeFalse()
+                data.transactionRepository.getById(tx1.summary.transactionId).shouldNotBeNull()
+                data.accountRepository.getById(wechat.id).shouldNotBeNull().balanceCents shouldBe expectedBalanceAfterTx1
+                data.trashedTransactionRepository.getAll().shouldBeEmpty()
+
+                // 4. Interleave a next save (gen2) after unlocking; stale gen1 reconcile under fault MUST NOT cancel gen2!
+                data.appLockUseCase.verifyPin("1234").shouldBeInstanceOf<PinVerifyResult.Unlocked>()
+                val tx2 = commitSampleBill(app, seq = 7, amountCents = 5_100L)
+                app.liveUpdate.showSaved(tx2.summary).shouldBeTrue()
+                val gen2 = app.liveUpdate.currentSavedNotificationGeneration()
+                (gen2 > gen1).shouldBeTrue()
+
+                app.liveUpdate.reconcileUndoAction(expectedGeneration = gen1).shouldBeFalse()
+                val activeGen2 = shadowNm.getNotification(RecognitionLiveUpdate.SAVED_NOTIFICATION_ID)
+                    .shouldNotBeNull()
+                activeGen2.extras.getCharSequence(Notification.EXTRA_TITLE).toString() shouldContain "51"
+                actionTitlesOf(activeGen2) shouldContainExactly listOf("撤销", "修改")
+
+                // 5. setActiveNotificationsQueryForTesting returning null also yields UNKNOWN without wiping relock lifecycle hooks.
+                app.liveUpdate.setActiveNotificationsQueryForTesting { null }
+                nm.cancel(RecognitionLiveUpdate.SAVED_NOTIFICATION_ID)
+                app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF))
+                ShadowLooper.idleMainLooper()
+                shadowNm.getNotification(RecognitionLiveUpdate.SAVED_NOTIFICATION_ID) shouldBe null
+            } finally {
+                app.liveUpdate.setActiveNotificationsQueryForTesting(null)
+                FaultyActiveNotificationsShadow.throwOnActiveNotifications.set(false)
+            }
+        }
+
+    @Test
+    fun `F05-2 concurrent UNKNOWN relock reconcile interleaved with next-gen save never resurrects or cancels newer 4701`() {
+        fun sampleSummary(id: Long, amountCents: Long) = CapturedTxSummary(
+            transactionId = id,
+            uid = "uid-$id",
+            type = com.evenau25.qingjian.core.bookkeeping.TransactionKind.EXPENSE,
+            amountCents = amountCents,
+            merchant = "商户$id",
+            categoryName = "餐饮",
+            accountName = "微信零钱",
+            occurredAtMs = 1_760_000_000_000L + id,
+            reviewState = com.evenau25.qingjian.domain.model.TransactionReviewState.POSTED,
+            createdAtMs = 1_760_000_000_000L + id,
+        )
+
+        // Case A: Interleave BEFORE notificationPostLock — gen2 posts before gen1 acquires post lock.
+        run {
+            val allowed = AtomicBoolean(true)
+            val beforeCheckEntered = CountDownLatch(1)
+            val releaseBeforeCheck = CountDownLatch(1)
+            val pauseNextCheck = AtomicBoolean(false)
+            val refreshCalls = AtomicInteger(0)
+            val cancelCalls = AtomicInteger(0)
+            val clockMs = AtomicLong(10_000L)
+
+            val tracker = SavedNotificationUndoTracker(
+                undoActionAllowedProvider = { allowed.get() },
+                savedNotificationPresenceProvider = { throw RuntimeException("activeNotifications IPC failure") },
+                refreshWithoutUndo = { _, _ -> refreshCalls.incrementAndGet(); true },
+                cancelSavedNotification = { cancelCalls.incrementAndGet() },
+            )
+            tracker.bindLifecycle(
+                elapsedRealtimeProvider = { clockMs.get() },
+                reconcileBeforeCheck = {
+                    if (pauseNextCheck.compareAndSet(true, false)) {
+                        beforeCheckEntered.countDown()
+                        releaseBeforeCheck.await(5, TimeUnit.SECONDS).shouldBeTrue()
+                    }
+                },
+            )
+
+            tracker.postSavedSlot(sampleSummary(1L, 1_200L), null, false, true) { true }.shouldBeTrue()
+            val gen1 = tracker.currentGeneration()
+            allowed.set(false)
+            pauseNextCheck.set(true)
+
+            val reconcileResult = AtomicBoolean(true)
+            val t1 = thread(start = true) {
+                reconcileResult.set(tracker.reconcile(expectedGeneration = gen1))
+            }
+            beforeCheckEntered.await(5, TimeUnit.SECONDS).shouldBeTrue()
+
+            // Before t1 acquires notificationPostLock, user unlocks and next save (gen2) replaces 4701.
+            allowed.set(true)
+            tracker.postSavedSlot(sampleSummary(2L, 3_400L), null, false, true) { true }.shouldBeTrue()
+            val gen2 = tracker.currentGeneration()
+            (gen2 > gen1).shouldBeTrue()
+
+            releaseBeforeCheck.countDown()
+            t1.join(5_000L)
+            t1.isAlive.shouldBeFalse()
+
+            reconcileResult.get().shouldBeFalse()
+            refreshCalls.get() shouldBe 0
+            cancelCalls.get() shouldBe 0
+            tracker.currentGeneration() shouldBe gen2
+        }
+
+        // Case B: Interleave DURING notificationPostLock while presence query throws — gen1 cancels strictly BEFORE gen2 posts!
+        run {
+            val allowed = AtomicBoolean(true)
+            val presenceEntered = CountDownLatch(1)
+            val releasePresence = CountDownLatch(1)
+            val pauseNextPresence = AtomicBoolean(false)
+            val refreshCalls = AtomicInteger(0)
+            val events = Collections.synchronizedList(mutableListOf<String>())
+            val clockMs = AtomicLong(20_000L)
+
+            val tracker = SavedNotificationUndoTracker(
+                undoActionAllowedProvider = { allowed.get() },
+                savedNotificationPresenceProvider = {
+                    if (pauseNextPresence.compareAndSet(true, false)) {
+                        presenceEntered.countDown()
+                        releasePresence.await(5, TimeUnit.SECONDS).shouldBeTrue()
+                    }
+                    throw RuntimeException("activeNotifications binder failure")
+                },
+                refreshWithoutUndo = { _, _ ->
+                    refreshCalls.incrementAndGet()
+                    events += "refresh"
+                    true
+                },
+                cancelSavedNotification = { events += "cancel:4701" },
+            )
+            tracker.bindLifecycle(elapsedRealtimeProvider = { clockMs.get() })
+
+            tracker.postSavedSlot(sampleSummary(10L, 1_800L), null, false, true) {
+                events += "post:tx1"
+                true
+            }.shouldBeTrue()
+            val gen1 = tracker.currentGeneration()
+
+            // First verify stillAllowed == true with UNKNOWN does NOT call notify or cancel and keeps tracking.
+            tracker.reconcile(expectedGeneration = gen1).shouldBeFalse()
+            refreshCalls.get() shouldBe 0
+            events shouldContainExactly listOf("post:tx1")
+
+            // Now relock -> reconcile holds notificationPostLock while presence query pauses & throws.
+            allowed.set(false)
+            pauseNextPresence.set(true)
+            val reconcileResult = AtomicBoolean(false)
+            val tRelock = thread(start = true) {
+                reconcileResult.set(tracker.reconcile(expectedGeneration = gen1))
+            }
+            presenceEntered.await(5, TimeUnit.SECONDS).shouldBeTrue()
+
+            // Concurrently start gen2 save -> must block on notificationPostLock until gen1's cancel completes!
+            allowed.set(true)
+            val tNextSave = thread(start = true) {
+                tracker.postSavedSlot(sampleSummary(20L, 4_900L), null, false, true) {
+                    events += "post:tx2"
+                    true
+                }.shouldBeTrue()
+            }
+            // Give tNextSave a brief moment to contend on notificationPostLock while tRelock still holds it.
+            Thread.sleep(60L)
+            events shouldContainExactly listOf("post:tx1")
+
+            releasePresence.countDown()
+            tRelock.join(5_000L)
+            tNextSave.join(5_000L)
+            tRelock.isAlive.shouldBeFalse()
+            tNextSave.isAlive.shouldBeFalse()
+
+            reconcileResult.get().shouldBeTrue()
+            refreshCalls.get() shouldBe 0
+            events shouldContainExactly listOf("post:tx1", "cancel:4701", "post:tx2")
+        }
+    }
 }

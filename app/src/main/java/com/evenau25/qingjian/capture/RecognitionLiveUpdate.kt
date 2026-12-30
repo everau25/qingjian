@@ -20,6 +20,7 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.service.notification.StatusBarNotification
 import com.evenau25.qingjian.core.Money
 import com.evenau25.qingjian.core.bookkeeping.TransactionKind
 import com.evenau25.qingjian.domain.model.TransactionReviewState
@@ -48,9 +49,17 @@ class RecognitionLiveUpdate(
 ) {
     private val appContext = context.applicationContext
     private val manager: NotificationManager? = appContext.getSystemService(NotificationManager::class.java)
+
+    @Volatile
+    private var activeNotificationsQuery: (NotificationManager) -> Array<StatusBarNotification>? = {
+        it.activeNotifications
+    }
+
     private val undoTracker = SavedNotificationUndoTracker(
         undoActionAllowedProvider = undoActionAllowedProvider,
-        isSavedNotificationStillPosted = { manager?.let(::isSavedNotificationStillPosted) == true },
+        savedNotificationPresenceProvider = {
+            manager?.let(::querySavedNotificationPresence) ?: SavedNotificationPresence.DISMISSED
+        },
         refreshWithoutUndo = { active, remainingMs ->
             val nm = manager ?: return@SavedNotificationUndoTracker false
             postSavedNotification(
@@ -64,6 +73,12 @@ class RecognitionLiveUpdate(
         },
         cancelSavedNotification = { manager?.cancel(SAVED_NOTIFICATION_ID) },
     )
+
+    internal fun setActiveNotificationsQueryForTesting(
+        query: ((NotificationManager) -> Array<StatusBarNotification>?)?,
+    ) {
+        activeNotificationsQuery = query ?: { it.activeNotifications }
+    }
 
     internal fun bindUndoLifecycle(
         elapsedRealtimeProvider: () -> Long = SystemClock::elapsedRealtime,
@@ -183,9 +198,17 @@ class RecognitionLiveUpdate(
         }.getOrDefault(false)
     }
 
-    private fun isSavedNotificationStillPosted(nm: NotificationManager): Boolean {
-        val active = runCatching { nm.activeNotifications }.getOrNull() ?: return true
-        return active.any { it.id == SAVED_NOTIFICATION_ID }
+    internal fun querySavedNotificationPresence(nm: NotificationManager): SavedNotificationPresence {
+        val active = try {
+            activeNotificationsQuery(nm)
+        } catch (_: Throwable) {
+            return SavedNotificationPresence.UNKNOWN
+        } ?: return SavedNotificationPresence.UNKNOWN
+        return if (active.any { it.id == SAVED_NOTIFICATION_ID }) {
+            SavedNotificationPresence.POSTED
+        } else {
+            SavedNotificationPresence.DISMISSED
+        }
     }
 
     fun showNotice(

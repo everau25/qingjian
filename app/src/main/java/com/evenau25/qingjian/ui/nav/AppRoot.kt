@@ -365,10 +365,10 @@ fun AppRoot(
                             onLoadLedgerTransactions = viewModel::loadLedgerTransactions,
                             acquireController = viewModel::acquireAddSheetController,
                             isRequestActive = { viewModel.isAddSheetRequestActive(req.key) },
-                            onSave = { draft, editId, fullEditSave, onDone ->
+                            onSave = { draft, editId, fullEditSave, claimedDraft, onDone ->
                                 viewModel.saveTransaction(
                                     draft = draft, editTransactionId = editId, fullEditSave = fullEditSave,
-                                    isSheetStillActive = { viewModel.isAddSheetRequestActive(req.key) }, onResult = onDone,
+                                    claimedDraft = claimedDraft, isSheetStillActive = { viewModel.isAddSheetRequestActive(req.key) }, onResult = onDone,
                                 )
                             },
                             onManageCategories = { navController.navigate(CategoryManageRoute) },

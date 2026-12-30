@@ -69,7 +69,7 @@ internal fun AddTransactionSheet(
     request: AddSheetRequest,
     state: MainUiState,
     zoneId: ZoneId,
-    onSave: (draft: TransactionDraft, editTxId: Long?, fullEditSave: CaptureFullEditSaveRequest?, onDone: (Result<Transaction>) -> Unit) -> Unit,
+    onSave: (draft: TransactionDraft, editTxId: Long?, fullEditSave: CaptureFullEditSaveRequest?, claimedDraft: ClaimedDraftHandle?, onDone: (Result<Transaction>) -> Unit) -> Unit,
     onManageCategories: () -> Unit,
     onDismiss: (savedDraft: Boolean, reason: AddSheetDismissReason) -> Unit,
     onLoadEditTransaction: suspend (Long) -> LoadedEditTransaction? = { null },
@@ -155,7 +155,7 @@ internal fun AddTransactionSheet(
             val submittedController = controller
             val checkStillActive = isRequestActive
             val dismissThisRequest = onDismiss
-            onSave(decision.draft, decision.editTxId, decision.fullEditSave) { result ->
+            onSave(decision.draft, decision.editTxId, decision.fullEditSave, decision.claimedDraft) { result ->
                 if (submittedController.onSaveResult(
                         result = result,
                         keepOpen = keepOpen,

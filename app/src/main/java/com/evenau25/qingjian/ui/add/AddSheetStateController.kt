@@ -46,7 +46,7 @@ internal data class AddSheetFormState(
     val pendingPickedDate: LocalDate? = null,
     val draftBannerVisible: Boolean = false,
     val consumedDraftVersion: Long? = null,
-    val claimedDraftVersion: Long? = null,
+    val claimedDraft: ClaimedDraftHandle? = null,
     val activeDialog: ActiveSheetDialog = ActiveSheetDialog.NONE,
     val validationError: String? = null,
     val saving: Boolean = false,
@@ -84,6 +84,7 @@ internal sealed interface AddSheetSubmitDecision {
         val draft: TransactionDraft,
         val editTxId: Long?,
         val fullEditSave: CaptureFullEditSaveRequest? = null,
+        val claimedDraft: ClaimedDraftHandle? = null,
     ) : AddSheetSubmitDecision
 }
 
@@ -200,7 +201,7 @@ internal class AddSheetStateController private constructor(
             calcState = nextCalc, merchant = "", note = "", discountCents = 0L, refundOfId = null,
             refundSelectionEpoch = it.refundSelectionEpoch + 1L,
             refundAutoFill = RefundAutoFillState(), draftBannerVisible = false,
-            consumedDraftVersion = null, claimedDraftVersion = null,
+            consumedDraftVersion = null, claimedDraft = null,
         ) }
     }
 
@@ -317,12 +318,13 @@ internal class AddSheetStateController private constructor(
         } else {
             null
         }
-        val claimedVersion = cur.consumedDraftVersion?.takeIf(draftStorage::claimForCommit)
-        update { it.copy(saving = true, validationError = null, claimedDraftVersion = claimedVersion) }
+        val claimedDraft = cur.consumedDraftVersion?.let(draftStorage::claimHandleForCommit)
+        update { it.copy(saving = true, validationError = null, claimedDraft = claimedDraft) }
         return AddSheetSubmitDecision.ReadyToSave(
             draft = draft,
             editTxId = cur.editingTx?.id,
             fullEditSave = fullEditSave,
+            claimedDraft = claimedDraft,
         )
     }
 
@@ -338,9 +340,9 @@ internal class AddSheetStateController private constructor(
         isRequestActive: Boolean = true,
     ): Boolean = result.fold(
         onSuccess = {
-            val claimedVersion = state.claimedDraftVersion
-            if (claimedVersion != null) {
-                draftStorage.commitClaim(claimedVersion)
+            val claimed = state.claimedDraft
+            if (claimed != null) {
+                claimed.commit()
             } else {
                 state.consumedDraftVersion?.let(draftStorage::clearIfVersion)
             }
@@ -350,7 +352,7 @@ internal class AddSheetStateController private constructor(
                         saving = false,
                         skipDraftSaveOnDispose = true,
                         consumedDraftVersion = null,
-                        claimedDraftVersion = null,
+                        claimedDraft = null,
                         draftBannerVisible = false,
                         activePrefill = null,
                     )
@@ -363,7 +365,7 @@ internal class AddSheetStateController private constructor(
                         saving = false,
                         skipDraftSaveOnDispose = true,
                         consumedDraftVersion = null,
-                        claimedDraftVersion = null,
+                        claimedDraft = null,
                         draftBannerVisible = false,
                     )
                 }
@@ -384,7 +386,7 @@ internal class AddSheetStateController private constructor(
                     refundAutoFill = r.refundAutoFill,
                     draftBannerVisible = false,
                     consumedDraftVersion = null,
-                    claimedDraftVersion = null,
+                    claimedDraft = null,
                     categoryEdited = false,
                     accountEdited = false,
                     activePrefill = null,
@@ -396,15 +398,15 @@ internal class AddSheetStateController private constructor(
             false
         },
         onFailure = { err ->
-            state.claimedDraftVersion?.let(draftStorage::releaseClaim)
+            state.claimedDraft?.release()
             if (!isRequestActive) {
-                update { it.copy(saving = false, claimedDraftVersion = null) }
+                update { it.copy(saving = false, claimedDraft = null) }
                 return@fold false
             }
             update {
                 it.copy(
                     saving = false,
-                    claimedDraftVersion = null,
+                    claimedDraft = null,
                     validationError = maskMoneyInMessage(err.message ?: "保存失败，请检查输入", privacyMask),
                 )
             }

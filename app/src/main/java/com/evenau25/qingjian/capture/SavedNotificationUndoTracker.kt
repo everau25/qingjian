@@ -12,6 +12,13 @@ import android.os.Looper
 import android.os.SystemClock
 import com.evenau25.qingjian.domain.port.CapturedTxSummary
 
+/** Three-state presence result of querying system active notifications for slot 4701 (F05). */
+internal enum class SavedNotificationPresence {
+    POSTED,
+    DISMISSED,
+    UNKNOWN,
+}
+
 /** Snapshot of an active notification 4701 currently exposing a "撤销" action button. */
 internal data class ActiveUndoNotification(
     val generation: Long,
@@ -32,7 +39,7 @@ internal data class ActiveUndoNotification(
  */
 internal class SavedNotificationUndoTracker(
     private val undoActionAllowedProvider: () -> Boolean,
-    private val isSavedNotificationStillPosted: () -> Boolean,
+    private val savedNotificationPresenceProvider: () -> SavedNotificationPresence,
     private val refreshWithoutUndo: (ActiveUndoNotification, Long) -> Boolean,
     private val cancelSavedNotification: () -> Unit,
     private val savedTimeoutMs: Long = RecognitionLiveUpdate.SAVED_TIMEOUT_MS,
@@ -147,11 +154,11 @@ internal class SavedNotificationUndoTracker(
         val nowElapsed = elapsedRealtimeProvider()
         val stillAllowed = runCatching { undoActionAllowedProvider() }.getOrDefault(false)
         if (stillAllowed) {
-            val stillPosted = isSavedNotificationStillPosted()
+            val presence = querySavedNotificationPresence()
             synchronized(stateLock) {
                 val current = activeUndoNotification
                 if (current == null || current.generation != candidate.generation) return false
-                if (!stillPosted || nowElapsed >= current.expiresAtElapsedMs) {
+                if (presence == SavedNotificationPresence.DISMISSED || nowElapsed >= current.expiresAtElapsedMs) {
                     cancelPendingWatchdogLocked()
                     activeUndoNotification = null
                 } else {
@@ -172,19 +179,30 @@ internal class SavedNotificationUndoTracker(
                 current
             } ?: return@synchronized false
 
-            if (!isSavedNotificationStillPosted()) return@synchronized false
-            val remainingMs = toRevoke.expiresAtElapsedMs - elapsedRealtimeProvider()
-            val refreshed = if (remainingMs > 0L) {
-                refreshWithoutUndo(toRevoke, remainingMs)
-            } else {
-                false
+            when (querySavedNotificationPresence()) {
+                SavedNotificationPresence.DISMISSED -> false
+                SavedNotificationPresence.UNKNOWN -> {
+                    runCatching { cancelSavedNotification() }
+                    true
+                }
+                SavedNotificationPresence.POSTED -> {
+                    val remainingMs = toRevoke.expiresAtElapsedMs - elapsedRealtimeProvider()
+                    val refreshed = if (remainingMs > 0L) {
+                        refreshWithoutUndo(toRevoke, remainingMs)
+                    } else {
+                        false
+                    }
+                    if (!refreshed) {
+                        runCatching { cancelSavedNotification() }
+                    }
+                    true
+                }
             }
-            if (!refreshed) {
-                runCatching { cancelSavedNotification() }
-            }
-            true
         }
     }
+
+    private fun querySavedNotificationPresence(): SavedNotificationPresence =
+        runCatching { savedNotificationPresenceProvider() }.getOrDefault(SavedNotificationPresence.UNKNOWN)
 
     private fun invalidateLocked() {
         synchronized(stateLock) {
