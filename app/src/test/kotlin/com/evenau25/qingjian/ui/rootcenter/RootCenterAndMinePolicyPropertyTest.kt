@@ -33,7 +33,8 @@ import io.kotest.property.arbitrary.element
 import io.kotest.property.arbitrary.int
 import io.kotest.property.arbitrary.list
 import io.kotest.property.arbitrary.long
-import io.kotest.property.arbitrary.set
+import io.kotest.property.arbitrary.map
+import io.kotest.property.arbitrary.withEdgecases
 import io.kotest.property.checkAll
 import io.kotest.property.exhaustive.boolean
 import io.kotest.property.exhaustive.collection
@@ -67,7 +68,18 @@ class RootCenterAndMinePolicyPropertyTest {
         testName = "bank_notify_toggle_all_preserves_wechat_switch",
     ) { config ->
         val allBankIds = BankNotificationApp.entries.map { it.id }
-        val subsetArb = Arb.set(Arb.element(allBankIds), 0..allBankIds.size)
+        val subsetArb = Arb.list(Arb.boolean(), allBankIds.size..allBankIds.size)
+            .map { flags ->
+                buildSet {
+                    allBankIds.forEachIndexed { idx, id -> if (flags[idx]) add(id) }
+                }
+            }
+            .withEdgecases(
+                emptySet(),
+                allBankIds.toSet(),
+                setOf(BankNotificationApp.WECHAT_NOTIFY.id),
+                BankNotificationApp.defaultEnabledIds,
+            )
 
         checkAll(config, subsetArb, Arb.boolean()) { currentIds, enableAllDefaults ->
             val hadWechat = BankNotificationApp.WECHAT_NOTIFY.id in currentIds
