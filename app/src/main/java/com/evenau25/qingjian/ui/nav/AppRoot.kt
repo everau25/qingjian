@@ -260,7 +260,7 @@ fun AppRoot(
             }
             composable<AccountDetailRoute>(enterTransition = { subIn }, exitTransition = { subOut }, popEnterTransition = { popIn }, popExitTransition = { popOut }) { entry ->
                 val r = entry.toRoute<AccountDetailRoute>()
-                AccountDetailScreen(r.accountId, state, viewModel, onBack = { navController.popBackStack() }, onEditAccount = { navController.navigate(AccountEditRoute(it)) }, onEditTx = { viewModel.openAddSheet(editTxId = it) })
+                AccountDetailScreen(r.accountId, state, viewModel, onBack = { navController.popBackStack() }, onEditAccount = { navController.navigate(AccountEditRoute(it)) }, onEditTx = { viewModel.openAddSheet(editTxId = it) }, onRefundTx = { viewModel.openAddSheet(refundOfTxId = it) })
             }
             composable<AccountEditRoute>(enterTransition = { subIn }, exitTransition = { subOut }, popEnterTransition = { popIn }, popExitTransition = { popOut }) { entry ->
                 AccountEditScreen(

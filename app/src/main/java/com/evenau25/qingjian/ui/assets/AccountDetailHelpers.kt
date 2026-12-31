@@ -23,9 +23,12 @@ import kotlinx.coroutines.flow.mapLatest
 @Immutable
 data class AccountDetailTransactions(
     val transactions: List<Transaction> = emptyList(),
-    val existingRefundParentIds: Set<Long> = emptySet(),
+    val refundParentsById: Map<Long, Transaction> = emptyMap(),
     val refundedByOriginalId: Map<Long, Long> = emptyMap(),
-)
+) {
+    val existingRefundParentIds: Set<Long>
+        get() = refundParentsById.keys
+}
 
 /** Semantic financial direction for reconciliation delta display. */
 internal enum class ReconcileDiffTone {
@@ -76,30 +79,40 @@ internal fun isOrphanedAccountRefund(
 ): Boolean = tx.refundOfId != null && tx.refundOfId !in existingRefundParentIds
 
 /**
- * Verifies true existence of every `refundOfId` referenced by [accountTransactions] across ALL ledgers:
- * uses an in-memory fast path for parents already present in [accountTransactions], and queries
- * [TransactionRepositoryPort.getById] for cross-account / cross-ledger parents.
+ * Resolves full parent [Transaction] records for every `refundOfId` referenced by
+ * [accountTransactions] across ALL ledgers: uses an in-memory fast path for parents already
+ * present in [accountTransactions], and queries [TransactionRepositoryPort.getById] only for
+ * cross-account / cross-ledger parents.
+ */
+internal suspend fun resolveRefundParentsById(
+    accountTransactions: List<Transaction>,
+    txRepo: TransactionRepositoryPort,
+): Map<Long, Transaction> {
+    if (accountTransactions.isEmpty()) return emptyMap()
+    val accountTxById = HashMap<Long, Transaction>(accountTransactions.size)
+    val neededParentIds = HashSet<Long>()
+    for (tx in accountTransactions) {
+        accountTxById[tx.id] = tx
+        tx.refundOfId?.let { neededParentIds.add(it) }
+    }
+    if (neededParentIds.isEmpty()) return emptyMap()
+    val parentsById = HashMap<Long, Transaction>(neededParentIds.size)
+    for (parentId in neededParentIds) {
+        val parent = accountTxById[parentId] ?: txRepo.getById(parentId)
+        if (parent != null) {
+            parentsById[parentId] = parent
+        }
+    }
+    return parentsById
+}
+
+/**
+ * Verifies true existence of every `refundOfId` referenced by [accountTransactions] across ALL ledgers.
  */
 internal suspend fun resolveExistingRefundParentIds(
     accountTransactions: List<Transaction>,
     txRepo: TransactionRepositoryPort,
-): Set<Long> {
-    if (accountTransactions.isEmpty()) return emptySet()
-    val neededParentIds = HashSet<Long>()
-    val accountTxIds = HashSet<Long>(accountTransactions.size)
-    for (tx in accountTransactions) {
-        accountTxIds.add(tx.id)
-        tx.refundOfId?.let { neededParentIds.add(it) }
-    }
-    if (neededParentIds.isEmpty()) return emptySet()
-    val existing = HashSet<Long>(neededParentIds.size)
-    for (parentId in neededParentIds) {
-        if (parentId in accountTxIds || txRepo.getById(parentId) != null) {
-            existing.add(parentId)
-        }
-    }
-    return existing
-}
+): Set<Long> = resolveRefundParentsById(accountTransactions, txRepo).keys
 
 internal suspend fun resolveAccountRefundedByOriginalId(
     accountTransactions: List<Transaction>,
@@ -118,9 +131,20 @@ internal suspend fun resolveAccountDetailTransactions(
     txRepo: TransactionRepositoryPort,
 ): AccountDetailTransactions = AccountDetailTransactions(
     transactions = accountTransactions,
-    existingRefundParentIds = resolveExistingRefundParentIds(accountTransactions, txRepo),
+    refundParentsById = resolveRefundParentsById(accountTransactions, txRepo),
     refundedByOriginalId = resolveAccountRefundedByOriginalId(accountTransactions, txRepo),
 )
+
+internal fun resolveAccountDetailErrorSnackbarMessage(errorMessage: String?): String? =
+    errorMessage?.trim()?.takeIf { it.isNotEmpty() }
+
+internal fun shouldShowAccountDetailErrorEffectSnackbar(
+    incomingError: String?,
+    lastHandledError: String?,
+): Boolean {
+    val normalized = resolveAccountDetailErrorSnackbarMessage(incomingError) ?: return false
+    return normalized != lastHandledError
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun observeAccountDetailTransactionsFlow(

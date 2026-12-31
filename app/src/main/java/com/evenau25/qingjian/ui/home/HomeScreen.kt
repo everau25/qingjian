@@ -46,9 +46,20 @@ import com.evenau25.qingjian.ui.components.QingJianSnackbarHost
 import com.evenau25.qingjian.ui.components.RootRecoveryBanner
 import com.evenau25.qingjian.ui.components.SummarySkeletonCard
 import com.evenau25.qingjian.ui.components.SwipeableTransactionRow
+import com.evenau25.qingjian.ui.components.TransactionMultiSelectBar
+import com.evenau25.qingjian.ui.components.countSelectedPendingReview
+import com.evenau25.qingjian.ui.components.extractTodayTransactionIds
+import com.evenau25.qingjian.ui.components.formatBatchDeleteDialogMessage
+import com.evenau25.qingjian.ui.components.formatBatchDeleteSuccessMessage
+import com.evenau25.qingjian.ui.components.isAllVisibleSelected
+import com.evenau25.qingjian.ui.components.isExactTodaySelection
 import com.evenau25.qingjian.ui.components.reconcileRevealedRowId
+import com.evenau25.qingjian.ui.components.reconcileVisibleSelection
 import com.evenau25.qingjian.ui.components.shouldCollapseRevealedRowOnScroll
 import com.evenau25.qingjian.ui.components.shouldShowHomeRootRecoveryBanner
+import com.evenau25.qingjian.ui.components.toggleSelectAllVisible
+import com.evenau25.qingjian.ui.components.toggleSelectToday
+import com.evenau25.qingjian.ui.components.toggleSingleTransactionSelection
 import com.evenau25.qingjian.ui.lock.LocalAppLocked
 import com.evenau25.qingjian.ui.lock.shouldShowInAppModal
 import com.evenau25.qingjian.ui.state.LedgerViewModel
@@ -77,53 +88,63 @@ fun HomeScreen(
     var searchExpanded by rememberSaveable { mutableStateOf(state.activeFilter.isActive) }
     val selectionScope = selectionScopeOf(state)
     var lastSelectionScope by remember { mutableStateOf(selectionScope) }
+    var selectionModeActive by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var revealedTxId by remember { mutableStateOf<Long?>(null) }
     var detailTxId by remember { mutableStateOf<Long?>(null) }
     var showLedgerPicker by remember { mutableStateOf(false) }
     var showMonthPicker by remember { mutableStateOf(false) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var batchBusy by remember { mutableStateOf(false) }
     var lastHandledError by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val activeSelectedIds = reconcileSelectionOnScopeChange(lastSelectionScope, selectionScope, selectedIds)
-    val inSelectionMode = activeSelectedIds.isNotEmpty()
     val searchActive = isHomeSearchActive(searchExpanded, state.activeFilter.isActive)
     val privacyMask = state.prefs.privacyMaskEnabled
-    val allVisibleIds = remember(state.filteredMonthTransactions) {
-        state.filteredMonthTransactions.mapTo(HashSet()) { it.id }
+    val allVisibleIds = remember(state.filteredMonthTransactions) { state.filteredMonthTransactions.mapTo(HashSet()) { it.id } }
+    val todayVisibleIds = remember(state.filteredMonthTransactions, state.today, viewModel.zoneId) {
+        extractTodayTransactionIds(state.filteredMonthTransactions, state.today, viewModel.zoneId)
     }
+    val scopeMatches = lastSelectionScope == selectionScope
+    val scopeSelectedIds = reconcileSelectionOnScopeChange(lastSelectionScope, selectionScope, selectedIds)
+    val reconciledSelection = reconcileVisibleSelection(selectionModeActive && scopeMatches, scopeSelectedIds, allVisibleIds)
+    val inSelectionMode = reconciledSelection.selectionModeActive
+    val activeSelectedIds = reconciledSelection.selectedIds
     val activeRevealedTxId = reconcileRevealedRowId(revealedTxId, allVisibleIds, inSelectionMode)
-    val selectedPendingReviewCount = remember(activeSelectedIds, state.allLedgerTransactions) {
-        if (activeSelectedIds.isEmpty()) {
-            0
-        } else {
-            state.allLedgerTransactions.count {
-                it.id in activeSelectedIds && it.reviewState == TransactionReviewState.REVIEW
-            }
-        }
+    val selectedPendingReviewCount = remember(state.filteredMonthTransactions, activeSelectedIds) {
+        countSelectedPendingReview(state.filteredMonthTransactions, activeSelectedIds)
+    }
+
+    fun exitSelectionMode() { selectionModeActive = false; selectedIds = emptySet(); showBatchDeleteConfirm = false }
+
+    fun showInfoSnackbar(message: String) {
+        scope.launch { snackbarHostState.currentSnackbarData?.dismiss(); snackbarHostState.showSnackbar(message) }
     }
 
     LaunchedEffect(selectionScope) {
         if (lastSelectionScope != selectionScope) {
-            selectedIds = emptySet()
-            revealedTxId = null
-            showBatchDeleteConfirm = false
-            lastSelectionScope = selectionScope
+            exitSelectionMode(); revealedTxId = null; lastSelectionScope = selectionScope
+        }
+    }
+
+    LaunchedEffect(allVisibleIds) {
+        if (allVisibleIds.isEmpty()) {
+            exitSelectionMode()
+        } else {
+            val pruned = selectedIds.intersect(allVisibleIds)
+            if (pruned != selectedIds) selectedIds = pruned
+            if (pruned.isEmpty() || activeSelectedIds.isEmpty()) showBatchDeleteConfirm = false
         }
     }
 
     LaunchedEffect(listState.isScrollInProgress) {
-        if (shouldCollapseRevealedRowOnScroll(listState.isScrollInProgress, revealedTxId != null)) {
-            revealedTxId = null
-        }
+        if (shouldCollapseRevealedRowOnScroll(listState.isScrollInProgress, revealedTxId != null)) revealedTxId = null
     }
 
     BackHandler(enabled = inSelectionMode || activeRevealedTxId != null || searchActive) {
         if (inSelectionMode) {
-            selectedIds = emptySet()
-            showBatchDeleteConfirm = false
+            if (!batchBusy) exitSelectionMode()
         } else if (activeRevealedTxId != null) {
             revealedTxId = null
         } else {
@@ -133,51 +154,35 @@ fun HomeScreen(
         }
     }
 
+    suspend fun presentErrorSnackbar(msg: String) {
+        snackbarHostState.currentSnackbarData?.dismiss()
+        val res = snackbarHostState.showSnackbar(msg, actionLabel = "知道了", duration = SnackbarDuration.Long)
+        if (res == SnackbarResult.ActionPerformed) viewModel.clearError()
+    }
+
     fun showErrorSnackbar(rawMessage: String?) {
         val msg = resolveHomeErrorSnackbarMessage(rawMessage) ?: return
         lastHandledError = msg
-        scope.launch {
-            snackbarHostState.currentSnackbarData?.dismiss()
-            val res = snackbarHostState.showSnackbar(
-                message = msg,
-                actionLabel = "知道了",
-                duration = SnackbarDuration.Long,
-            )
-            if (res == SnackbarResult.ActionPerformed) viewModel.clearError()
-        }
+        scope.launch { presentErrorSnackbar(msg) }
     }
 
     LaunchedEffect(state.errorMessage) {
         val msg = resolveHomeErrorSnackbarMessage(state.errorMessage)
-        if (msg == null) {
-            lastHandledError = null
-            return@LaunchedEffect
-        }
+        if (msg == null) { lastHandledError = null; return@LaunchedEffect }
         if (!shouldShowHomeErrorEffectSnackbar(msg, lastHandledError)) return@LaunchedEffect
         lastHandledError = msg
-        snackbarHostState.currentSnackbarData?.dismiss()
-        val res = snackbarHostState.showSnackbar(
-            message = msg,
-            actionLabel = "知道了",
-            duration = SnackbarDuration.Long,
-        )
-        if (res == SnackbarResult.ActionPerformed) viewModel.clearError()
+        presentErrorSnackbar(msg)
     }
 
     fun deleteWithUndo(txId: Long) {
         if (revealedTxId == txId) revealedTxId = null
-        viewModel.deleteTransactionWithUndo(
-            txId = txId,
-            onFailure = { showErrorSnackbar(viewModel.friendlyErrorMessage(it)) },
-        ) { deleted ->
+        viewModel.deleteTransactionWithUndo(txId = txId, onFailure = { showErrorSnackbar(viewModel.friendlyErrorMessage(it)) }) { deleted ->
             scope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
-                val res = snackbarHostState.showSnackbar(
-                    message = "已移入回收站（保留 30 天）",
-                    actionLabel = "撤销",
-                    duration = SnackbarDuration.Long,
-                )
-                if (res == SnackbarResult.ActionPerformed) viewModel.restoreDeletedTransaction(deleted)
+                val res = snackbarHostState.showSnackbar("已移入回收站（保留 30 天）", actionLabel = "撤销", duration = SnackbarDuration.Long)
+                if (res == SnackbarResult.ActionPerformed) {
+                    viewModel.restoreDeletedTransaction(deleted, onResult = { r -> r.onFailure { showErrorSnackbar(viewModel.friendlyErrorMessage(it)) } })
+                }
             }
         }
     }
@@ -185,31 +190,34 @@ fun HomeScreen(
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(modifier = Modifier.fillMaxSize()) {
             if (inSelectionMode) {
-                MultiSelectTopBar(
+                TransactionMultiSelectBar(
                     selectedCount = activeSelectedIds.size,
-                    allSelected = allVisibleIds.isNotEmpty() && activeSelectedIds.containsAll(allVisibleIds),
-                    onClose = { selectedIds = emptySet(); showBatchDeleteConfirm = false },
-                    onToggleSelectAll = {
-                        selectedIds = if (activeSelectedIds.containsAll(allVisibleIds)) emptySet() else allVisibleIds
-                    },
-                    onDeleteSelected = { showBatchDeleteConfirm = true },
+                    todayCount = todayVisibleIds.size,
+                    totalCount = allVisibleIds.size,
+                    todaySelected = isExactTodaySelection(activeSelectedIds, todayVisibleIds),
+                    allSelected = isAllVisibleSelected(activeSelectedIds, allVisibleIds),
+                    onClose = { if (!batchBusy) exitSelectionMode() },
+                    onToggleSelectToday = { selectedIds = toggleSelectToday(activeSelectedIds, todayVisibleIds) },
+                    onToggleSelectAll = { selectedIds = toggleSelectAllVisible(activeSelectedIds, allVisibleIds) },
+                    onClearSelection = { selectedIds = emptySet() },
+                    onDeleteSelected = { if (activeSelectedIds.isNotEmpty() && !batchBusy) showBatchDeleteConfirm = true },
                     pendingReviewSelectedCount = selectedPendingReviewCount,
                     onConfirmSelectedPosted = {
-                        val targets = activeSelectedIds
-                        viewModel.confirmTransactionsPostedBatch(targets) { res ->
-                            res.onSuccess { count ->
-                                selectedIds = emptySet()
-                                if (count > 0) {
-                                    scope.launch {
-                                        snackbarHostState.currentSnackbarData?.dismiss()
-                                        snackbarHostState.showSnackbar("已确认 $count 笔待核对账单入账")
-                                    }
+                        if (!batchBusy && activeSelectedIds.isNotEmpty()) {
+                            val targets = activeSelectedIds
+                            batchBusy = true
+                            viewModel.confirmTransactionsPostedBatch(targets) { res ->
+                                batchBusy = false
+                                res.onSuccess { count ->
+                                    exitSelectionMode()
+                                    if (count > 0) showInfoSnackbar("已确认 $count 笔待核对账单入账")
+                                }.onFailure { err ->
+                                    showErrorSnackbar(viewModel.friendlyErrorMessage(err))
                                 }
-                            }.onFailure { err ->
-                                showErrorSnackbar(viewModel.friendlyErrorMessage(err))
                             }
                         }
                     },
+                    busy = batchBusy,
                 )
             } else {
                 HomeTopBar(
@@ -235,12 +243,7 @@ fun HomeScreen(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    start = JadeSpacing.lg,
-                    end = JadeSpacing.lg,
-                    top = JadeSpacing.xs,
-                    bottom = bottomContentPadding,
-                ),
+                contentPadding = PaddingValues(start = JadeSpacing.lg, end = JadeSpacing.lg, top = JadeSpacing.xs, bottom = bottomContentPadding),
             ) {
                 if (shouldShowHomeRootRecoveryBanner(
                         autoBookkeepingEnabled = state.prefs.autoBookkeepingEnabled,
@@ -250,10 +253,7 @@ fun HomeScreen(
                     )
                 ) {
                     item(key = "home_root_recovery") {
-                        RootRecoveryBanner(
-                            onOpenRootCenter = onOpenRootCenter,
-                            modifier = Modifier.padding(bottom = JadeSpacing.md),
-                        )
+                        RootRecoveryBanner(onOpenRootCenter = onOpenRootCenter, modifier = Modifier.padding(bottom = JadeSpacing.md))
                     }
                 }
                 if (state.errorMessage != null) {
@@ -295,17 +295,11 @@ fun HomeScreen(
                         modifier = Modifier.padding(bottom = JadeSpacing.md),
                     )
                 }
-                if (!inSelectionMode &&
-                    state.pendingReviewCount > 0 &&
-                    state.filterReviewState != TransactionReviewState.REVIEW
-                ) {
+                if (!inSelectionMode && state.pendingReviewCount > 0 && state.filterReviewState != TransactionReviewState.REVIEW) {
                     item(key = "home_pending_review") {
                         PendingReviewBanner(
                             count = state.pendingReviewCount,
-                            onClick = {
-                                viewModel.focusPendingReview()
-                                searchExpanded = true
-                            },
+                            onClick = { viewModel.focusPendingReview(); searchExpanded = true },
                             modifier = Modifier.padding(bottom = JadeSpacing.md),
                         )
                     }
@@ -355,13 +349,21 @@ fun HomeScreen(
                                         onCloseAnyRevealed = { revealedTxId = null },
                                         onClick = {
                                             if (inSelectionMode) {
-                                                selectedIds = if (tx.id in activeSelectedIds) activeSelectedIds - tx.id else activeSelectedIds + tx.id
+                                                if (!batchBusy) selectedIds = toggleSingleTransactionSelection(activeSelectedIds, tx.id, allVisibleIds)
                                             } else {
                                                 detailTxId = tx.id
                                             }
                                         },
                                         onLongClick = {
-                                            selectedIds = if (tx.id in activeSelectedIds) activeSelectedIds - tx.id else activeSelectedIds + tx.id
+                                            if (!batchBusy) {
+                                                revealedTxId = null
+                                                if (!inSelectionMode) {
+                                                    selectionModeActive = true
+                                                    selectedIds = setOf(tx.id)
+                                                } else {
+                                                    selectedIds = toggleSingleTransactionSelection(activeSelectedIds, tx.id, allVisibleIds)
+                                                }
+                                            }
                                         },
                                         onSwipeEdit = { onEditTx(tx.id) },
                                         onSwipeDelete = { deleteWithUndo(tx.id) },
@@ -378,9 +380,7 @@ fun HomeScreen(
         }
         QingJianSnackbarHost(
             hostState = snackbarHostState,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = bottomContentPadding.coerceAtLeast(16.dp)),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = bottomContentPadding.coerceAtLeast(16.dp)),
         )
     }
 
@@ -406,10 +406,7 @@ fun HomeScreen(
                 viewModel.updateTransactionReviewState(id, TransactionReviewState.POSTED) { res ->
                     res.onSuccess {
                         detailTxId = null
-                        scope.launch {
-                            snackbarHostState.currentSnackbarData?.dismiss()
-                            snackbarHostState.showSnackbar("已核对入账")
-                        }
+                        showInfoSnackbar("已核对入账")
                     }.onFailure { err ->
                         detailTxId = null
                         showErrorSnackbar(viewModel.friendlyErrorMessage(err))
@@ -435,21 +432,31 @@ fun HomeScreen(
     }
     if (shouldShowInAppModal(appLocked = appLocked, requested = showBatchDeleteConfirm && activeSelectedIds.isNotEmpty())) {
         AlertDialog(
-            onDismissRequest = { showBatchDeleteConfirm = false },
+            onDismissRequest = { if (!batchBusy) showBatchDeleteConfirm = false },
             title = { Text("删除所选账单") },
-            text = { Text("确定删除已选中的 ${activeSelectedIds.size} 笔账单吗？关联账户余额将同步回滚。") },
-            dismissButton = { TextButton(onClick = { showBatchDeleteConfirm = false }) { Text("取消") } },
+            text = { Text(formatBatchDeleteDialogMessage(activeSelectedIds.size)) },
+            dismissButton = {
+                TextButton(enabled = !batchBusy, onClick = { showBatchDeleteConfirm = false }) { Text("取消") }
+            },
             confirmButton = {
                 TextButton(
+                    enabled = !batchBusy,
                     onClick = {
+                        if (batchBusy || activeSelectedIds.isEmpty()) return@TextButton
                         val targets = activeSelectedIds
-                        showBatchDeleteConfirm = false
+                        batchBusy = true
                         viewModel.deleteTransactionsBatch(targets) { res ->
-                            res.onSuccess { selectedIds = emptySet() }
-                                .onFailure { err -> showErrorSnackbar(viewModel.friendlyErrorMessage(err)) }
+                            batchBusy = false
+                            showBatchDeleteConfirm = false
+                            res.onSuccess { deletedCount ->
+                                exitSelectionMode()
+                                if (deletedCount > 0) showInfoSnackbar(formatBatchDeleteSuccessMessage(deletedCount))
+                            }.onFailure { err ->
+                                showErrorSnackbar(viewModel.friendlyErrorMessage(err))
+                            }
                         }
                     },
-                ) { Text("删除", color = LocalJadeColors.current.expense) }
+                ) { Text("删除", color = LocalJadeColors.current.expense.copy(alpha = if (batchBusy) 0.38f else 1f)) }
             },
         )
     }

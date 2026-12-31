@@ -25,7 +25,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
@@ -33,7 +32,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -138,41 +136,6 @@ internal fun HomeTopBar(
             onOpenRootCenter = onOpenRootCenter,
             onOpenMine = onOpenMine,
         )
-    }
-}
-
-@Composable
-internal fun MultiSelectTopBar(
-    selectedCount: Int,
-    allSelected: Boolean,
-    onClose: () -> Unit,
-    onToggleSelectAll: () -> Unit,
-    onDeleteSelected: () -> Unit,
-    pendingReviewSelectedCount: Int = 0,
-    onConfirmSelectedPosted: () -> Unit = {},
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface)
-            .statusBarsPadding()
-            .heightIn(min = 56.dp)
-            .padding(horizontal = JadeSpacing.sm),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-            Icon(Icons.Rounded.Close, contentDescription = "退出多选")
-        }
-        Text("已选 $selectedCount 项", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-        if (pendingReviewSelectedCount > 0) {
-            TextButton(onClick = onConfirmSelectedPosted) {
-                Text("确认入账($pendingReviewSelectedCount)", color = MaterialTheme.colorScheme.primary)
-            }
-        }
-        TextButton(onClick = onToggleSelectAll) { Text(if (allSelected) "取消全选" else "全选") }
-        IconButton(onClick = onDeleteSelected, modifier = Modifier.size(48.dp)) {
-            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除选中", tint = LocalJadeColors.current.expense)
-        }
     }
 }
 

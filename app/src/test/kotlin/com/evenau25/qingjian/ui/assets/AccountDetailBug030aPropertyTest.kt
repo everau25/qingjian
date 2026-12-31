@@ -208,11 +208,14 @@ class AccountDetailBug030aPropertyTest {
 
                 val resolved = resolveAccountDetailTransactions(accountTxs, repo)
 
-                // Both cross-ledger parents MUST be recognized as existing (NOT orphan).
+                // Both cross-ledger parents MUST be recognized as existing (NOT orphan) with full Transaction cached.
                 resolved.existingRefundParentIds shouldContainExactlyInAnyOrder setOf(
                     sameAccountParent.id,
                     crossAccountParent.id,
                 )
+                resolved.refundParentsById[sameAccountParent.id] shouldBe sameAccountParent
+                resolved.refundParentsById[crossAccountParent.id] shouldBe crossAccountParent
+                resolved.refundParentsById[999L].shouldBeNull()
                 isOrphanedAccountRefund(sameAccountRefund, resolved.existingRefundParentIds).shouldBeFalse()
                 isOrphanedAccountRefund(crossAccountRefund, resolved.existingRefundParentIds).shouldBeFalse()
                 // Missing parent MUST be marked orphan; non-linked refund MUST NOT be marked orphan.

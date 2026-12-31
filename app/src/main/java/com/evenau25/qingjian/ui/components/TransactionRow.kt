@@ -323,6 +323,7 @@ fun SwipeableTransactionRow(
     privacyMask: Boolean,
     refundedCents: Long = 0L,
     isOrphanedRefund: Boolean = false,
+    showFullDate: Boolean = false,
     selectionMode: Boolean = false,
     selected: Boolean = false,
     isRevealed: Boolean = false,
@@ -344,6 +345,7 @@ fun SwipeableTransactionRow(
             privacyMask = privacyMask,
             refundedCents = refundedCents,
             isOrphanedRefund = isOrphanedRefund,
+            showFullDate = showFullDate,
             selectionMode = true,
             selected = selected,
             onClick = onClick,
@@ -461,6 +463,7 @@ fun SwipeableTransactionRow(
                 privacyMask = privacyMask,
                 refundedCents = refundedCents,
                 isOrphanedRefund = isOrphanedRefund,
+                showFullDate = showFullDate,
                 selectionMode = false,
                 selected = false,
                 onClick = {
