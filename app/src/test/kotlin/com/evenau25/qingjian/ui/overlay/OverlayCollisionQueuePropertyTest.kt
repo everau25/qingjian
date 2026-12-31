@@ -902,6 +902,12 @@ class OverlayCollisionQueuePropertyTest {
                         HideOp.Release(0),
                         HideOp.DrainAll,
                     ),
+                    listOf(
+                        HideOp.AcquireFast,
+                        HideOp.SetOverlayAttached(false),
+                        HideOp.SetOverlayAttached(true),
+                        HideOp.DrainAll,
+                    ),
                 ),
             )
 
@@ -967,8 +973,14 @@ class OverlayCollisionQueuePropertyTest {
                                 coordinator.activeLeaseCount() shouldBe heldLeases.size
                             }
                             is HideOp.SetOverlayAttached -> {
+                                val wasAttached = overlayAttached
                                 overlayAttached = op.attached
-                                if (!overlayAttached) viewHidden = false
+                                if (!overlayAttached) {
+                                    viewHidden = false
+                                } else if (!wasAttached) {
+                                    // Mirrors OverlayFeedbackController LoadCompleteAction.Mounted syncing live hide state on mount.
+                                    coordinator.syncOnMain()
+                                }
                             }
                         }
                     }
